@@ -52,18 +52,20 @@ def row(name, ok, detail=''):
 
 
 # Nine functions in three modules, their keys interleaving across the objects.
-funcs = [(f'm{i % 3}', f'f{i}', f'_W{i}') for i in range(9)]
+# Nine functions of three homes in three objects. A key opens with its home, so object o holds one
+# function of each home (f3o, f3o+1, f3o+2): key order interleaves the objects, and inside each object the
+# sections are not in key order either.
+funcs = [(f'h{i % 3}', f'f{i}', f'_W{i}') for i in range(9)]
+held = [funcs[3 * o:3 * o + 3] for o in range(3)]
 by_key = sorted(funcs, key=lambda f: key(*f))
+assert [f[2] for f in by_key] != [f[2] for f in funcs], 'key order must differ from input order'
 
 
 def section(f, cold=False):
     return ('.wolf.cold.' if cold else '.text.wolf.') + key(*f)
 
 
-objs = []
-for m in range(3):
-    mine = [f for f in funcs if f[0] == f'm{m}']
-    objs.append(obj(O / f'm{m}.o', [(section(f), f[2], body(int(f[1][1:]))) for f in mine]))
+objs = [obj(O / f'o{o}.o', [(section(f), f[2], body(int(f[1][1:]))) for f in held[o]]) for o in range(3)]
 s0 = start(O / 'start.o')
 
 # P0: wolf's own line, parsed.
@@ -95,10 +97,12 @@ if p.returncode == 0 and p2.returncode == 0:
 row('P2-reversed-objects', same, p2.stderr.decode(errors='replace').strip())
 
 # P3: insert one small function between two keys, remove another: the rest keep their relative order.
-extra = ('m1', 'f4a', '_W4a')
+# Object 1 loses f5 and gains f4a, whose key falls between f4's and f7's.
+extra = ('h1', 'f4a', '_W4a')
 removed = funcs[5]
-m1 = [f for f in funcs if f[0] == 'm1' and f != removed] + [extra]
-o1 = obj(O / 'm1-changed.o', [(section(f), f[2], body(7)) for f in m1])
+assert removed in held[1]
+changed = [f for f in held[1] if f != removed] + [extra]
+o1 = obj(O / 'o1-changed.o', [(section(f), f[2], body(7)) for f in changed])
 p3, out3 = link('changed', [s0, objs[0], o1, objs[2]])
 ok3 = False
 if p3.returncode == 0:
@@ -152,7 +156,7 @@ p6 = subprocess.run([B, '-nostdlib', '-o', out6, s0, *objs], capture_output=True
 ok6 = False
 if p6.returncode == 0:
     _, sec, sym = read(out6)
-    in_input = [f[2] for m in range(3) for f in funcs if f[0] == f'm{m}']
+    in_input = [f[2] for f in funcs]
     ok6 = '.text.wolf' not in sec and [n for n in sorted(sym, key=lambda n: sym[n]) if n.startswith('_W')] == in_input
 row('P6-unasked-unchanged', ok6, p6.stderr.decode(errors='replace').strip())
 

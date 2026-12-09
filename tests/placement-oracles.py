@@ -20,9 +20,10 @@ _spec = importlib.util.spec_from_file_location('placement_lib', pathlib.Path(__f
 lib = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(lib)
 
-funcs = [(f'm{i % 3}', f'f{i}', f'_W{i}') for i in range(9)]
-objs = [lib.obj(O / f'm{m}.o', [('.text.wolf.' + lib.key(*f), f[2], lib.body(i))
-                                for i, f in enumerate(funcs) if f[0] == f'm{m}']) for m in range(3)]
+# tests/placement.py's functions and objects: three homes, one function of each in every object.
+funcs = [(f'h{i % 3}', f'f{i}', f'_W{i}') for i in range(9)]
+objs = [lib.obj(O / f'o{o}.o', [('.text.wolf.' + lib.key(*f), f[2], lib.body(i))
+                                for i, f in enumerate(funcs) if i // 3 == o]) for o in range(3)]
 cold = funcs[:2]
 oc = lib.obj(O / 'cold.o', [('.wolf.cold.' + lib.key(*f), f[2] + 'c', lib.body(9)) for f in cold])
 s0 = lib.start(O / 'start.o')
