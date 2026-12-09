@@ -4,9 +4,17 @@ use binary
 
 /// The accepted cc-argument subset, without opening inputs or executing a linker. `provenance`
 /// says where the provenance manifest and the retained relocations go: "sidecar" (the default, a
-/// file beside the output) or "embed" (sections of the output itself).
+/// file beside the output) or "embed" (sections of the output itself). `scripts` are the `-T`
+/// operands in order (at most two); the link sorts them into `script` (the PAX kernel profile),
+/// `hot` and `cold` (wolf's placement profiles, `page` the cold profile's page size) once it has
+/// read them. `sort_section` is "name" when `--sort-section=name` was given.
 pub struct Plan {
     script: str,
+    scripts: List[str],
+    hot: str,
+    cold: str,
+    page: int,
+    sort_section: str,
     argv: List[str],
     output: str,
     inputs: List[str],
@@ -33,6 +41,12 @@ fn link_option(mut p: Plan, arg: str) -> () ! {Bad(str)} {
         (mut p.ordered).push(arg)
     } else if arg == "--gc-sections" {
         p.gc = true
+    } else if arg.starts_with("--sort-section=") {
+        // wolf's placement profiles sort by name in the script itself; any other sort is refused.
+        if arg != "--sort-section=name" {
+            return Bad("unsupported {arg}: ligature sorts sections only by name (wolf's placement)")
+        }
+        p.sort_section = "name"
     } else if arg.starts_with("--provenance=") {
         let mode = arg[13..]
         if mode != "sidecar" && mode != "embed" {
@@ -53,10 +67,22 @@ fn link_option(mut p: Plan, arg: str) -> () ! {Bad(str)} {
     }
 }
 
+fn script_operand(mut p: Plan, path: str) -> () ! {Bad(str)} {
+    if p.scripts.len == 2 {
+        return Bad("at most two -T scripts (wolf's hot and cold placement profiles)")
+    }
+    (mut p.scripts).push(value(path, "-T")?)
+}
+
 /// Build a link plan; Bad names an unsupported argument or missing operand.
 pub fn parse(args: List[str]) -> Plan ! {Bad(str)} {
     var p = Plan {
         script: "",
+        scripts: List[str](),
+        hot: "",
+        cold: "",
+        page: 0,
+        sort_section: "",
         argv: copy args,
         output: "a.out",
         inputs: List[str](),
@@ -86,10 +112,22 @@ pub fn parse(args: List[str]) -> Plan ! {Bad(str)} {
         } else if a == "--print-plan" {
             p.print_plan = true
         } else if a == "-T" {
-            if p.script.len != 0 { return Bad("duplicate -T script") }
             i += 1
             if i >= args.len { return Bad("missing value for -T") }
-            p.script = value(args[i], "-T")?
+            script_operand(mut p, args[i])?
+        } else if a == "-Xlinker" {
+            // One linker argument; `-T` takes its script from the next `-Xlinker`, as cc passes it.
+            i += 1
+            if i >= args.len { return Bad("-Xlinker needs an argument") }
+            if args[i] == "-T" {
+                if i + 2 >= args.len || args[i + 1] != "-Xlinker" {
+                    return Bad("-Xlinker -T needs its script as the next -Xlinker argument")
+                }
+                i += 2
+                script_operand(mut p, args[i])?
+            } else {
+                link_option(mut p, args[i])?
+            }
         } else if a == "-static" {
             p.static_link = true
         } else if a == "-nostdlib" {
@@ -114,7 +152,18 @@ pub fn parse(args: List[str]) -> Plan ! {Bad(str)} {
             (mut p.libraries).push(value(a[2..], "-l")?)
             (mut p.ordered).push(a)
         } else if a.starts_with("-Wl,") {
-            for opt in a[4..].split(",") { link_option(mut p, opt)? }
+            let opts = a[4..].split(",")
+            var k: int = 0
+            while k < opts.len {
+                if opts[k] == "-T" {
+                    k += 1
+                    if k >= opts.len { return Bad("missing value for -T") }
+                    script_operand(mut p, opts[k])?
+                } else {
+                    link_option(mut p, opts[k])?
+                }
+                k += 1
+            }
         } else if a.starts_with("--undefined=") ||
             a.starts_with("--defsym=") ||
             a.starts_with("--provenance=") ||
@@ -166,7 +215,15 @@ pub fn emit(p: Plan) {
     strings(p.undefined)
     print_raw(",\"definitions\":")
     strings(p.definitions)
-    if p.script.len != 0 { print_raw(",\"script\":{binary.quote(p.script.bytes())}") }
+    // `script` (one -T) is the v1 projection; `scripts` lists every -T in order.
+    if p.scripts.len == 1 { print_raw(",\"script\":{binary.quote(p.scripts[0].bytes())}") }
+    if p.scripts.len != 0 {
+        print_raw(",\"scripts\":")
+        strings(p.scripts)
+    }
+    if p.sort_section.len != 0 {
+        print_raw(",\"sort_section\":{binary.quote(p.sort_section.bytes())}")
+    }
     print(
         ",\"static\":{p.static_link},\"nostdlib\":{p.nostdlib},\"gc_sections\":{p.gc},\"provenance\":{binary.quote(p.provenance.bytes())}}}",
     )
