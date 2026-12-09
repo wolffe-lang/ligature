@@ -8,6 +8,20 @@ fn profile() -> str {
     "OUTPUT_FORMAT(elf64-x86-64) ENTRY(_start) PHDRS {{ text PT_LOAD FLAGS(5); rodata PT_LOAD FLAGS(4); data PT_LOAD FLAGS(6); }} SECTIONS {{ . = 0xffffffff80000000; __pax_image_start = .; __pax_text_start = .; .text : {{ *(.text .text.*) }} :text . = ALIGN(0x1000); __pax_text_end = .; __pax_rodata_start = .; .rodata : {{ *(.rodata .rodata.*) *(.data.rel.ro .data.rel.ro.*) }} :rodata . = ALIGN(0x1000); __pax_rodata_end = .; __pax_data_start = .; .data : {{ *(.data.limine) *(.data .data.*) *(.got .got.plt) }} :data .bss : {{ *(.bss .bss.*) *(COMMON) }} :data . = ALIGN(0x1000); __pax_image_end = .; /DISCARD/ : {{ *(.note .note.*) *(.comment) *(.eh_frame) }} }}"
 }
 
+// wolf's two placement scripts (wolf-lang `crates/wolf_driver/src/code_layout.rs`), also closed:
+// the hot one exactly, the cold one exactly but for its page size P, written twice.
+fn hot_profile() -> str {
+    "SECTIONS {{ .text.wolf : {{ *(SORT_BY_NAME(.text.wolf.*)) }} }} INSERT BEFORE .text;"
+}
+
+fn cold_profile() -> str {
+    "SECTIONS {{ .wolf.cold : ALIGN(P) {{ *(SORT_BY_NAME(.wolf.cold.*)) . = ALIGN(P); }} }} INSERT AFTER .text;"
+}
+
+/// What a `-T` script is: "kernel" (the PAX kernel profile), "hot" or "cold" (wolf's placement
+/// profiles); `page` is the cold profile's page size, else 0.
+pub struct Kind { name: str, page: int }
+
 fn space(b: byte) -> bool {
     b == 32 as byte || b == 9 as byte || b == 10 as byte || b == 13 as byte
 }
@@ -85,6 +99,83 @@ pub fn check(source: str) -> () ! {Bad(str)} {
     }
     if actual.len != expected.len {
         return Bad("script: trailing token {actual[expected.len]} (closed PAX profile)")
+    }
+}
+
+fn decimal_page(t: str) -> int {
+    if t.len == 0 || t.len > 5 { return 0 }
+    var n: int = 0
+    for c in t.bytes() {
+        if c < 48 as byte || c > 57 as byte { return 0 }
+        n = n * 10 + (c as int - 48)
+    }
+    n
+}
+
+fn same(a: List[str], b: List[str]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if a[i] != b[i] { return false } }
+    true
+}
+
+fn placement(actual: List[str]) -> Kind ! {Bad(str)} {
+    let hot = tokens(hot_profile())?
+    if same(actual, hot) { return Kind { name: "hot", page: 0 } }
+    let cold = tokens(cold_profile())?
+    var same = actual.len == cold.len
+    var pages = List[str]()
+    if same {
+        for i in 0..cold.len {
+            if cold[i] == "P" {
+                (mut pages).push(actual[i])
+            } else if actual[i] != cold[i] {
+                same = false
+            }
+        }
+    }
+    if !same {
+        var at: int = 0
+        while at < actual.len && at < hot.len && actual[at] == hot[at] { at += 1 }
+        let found = if at < actual.len then actual[at] else "the end"
+        return Bad("script: not wolf's hot or cold placement profile (token {at}: {found})")
+    }
+    let page = decimal_page(pages[0])
+    if pages[0] != pages[1] || page < 4096 || page > 65536 || !binary.pow2(page as u64) {
+        return Bad(
+            "script: cold placement ALIGN({pages[0]}), ALIGN({pages[1]}): the page size must be one power of two from 4096 to 65536",
+        )
+    }
+    Kind { name: "cold", page: page }
+}
+
+/// Which closed profile a script is. A script that does not open with SECTIONS is held to the
+/// kernel profile (and refused in its words); one that does, to wolf's two placement profiles.
+pub fn kind(source: str) -> Kind ! {Bad(str)} {
+    let actual = tokens(source)?
+    if actual.len > 0 && actual[0] == "SECTIONS" { return placement(actual)? }
+    check(source)?
+    Kind { name: "kernel", page: 0 }
+}
+
+fn bounded_source(input: binary.Input) -> str ! {Bad(str)} {
+    if input.size > 65536 { return Bad("script: exceeds 65536-byte profile limit") }
+    let raw = binary.read(input, 0, input.size)?
+    str_from_utf8(raw) else |_| { return Bad("script: invalid UTF-8") }
+}
+
+/// The profile of a script read by path (before the link opens its inputs).
+pub fn kind_of_file(path: str) -> Kind ! {Bad(str)} {
+    let size = fs_size(path) else |_| { return Bad("cannot stat {path}") }
+    let fd = fs_open(path) else |_| { return Bad("cannot open {path}") }
+    defer fs_close(fd) else |_| {}
+    kind(bounded_source(binary.Input { fd: fd, base: 0, size: size })?)?
+}
+
+/// Hold the exact descriptor retained and hashed as a link input to the profile it was planned as.
+pub fn validate_input_as(input: binary.Input, name: str, page: int) -> () ! {Bad(str)} {
+    let got = kind(bounded_source(input)?)?
+    if got.name != name || got.page != page {
+        return Bad("script: changed while linking (planned as the {name} profile)")
     }
 }
 
