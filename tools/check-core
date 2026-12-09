@@ -43,5 +43,7 @@ python3 -I tools/check-findings
 python3 -I tests/findings.py
 python3 -I tests/kernel-edge.py
 python3 -I tests/layout-controls.py
+python3 -I tests/placement.py
+python3 -I tests/placement-oracles.py
 # Read the public runtime too; it is glibc-targeted, not the PAX runtime.
 tools/check-runtime
