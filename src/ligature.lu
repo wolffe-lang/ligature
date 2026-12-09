@@ -34,10 +34,7 @@ fn execute(args: List[str]) -> () ! {Bad(str)} {
     }
     var plan = front.parse(args)?
     if plan.print_plan { front.emit(plan); return }
-    if plan.script.len != 0 {
-        if !plan.nostdlib { return Bad("kernel script requires -nostdlib") }
-        script.validate_file(plan.script)?
-    }
+    sort_scripts(mut plan)?
     if !plan.nostdlib {
         let root = env_get("LIGATURE_SYSROOT") else |e| match e {
             missing => "/usr/lib/wolf-musl",
@@ -60,6 +57,38 @@ fn execute(args: List[str]) -> () ! {Bad(str)} {
     let problem = copy region linking { attempt(plan) }
     if problem.len != 0 { return Bad(problem) }
     writer.verify_output(plan.output)?
+}
+
+// Read each -T script and name its closed profile: the PAX kernel's, or wolf's hot or cold
+// placement. The kernel profile stands alone and needs -nostdlib; each profile appears once.
+fn sort_scripts(mut plan: front.Plan) -> () ! {Bad(str)} {
+    let paths = copy plan.scripts
+    for path in paths {
+        let k = script.kind_of_file(path)?
+        if k.name == "kernel" {
+            if plan.script.len != 0 {
+                return Bad("duplicate -T script (the PAX kernel profile twice)")
+            }
+            plan.script = path
+        } else if k.name == "hot" {
+            if plan.hot.len != 0 {
+                return Bad("duplicate -T script (wolf's hot placement profile twice)")
+            }
+            plan.hot = path
+        } else {
+            if plan.cold.len != 0 {
+                return Bad("duplicate -T script (wolf's cold placement profile twice)")
+            }
+            plan.cold = path
+            plan.page = k.page
+        }
+    }
+    if plan.script.len != 0 {
+        if !plan.nostdlib { return Bad("kernel script requires -nostdlib") }
+        if plan.hot.len != 0 || plan.cold.len != 0 {
+            return Bad("the PAX kernel profile takes no placement script")
+        }
+    }
 }
 
 fn linked(plan: front.Plan) -> () ! {Bad(str)} {

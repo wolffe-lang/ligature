@@ -448,6 +448,15 @@ pub fn run(mut s: State, p: front.Plan) -> () ! {Bad(str)} {
         let file = opened(mut s, p.script)?
         script.validate_input(file)?
     }
+    // wolf's placement scripts are link inputs too: hashed, and held to their profile.
+    if p.hot.len != 0 {
+        let file = opened(mut s, p.hot)?
+        script.validate_input_as(file, "hot", 0)?
+    }
+    if p.cold.len != 0 {
+        let file = opened(mut s, p.cold)?
+        script.validate_input_as(file, "cold", p.page)?
+    }
     for name in p.undefined { demand(mut s, name, -1)? }
     for def in p.definitions {
         let parts = def.split("=")
