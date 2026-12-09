@@ -30,7 +30,7 @@ _spec.loader.exec_module(_lib)
 HOT, cold_script, key, obj, body, start, read = _lib.HOT, _lib.cold_script, _lib.key, _lib.obj, _lib.body, _lib.start, _lib.read
 
 
-def link(name, objects, scripts=('hot',), extra=(), page=4096):
+def link(name, objects, scripts=('hot',), extra=(), page=4096, tail=()):
     out = O / name
     for x in (out, pathlib.Path(str(out) + '.provenance')):
         x.unlink(missing_ok=True)
@@ -39,7 +39,7 @@ def link(name, objects, scripts=('hot',), extra=(), page=4096):
         path = O / f'{name}.{s}.ld'
         path.write_text(HOT if s == 'hot' else cold_script(page) if s == 'cold' else s)
         line += ['-Xlinker', '-T', '-Xlinker', str(path)]
-    p = subprocess.run([B, *line, *extra, '-o', out, *objects], capture_output=True)
+    p = subprocess.run([B, *line, *extra, '-o', out, *objects, *tail], capture_output=True)
     return p, out
 
 
@@ -130,8 +130,8 @@ if p4.returncode == 0:
 row('P4-cold-pages', ok4, why4)
 
 
-def refused(name, objects, scripts, extra, words):
-    p, out = link(name, objects, scripts, extra)
+def refused(name, objects, scripts, extra, words, tail=()):
+    p, out = link(name, objects, scripts, extra, tail=tail)
     msg = p.stderr.decode(errors='replace')
     row(f'P5-{name}', p.returncode != 0 and not out.exists() and all(w in msg for w in words), msg.strip())
 
@@ -142,7 +142,7 @@ p5 = subprocess.run([B, '-nostdlib', '-Xlinker', '-T', '-Xlinker', str((O / 'pag
 row('P5-page-size', p5.returncode != 0 and b'ALIGN(3000)' in p5.stderr, p5.stderr.decode(errors='replace').strip())
 refused('third-script', [s0, *objs], ('hot', 'cold', 'hot'), (), ['at most two -T scripts'])
 refused('other-sort', [s0, *objs], ('hot',), ('-Wl,--sort-section=alignment',), ['--sort-section=alignment'])
-refused('trailing-xlinker', [s0, *objs], ('hot',), ('-Xlinker',), ['-Xlinker needs an argument'])
+refused('trailing-xlinker', [s0, *objs], ('hot',), (), ['-Xlinker needs an argument'], tail=('-Xlinker',))
 refused('cold-without-script', [s0, *objs, oc], ('hot',), (), ['needs wolf\'s cold placement script'])
 
 # P6: no placement asked: the keyed sections stay in .text, in input order, as before.
