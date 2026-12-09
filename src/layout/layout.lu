@@ -744,10 +744,10 @@ fn rank(o: Output) -> int {
 /// Assign merged output sections, reserve GOT and COMMON, then lay out RX/RW segments.
 pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
     if l.page == 0 {
-        for a in l.atoms {
-            if a.name.starts_with(".wolf.cold.") {
+        for i in 1..l.atoms.len {
+            if l.atoms[i].name.starts_with(".wolf.cold.") {
                 return Bad(
-                    "{a.name}: a cold section needs wolf's cold placement script (-T cold.ld)",
+                    "{l.atoms[i].name}: a cold section needs wolf's cold placement script (-T cold.ld)",
                 )
             }
         }
