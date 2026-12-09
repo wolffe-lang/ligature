@@ -12,7 +12,9 @@ ELF offsets and lengths are unsigned 64-bit integers; arithmetic is checked.
 `inputs`, `libraries`, `search_paths`, `undefined` and `definitions` are
 convenience projections, not permission to reorder archive/library searches.
 `output` names the output; `static`, `nostdlib` and `gc_sections` are booleans.
-The optional `script` projection names an explicit `-T` input. A plan is
+The optional `scripts` projection lists the `-T` inputs in order (at most two);
+`script` repeats it when there is exactly one. `sort_section` is `"name"` when
+`--sort-section=name` was given (no other sort is accepted). A plan is
 declarative: printing it neither opens input files nor links them.
 Unrecognized options and missing values are errors on stderr with status 1.
 No implicit sysroot is selected by this format. A future executor must record
@@ -184,6 +186,13 @@ changed ordering/patterns, allocated orphans and conflicting bound symbols are
 refused. Sections have bounded 512 MiB reservations and at most page alignment;
 virtual addresses and file positions are separate. A general expression or
 linker-script interpreter is not implied.
+
+A `-T` script that opens with `SECTIONS` is held instead to wolf's two placement
+scripts: `SECTIONS { .text.wolf : { *(SORT_BY_NAME(.text.wolf.*)) } } INSERT
+BEFORE .text;` exactly, and `SECTIONS { .wolf.cold : ALIGN(P) {
+*(SORT_BY_NAME(.wolf.cold.*)) . = ALIGN(P); } } INSERT AFTER .text;` with the same
+decimal P twice, a power of two from 4096 to 65536. Either may appear once, in
+hosted and `-nostdlib` links, never beside the kernel profile.
 
 AArch64 retained RELA types keep their AAELF64 numbers. ABS64 writes low 64 bits
 without overflow checks; PREL32 checks -2^31 <= X < 2^32, as specified (not only

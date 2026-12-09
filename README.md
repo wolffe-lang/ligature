@@ -66,6 +66,20 @@ file positions are independently bounded. Unknown allocated orphans and every
 script outside this exact profile are refused. General linker scripts are not
 implemented.
 
+wolf's code placement is a second closed profile pair. wolf gives every `cc`-shaped
+linker the same line: `-Wl,--sort-section=name -Xlinker -T -Xlinker hot.ld` and,
+when functions are marked cold, `-Xlinker -T -Xlinker cold.ld`, with each function
+in its own `.text.wolf.KEY` or `.wolf.cold.KEY` section. ligature accepts exactly
+those two scripts (the cold one with a page size that is a power of two from 4096
+to 65536) and that sort. `.text.wolf.*` sections go, sorted byte-wise by name and
+ties in input order, to `.text.wolf` just before `.text`; `.wolf.cold.*` sections,
+sorted the same way, to `.wolf.cold` just after `.text`, starting and ending on a
+page. Another script, another sort, a third `-T`, or a `.wolf.cold.*` section with
+no cold script is refused by name. With no placement script nothing moves: keyed
+sections stay in `.text` in input order. Both scripts are hashed inputs.
+`tests/placement.py` holds the property; `tests/placement-oracles.py` compares the
+order and offsets with LLD 17 and GNU ld given the same objects and scripts.
+
 The `cc` subset uses `/usr/lib/wolf-musl` unless `LIGATURE_SYSROOT` names another
 directory. It supplies `crt1.o`, `crti.o`, `libc.a`, optional `libunwind.a`, and
 `crtn.o`; musl provides the `-lpthread`, `-ldl` and `-lm` interfaces. The runtime
