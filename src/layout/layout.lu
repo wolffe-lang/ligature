@@ -42,7 +42,9 @@ pub struct Output {
     entsize: int,
 }
 
-/// Layout and reachability data; slot zero is the ELF null section.
+/// Layout and reachability data; slot zero is the ELF null section. `hot` and `page` are wolf's
+/// placement profiles: `.text.wolf.*` sorted by name into `.text.wolf` just before `.text`, and
+/// with a page size, `.wolf.cold.*` sorted into `.wolf.cold` just after it on whole pages.
 /// locations[object][section] is the input section's atom, or 0. Object o's atoms are
 /// atoms[object_atoms[o]..object_atoms[o + 1]] and its relocations
 /// relocs[object_relocs[o]..object_relocs[o + 1]]. got_data is the GOT's bytes, placed at
@@ -61,6 +63,8 @@ pub struct Layout {
     common: Map[int, int],
     synthetics: Map[str, u64],
     kernel: bool,
+    hot: bool,
+    page: int,
     machine: int,
     got_output: int,
     got_offset: int,
@@ -243,6 +247,8 @@ pub fn read_for(s: resolve.State, kernel: bool) -> Layout ! {Bad(str)} {
         common: Map[int, int](),
         synthetics: Map[str, u64](),
         kernel: kernel,
+        hot: false,
+        page: 0,
         machine: if s.objects.len == 0 then 62 else s.objects[0].image.machine,
         got_output: 0,
         got_offset: 0,
@@ -617,6 +623,98 @@ fn merged(name: str) -> str {
     name
 }
 
+// The output a section goes to: wolf's keyed sections to the placement outputs when their
+// profile was given, everything else as before.
+fn merged_in(l: Layout, name: str) -> str {
+    if l.hot && name.starts_with(".text.wolf.") { return ".text.wolf" }
+    if l.page != 0 && name.starts_with(".wolf.cold.") { return ".wolf.cold" }
+    merged(name)
+}
+
+// Atom indices in section-name order, ties in input order: a stable bottom-up merge.
+fn by_name(l: Layout, xs: List[int]) -> List[int] {
+    var src = copy xs
+    let n = src.len
+    var width: int = 1
+    while width < n {
+        var out = List[int]()
+        (mut out).reserve(n)
+        var i: int = 0
+        while i < n {
+            let mid = if i + width < n then i + width else n
+            let end = if mid + width < n then mid + width else n
+            var a = i
+            var b = mid
+            while a < mid || b < end {
+                if b < end && (a >= mid || l.atoms[src[b]].name < l.atoms[src[a]].name) {
+                    (mut out).push(src[b])
+                    b += 1
+                } else {
+                    (mut out).push(src[a])
+                    a += 1
+                }
+            }
+            i = end
+        }
+        src = out
+        width += width
+    }
+    src
+}
+
+// `.text.wolf` just before `.text` and `.wolf.cold` just after it, as wolf's scripts' INSERT
+// BEFORE and INSERT AFTER say; every other output keeps its place.
+fn insert_placed(mut l: Layout) -> () ! {Bad(str)} {
+    var rest = List[Output]()
+    var hot = List[Output]()
+    var cold = List[Output]()
+    for j in 0..l.outputs.len {
+        let o = copy l.outputs[j]
+        if j > 0 && l.hot && o.name == ".text.wolf" {
+            (mut hot).push(o)
+        } else if j > 0 && l.page != 0 && o.name == ".wolf.cold" {
+            (mut cold).push(o)
+        } else {
+            (mut rest).push(o)
+        }
+    }
+    if hot.len + cold.len == 0 { return }
+    var out = List[Output]()
+    var placed = false
+    for o in rest {
+        if !placed && o.name == ".text" && o.flags & 4 != 0 {
+            for h in hot { (mut out).push(copy h) }
+            (mut out).push(copy o)
+            for c in cold { (mut out).push(copy c) }
+            placed = true
+        } else {
+            (mut out).push(copy o)
+        }
+    }
+    if !placed {
+        return Bad("wolf's placement scripts insert beside .text, and this link has no .text")
+    }
+    l.outputs = out
+}
+
+// Give live atom i its offset in its output section.
+fn assign(mut l: Layout, i: int, name: str) {
+    let flags = l.atoms[i].flags & 18446744071559970111
+    for j in 1..l.outputs.len {
+        if l.outputs[j].name != name ||
+            l.outputs[j].flags != flags ||
+            l.outputs[j].kind != l.atoms[i].kind {
+            continue
+        }
+        let offset = align(l.outputs[j].size, l.atoms[i].align)
+        l.atoms[i].output = j
+        l.atoms[i].offset = offset
+        l.outputs[j].size = offset + l.atoms[i].size
+        if l.atoms[i].align > l.outputs[j].align { l.outputs[j].align = l.atoms[i].align }
+        break
+    }
+}
+
 /// Read the bytes of every live input section, once, after collect has decided liveness.
 pub fn load(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
     for i in 1..l.atoms.len {
@@ -645,10 +743,19 @@ fn rank(o: Output) -> int {
 
 /// Assign merged output sections, reserve GOT and COMMON, then lay out RX/RW segments.
 pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
+    if l.page == 0 {
+        for a in l.atoms {
+            if a.name.starts_with(".wolf.cold.") {
+                return Bad(
+                    "{a.name}: a cold section needs wolf's cold placement script (-T cold.ld)",
+                )
+            }
+        }
+    }
     // Discover names, then a stable insertion sort keeps equal-rank input order.
     for a in l.atoms {
         if !a.live { continue }
-        let name = merged(a.name)
+        let name = merged_in(l, a.name)
         let flags = a.flags & 18446744071559970111 // strip GROUP, EXCLUDE, INFO_LINK, LINK_ORDER
         var found = false
         for o in l.outputs {
@@ -677,22 +784,28 @@ pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
             j -= 1
         }
     }
+    insert_placed(mut l)?
+    // Input order, except wolf's keyed sections, which follow in name order.
+    var hot = List[int]()
+    var cold = List[int]()
     for i in 1..l.atoms.len {
         if !l.atoms[i].live { continue }
-        let name = merged(l.atoms[i].name)
-        let flags = l.atoms[i].flags & 18446744071559970111
+        let name = merged_in(l, l.atoms[i].name)
+        if name == ".text.wolf" && l.atoms[i].name != ".text.wolf" {
+            (mut hot).push(i)
+        } else if name == ".wolf.cold" && l.atoms[i].name != ".wolf.cold" {
+            (mut cold).push(i)
+        } else {
+            assign(mut l, i, name)
+        }
+    }
+    for i in by_name(l, hot) { assign(mut l, i, ".text.wolf") }
+    for i in by_name(l, cold) { assign(mut l, i, ".wolf.cold") }
+    if l.page != 0 {
         for j in 1..l.outputs.len {
-            if l.outputs[j].name != name ||
-                l.outputs[j].flags != flags ||
-                l.outputs[j].kind != l.atoms[i].kind {
-                continue
-            }
-            let offset = align(l.outputs[j].size, l.atoms[i].align)
-            l.atoms[i].output = j
-            l.atoms[i].offset = offset
-            l.outputs[j].size = offset + l.atoms[i].size
-            if l.atoms[i].align > l.outputs[j].align { l.outputs[j].align = l.atoms[i].align }
-            break
+            if l.outputs[j].name != ".wolf.cold" { continue }
+            if l.outputs[j].align < l.page { l.outputs[j].align = l.page }
+            l.outputs[j].size = align(l.outputs[j].size, l.page)
         }
     }
     for i in 0..s.symbols.len {

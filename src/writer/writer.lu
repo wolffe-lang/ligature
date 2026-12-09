@@ -445,6 +445,8 @@ fn emit_text(mut out: List[byte], text: str) { for b in text.bytes() { (mut out)
 /// Build and write a static ET_EXEC; `verify_output` re-reads it before success is reported.
 pub fn link(s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
     var l = layout.read_for(s, p.script.len != 0)?
+    l.hot = p.hot.len != 0
+    l.page = if p.cold.len != 0 then p.page else 0
     if l.kernel && l.machine != 62 { return Bad("PAX kernel profile requires EM_X86_64") }
     layout.collect(mut l, s, p)?
     layout.load(mut l, s)?
