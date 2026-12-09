@@ -799,7 +799,7 @@ pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
             assign(mut l, i, name)
         }
     }
-    for i in by_name(l, hot) { assign(mut l, i, ".text.wolf") }
+    for i in hot { assign(mut l, i, ".text.wolf") }
     for i in by_name(l, cold) { assign(mut l, i, ".wolf.cold") }
     if l.page != 0 {
         for j in 1..l.outputs.len {
