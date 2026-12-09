@@ -1,0 +1,68 @@
+//! member: false
+
+use front
+use script
+
+// wolf's placement line and its two scripts, checked without a link (ligature#38).
+fn witness() -> () ! {Bad(str)} {
+    let hot = script.kind(
+        "SECTIONS {{ .text.wolf : {{ *(SORT_BY_NAME(.text.wolf.*)) }} }} INSERT BEFORE .text;\n",
+    )?
+    assert(hot.name == "hot" && hot.page == 0)
+    let cold = script.kind(
+        "SECTIONS {{ .wolf.cold : ALIGN(16384) {{ *(SORT_BY_NAME(.wolf.cold.*)) . = ALIGN(16384); }} }} INSERT AFTER .text;\n",
+    )?
+    assert(cold.name == "cold" && cold.page == 16384)
+    let none = script.Kind { name: "", page: 0 }
+    var failed = false
+    script.kind(
+        "SECTIONS {{ .wolf.cold : ALIGN(4096) {{ *(SORT_BY_NAME(.wolf.cold.*)) . = ALIGN(8192); }} }} INSERT AFTER .text;",
+    ) else |_| { failed = true; none }
+    assert(failed)
+    failed = false
+    script.kind(
+        "SECTIONS {{ .wolf.cold : ALIGN(2048) {{ *(SORT_BY_NAME(.wolf.cold.*)) . = ALIGN(2048); }} }} INSERT AFTER .text;",
+    ) else |_| { failed = true; none }
+    assert(failed)
+    failed = false
+    script.kind("SECTIONS {{ .text.wolf : {{ *(.text.wolf.*) }} }} INSERT BEFORE .text;") else |_| {
+        failed = true
+        none
+    }
+    assert(failed)
+    let plan = front.parse(
+        [
+            "-Wl,--sort-section=name",
+            "-Xlinker",
+            "-T",
+            "-Xlinker",
+            "hot.ld",
+            "-Xlinker",
+            "-T",
+            "-Xlinker",
+            "cold.ld",
+            "-o",
+            "x",
+            "x.o",
+        ],
+    )?
+    assert(plan.scripts.len == 2 && plan.scripts[0] == "hot.ld" && plan.scripts[1] == "cold.ld")
+    assert(plan.sort_section == "name" && plan.inputs.len == 1 && plan.output == "x")
+    failed = false
+    front.parse(["-Wl,--sort-section=alignment", "x.o"]) else |_| { failed = true; plan }
+    assert(failed)
+    failed = false
+    front.parse(["-T", "a", "-T", "b", "-T", "c", "x.o"]) else |_| { failed = true; plan }
+    assert(failed)
+    failed = false
+    front.parse(["x.o", "-Xlinker"]) else |_| { failed = true; plan }
+    assert(failed)
+    print("placement profiles: 11 checked assertions, 0 SKIP")
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
