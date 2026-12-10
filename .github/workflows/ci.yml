@@ -70,6 +70,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 -I tests/tiers.py
+      - run: python3 -I ci/oracle-inputs-test.py
   linux:
     needs: plan
     if: ${{ (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-matrix') || contains(github.event.pull_request.labels.*.name, 'ci') || contains(github.event.pull_request.labels.*.name, 'release-matrix')) && (contains(fromJSON(needs.plan.outputs.jobs || '[]'), 'linux')) }}
@@ -77,7 +78,26 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -t ligature-oracle -f ci/oracle.Containerfile ci
+      # The oracle image's inputs: every .deb it installs, by the lock's digest, from
+      # this cache or else the archive's pool, Launchpad's librarian or the snapshot
+      # archive, within the step's bound (exit 75 when no source gives a file). The
+      # build after it has no network. A completed set is kept even if the build fails.
+      - name: restore the oracle inputs
+        id: inputs-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ci/inputs
+          key: ligature-oracle-inputs-${{ hashFiles('ci/oracle-inputs.lock') }}
+      - name: fetch the oracle inputs by digest
+        timeout-minutes: 35
+        run: python3 -I ci/oracle-inputs fetch --lock ci/oracle-inputs.lock --set oracle --out ci/inputs
+      - name: keep the oracle inputs for later runs
+        if: ${{ !cancelled() && steps.inputs-cache.outputs.cache-hit != 'true' && hashFiles('ci/inputs/sources.txt') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ci/inputs
+          key: ligature-oracle-inputs-${{ hashFiles('ci/oracle-inputs.lock') }}
+      - run: docker build --network=none -t ligature-oracle -f ci/oracle.Containerfile ci
       - run: docker run --rm -v "$PWD:/work" ligature-oracle bash -c 'tools/fetch-toolchain && tools/fetch-bundle && tools/check --require-licensed-bundle'
       - if: always()
         uses: actions/upload-artifact@v4
