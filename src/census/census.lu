@@ -27,7 +27,13 @@ pub fn inspect(path: str, command: str) -> () ! {Bad(str)} {
         }
         elf.walk(f, image, emit)?
         if emit { provenance.inspect_sidecar(f, image, path)? }
-        if command == "verify" { verify.check(image)?; provenance.check(f, image, path)? }
+        if command == "verify" {
+            verify.check(image)?
+            provenance.check(f, image, path)?
+            if !provenance.recorded(f, image)? {
+                print("provenance: none recorded (linked without --provenance)")
+            }
+        }
     }
     if !emit && command != "link" { print("{command}: PASS {path}") }
 }

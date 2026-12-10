@@ -183,6 +183,16 @@ pub fn note(total: int, manifest_size: int, manifest_offset: int, flags: int) ->
     out
 }
 
+/// Whether an output records provenance: it has a .note.wolf.link or a manifest section. A link
+/// that did not ask for provenance, like any other linker's output, has neither.
+pub fn recorded(f: binary.Input, image: elf.Image) -> bool ! {Bad(str)} {
+    for i in 1..image.sections.len {
+        let name = str_from_utf8(elf.name(f, image, image.sections[i])?) else ""
+        if name == ".note.wolf.link" || name == ".wolf.link.manifest" { return true }
+    }
+    false
+}
+
 /// Verify note format, manifest digest and whole-file digest. Ordinary oracle ELFs have no note.
 pub fn check(f: binary.Input, image: elf.Image, path: str) -> () ! {Bad(str)} {
     var note_index: int = 0
