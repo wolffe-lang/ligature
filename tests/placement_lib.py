@@ -16,8 +16,9 @@ def key(home, name, symbol):
     return '.'.join(x.encode().hex() for x in (home, name, symbol))
 
 
-def obj(path, functions):
-    """functions: (section name, symbol name, body bytes). One section per function, executable, 16-aligned."""
+def obj(path, functions, comment=None):
+    """functions: (section name, symbol name, body bytes). One section per function, executable, 16-aligned.
+    comment: bytes for a .comment section (SHF_MERGE|SHF_STRINGS, entsize 1), as a compiler writes one."""
     shstr, strtab = bytearray(b'\0'), bytearray(b'\0')
 
     def name_in(pool, s):
@@ -34,6 +35,10 @@ def obj(path, functions):
         data.extend(body)
         offset += len(body)
         symbols.append((name_in(strtab, symbol), 0x12, 0, len(headers), 0, len(body)))
+    if comment is not None:
+        headers.append((name_in(shstr, '.comment'), 1, 0x30, 0, offset, len(comment), 0, 0, 1, 1))
+        data.extend(comment)
+        offset += len(comment)
     headers.append((name_in(shstr, '.note.GNU-stack'), 1, 0, 0, offset, 0, 0, 0, 1, 0))
     sym = bytearray(24) + b''.join(struct.pack('<IBBHQQ', *s) for s in symbols)
     symtab_index = len(headers) + 1
