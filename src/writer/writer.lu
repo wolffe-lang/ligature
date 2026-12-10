@@ -494,7 +494,7 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
     let symtab = l.outputs.len
     // --strip-all writes no symbol table (and is refused where provenance would need one).
     var indices = List[int]()
-    if p.strip != "all" { indices = symbols(mut l, s, recording)? }
+    if p.strip != "every" { indices = symbols(mut l, s, recording)? }
     // Asked for as a sidecar, the retained relocations and the manifest go to the sidecar file;
     // embedded, they are the output's own sections, as before the sidecar existed.
     let embed = p.provenance == "embed"
