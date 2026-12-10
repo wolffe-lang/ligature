@@ -35,8 +35,10 @@ def link(name, objects, scripts=('hot',), extra=(), page=4096, tail=()):
     for x in (out, pathlib.Path(str(out) + '.provenance')):
         x.unlink(missing_ok=True)
     line = ['-nostdlib', '-Wl,--sort-section=name']
-    for s in scripts:
-        path = O / f'{name}.{s}.ld'
+    for i, s in enumerate(scripts):
+        # A script given as text (a refusal row's) is named by its place, never by its text: the evidence
+        # directory is uploaded, and the artifact store refuses names holding ':' or '*'.
+        path = O / f'{name}.{s if s in ("hot", "cold") else f"script{i}"}.ld'
         path.write_text(HOT if s == 'hot' else cold_script(page) if s == 'cold' else s)
         line += ['-Xlinker', '-T', '-Xlinker', str(path)]
     p = subprocess.run([B, *line, *extra, '-o', out, *objects, *tail], capture_output=True)
