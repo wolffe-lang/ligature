@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""No provenance work unless asked (L1b): the default link of target/ligature records no provenance.
+"""No provenance work unless asked: the default link of target/ligature records no provenance.
 
 Small ELF64 objects written here (tests/placement_lib.py, no assembler: any host), linked -nostdlib:
   D1  the default link writes no NAME.provenance, and its output has neither .note.wolf.link nor
@@ -9,6 +9,7 @@ Small ELF64 objects written here (tests/placement_lib.py, no assembler: any host
   D3  `ligature verify` on a default output exits 0 and says no provenance was recorded; on the same output
       with a section header made to point past the end of the file it exits 1
   D4  every hosted-profile output carries .comment `Linker: ligature VERSION` (the version --version prints)
+  D5  `ligature explain` on a default output exits 2 and says the output records no provenance
 Exit 0 when every row holds; prints each row's name."""
 import importlib.util
 import pathlib
@@ -88,6 +89,11 @@ if out.exists():
     c = sec.get('.comment')
     comment = bytes(data[c[4]:c[4] + c[5]]) if c else b''
 row('D4-comment-names-ligature', want in comment, f'.comment={comment[:120]!r}, want {want!r}')
+
+e = subprocess.run([B, 'explain', out, '--symbol', 'work'], capture_output=True)
+said = e.stderr.decode(errors='replace')
+row('D5-explain-without-provenance', e.returncode == 2 and 'records no provenance' in said,
+    f'explain rc={e.returncode} {said.strip()[:200]!r}')
 
 failed = [n for n, ok in rows if not ok]
 print(f'provenance default: {len(rows) - len(failed)} of {len(rows)} rows hold; 0 SKIP' + (f'; red: {", ".join(failed)}' if failed else ''))
