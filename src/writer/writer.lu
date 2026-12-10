@@ -330,8 +330,9 @@ fn zeros(mut k: Sink, n: int, manifest: bool) {
 // What an output's file range holds, beyond its generated data: the manifest's pieces.
 struct Manifest { index: int, head: List[byte], metadata: List[byte] }
 
-// Output j's bytes: its live atoms' relocated bytes in offset order, the GOT's bytes where it
-// lives, generated data, or the manifest's pieces; zeros everywhere else in its range.
+// Output j's bytes: generated data first (all of a generated section, or the linker's string
+// ahead of .comment's inputs), its live atoms' relocated bytes in offset order, and the GOT's
+// bytes where it lives; or the manifest's pieces; zeros everywhere else in its range.
 fn content(
     mut k: Sink,
     l: layout.Layout,
@@ -347,9 +348,8 @@ fn content(
         put(mut k, m.metadata, true)
         put(mut k, table.pool, true)
         put(mut k, table.rows, true)
-    } else if l.outputs[j].data.len != 0 {
-        put(mut k, l.outputs[j].data, false)
     } else {
+        if l.outputs[j].data.len != 0 { put(mut k, l.outputs[j].data, false) }
         for ai in members[j] {
             if l.atoms[ai].kind == 8 || l.atoms[ai].data.len == 0 { continue }
             let at = base + l.atoms[ai].offset
@@ -446,11 +446,16 @@ fn sidecar(
 
 fn emit_text(mut out: List[byte], text: str) { for b in text.bytes() { (mut out).push(b) } }
 
-/// Build and write a static ET_EXEC; `verify_output` re-reads it before success is reported.
-pub fn link(s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
+/// Build and write a static ET_EXEC, naming `linker` in .comment; `verify_output` re-reads it
+/// before success is reported.
+pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
     var l = layout.read_for(s, p.script.len != 0)?
     l.hot = p.hot.len != 0
     l.page = if p.cold.len != 0 then p.page else 0
+    // Every hosted output names its linker in .comment (`linker` is "ligature VERSION"), so an
+    // output says what made it whether or not it records provenance. The kernel profile
+    // discards .comment.
+    if !l.kernel { l.comment = "Linker: {linker}\0".bytes() }
     if l.kernel && l.machine != 62 { return Bad("PAX kernel profile requires EM_X86_64") }
     layout.collect(mut l, s, p)?
     layout.load(mut l, s)?

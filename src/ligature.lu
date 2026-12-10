@@ -97,7 +97,7 @@ fn linked(plan: front.Plan) -> () ! {Bad(str)} {
     resolve.run(mut state, plan)?
     resolve.visibility(mut state)
     resolve.settle(mut state)
-    writer.link(state, plan)?
+    writer.link(state, plan, "ligature {VERSION}")?
 }
 
 // The link's refusal as a value, or "" when it wrote its output.
