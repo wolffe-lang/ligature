@@ -12,6 +12,8 @@ import pathlib
 import subprocess
 import sys
 
+sys.dont_write_bytecode = True  # placement_lib is loaded by path; leave no __pycache__ in tests/
+
 R = pathlib.Path(__file__).resolve().parent.parent
 B = R / 'target/ligature'
 O = R / 'target/evidence/placement-oracles'
