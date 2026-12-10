@@ -26,7 +26,7 @@ for name,inputs in [('forward',[start,archive]),('backward',[archive,start])]:
     assert actual==expected,(name,actual,expected)
     assert len(actual)==4 and len(set(actual))==4
     assert all(e['parent']<e['object'] for e in edges),edges
-    call([BIN,'-nostdlib','-o',OUT/name,*inputs]);call([OUT/name])
+    call([BIN,'-nostdlib','-Wl,--provenance=sidecar','-o',OUT/name,*inputs]);call([OUT/name])
     rows.append({'case':name,'sequence':actual,'edges':edges})
 (OUT/'results.json').write_text(json.dumps(rows,indent=2)+'\n')
 print('lazy-order: forward/backward discovery matches LLD, four-member cyclic graph selected once; 0 SKIP')

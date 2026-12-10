@@ -65,13 +65,13 @@ counts={};hashes={}
 for label,ld in [('candidate',B),('oracle-'+a.lld,a.lld)]:
  out=O/label
  args=[ld,'-static','-o',out,objects[0],archive]
- args[1:1]=['-nostdlib'] if label=='candidate' else ['--no-relax','--emit-relocs']
+ args[1:1]=['-nostdlib','-Wl,--provenance=sidecar'] if label=='candidate' else ['--no-relax','--emit-relocs']
  call(args);call([B,'verify',out]);sites=validate(out);counts[label]=len(sites)
  assert {r['type'] for r in sites}=={257,261,275,277,282,283,286,311,312},sites
  assert call(['qemu-aarch64-static',out])==message
  hashes[label]=[hashlib.sha256(out.read_bytes()).hexdigest() for _ in range(2)]
  if label=='candidate':
-  repeat=O/'repeat';call([B,'-nostdlib','-static','-o',repeat,objects[0],archive]);assert repeat.read_bytes()==out.read_bytes()
+  repeat=O/'repeat';call([B,'-nostdlib','-Wl,--provenance=sidecar','-static','-o',repeat,objects[0],archive]);assert repeat.read_bytes()==out.read_bytes()
 result={'emulation':'explicit user mode, not native AArch64','emulator':call(['qemu-aarch64-static','--version']).decode(),'oracle':call([a.lld,'--version']).decode(),'site_counts':counts,'hashes_read_twice':hashes,'commands':commands}
 (O/('results-'+a.lld+'.json')).write_text(json.dumps(result,indent=2)+'\n')
 print('aarch64-live:',counts,'all nine types independently proved; candidate and oracle hello executed under qemu user mode; 0 SKIP')

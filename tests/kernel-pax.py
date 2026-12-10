@@ -32,7 +32,7 @@ for tier in selected:
  wolfs=[root] if root.exists() else [p for p in sorted(d.glob('kmain_paging.*.o')) if '.asm-' not in p.name]
  inputs=[d/'start.o',*sorted(d.glob('*.asm-*.o')),*wolfs,d/'kmain_paging.rt-none.a']
  hashes={p.name:sha(p) for p in inputs};links={};symbols={};proofs={}
- for name,ld,options in [('candidate',B,['-nostdlib']),('lld17',R/'.link-inputs/ld.lld',['--emit-relocs']),('lld18','ld.lld-18',['--emit-relocs']),('gnu','ld.bfd',['--emit-relocs','--no-relax'])]:
+ for name,ld,options in [('candidate',B,['-nostdlib','-Wl,--provenance=sidecar']),('lld17',R/'.link-inputs/ld.lld',['--emit-relocs']),('lld18','ld.lld-18',['--emit-relocs']),('gnu','ld.bfd',['--emit-relocs','--no-relax'])]:
   out=d/(name+'.elf')
   command=[ld,*options,'-static','-T',R/'tests/fixtures/pax-kernel.ld','-o',out,*inputs]
   if name=='lld17':
@@ -44,7 +44,7 @@ for tier in selected:
   call(tier+'-'+name+'-headers',['readelf','-lSW',out])
   if name=='candidate':
    call(tier+'-verify',[B,'verify',out]);view=snapshot(out,execute=False);assert not view['refused'],view['refused'][:10];proofs[name]=len(view['relocations'])
-   repeat=d/'repeat.elf';call(tier+'-determinism',[B,'-nostdlib','-static','-T',R/'tests/fixtures/pax-kernel.ld','-o',repeat,*inputs]);assert sha(repeat)==links[name]
+   repeat=d/'repeat.elf';call(tier+'-determinism',[B,'-nostdlib','-Wl,--provenance=sidecar','-static','-T',R/'tests/fixtures/pax-kernel.ld','-o',repeat,*inputs]);assert sha(repeat)==links[name]
    repeat.unlink()
  images=a.out/'images'/tier;images.mkdir(parents=True,exist_ok=True);shutil.copyfile(d/'candidate.elf',images/'kmain_paging.elf')
  call(tier+'-image',[a.pax/'tools/mkimage',images/'kmain_paging.elf',images/'kmain_paging.iso'],a.pax,env)

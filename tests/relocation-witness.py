@@ -31,7 +31,7 @@ call(['as','--64','-g',source,'-o',obj])
 rows=[]
 for label,linker in [('ligature',BIN),('lld','ld.lld-17'),('gnu','ld.bfd')]:
     path=OUT/label
-    call([linker,*(['-nostdlib'] if label=='ligature' else ['--emit-relocs']),'-static','-o',path,obj])
+    call([linker,*(['-nostdlib','-Wl,--provenance=sidecar'] if label=='ligature' else ['--emit-relocs']),'-static','-o',path,obj])
     view=snapshot(path)
     assert not view['refused'],(label,view['refused'])
     assert len(view['relocations'])>=3,(label,'missing retained sites')

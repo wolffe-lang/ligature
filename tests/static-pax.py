@@ -64,7 +64,7 @@ def main():
         try:
             checked([ROOT/'tools/oracle','--link-inputs',BASE,'--out',dest/'oracle',*objects],dest/'oracles')
             exe=dest/'program'
-            args=[BIN,'-static','-nostdlib','--gc-sections','--undefined=__wolf_rt_trap_at','--defsym=wolf_trap=__wolf_rt_trap_at','-o',exe,LIB/'crt1.o',LIB/'crti.o','--start-group',*objects,BASE/'libwolf_rt.a',LIB/'libc.a',LIB/'libunwind.a','--end-group',LIB/'crtn.o']
+            args=[BIN,'-static','-nostdlib','-Wl,--provenance=sidecar','--gc-sections','--undefined=__wolf_rt_trap_at','--defsym=wolf_trap=__wolf_rt_trap_at','-o',exe,LIB/'crt1.o',LIB/'crti.o','--start-group',*objects,BASE/'libwolf_rt.a',LIB/'libc.a',LIB/'libunwind.a','--end-group',LIB/'crtn.o']
             first=checked(args,dest/'link1');sha=digest(exe)
             print('LINK1',case.name,sha,flush=True)
             checked(args,dest/'link2');assert digest(exe)==sha,'nondeterministic link'
