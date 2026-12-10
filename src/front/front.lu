@@ -5,7 +5,8 @@ use binary
 /// The accepted cc-argument subset, without opening inputs or executing a linker. `provenance`
 /// says whether the link records provenance and where its manifest and retained relocations go:
 /// "none" (the default: nothing recorded), "sidecar" (a file beside the output) or "embed"
-/// (sections of the output itself). `scripts` are the `-T`
+/// (sections of the output itself). `strip` is "none" (the default), "debug" (`--strip-debug`: no `.debug_*`
+/// section) or "all" (`--strip-all`: no debug section and no symbol table). `scripts` are the `-T`
 /// operands in order (at most two); the link sorts them into `script` (the PAX kernel profile),
 /// `hot` and `cold` (wolf's placement profiles, `page` the cold profile's page size) once it has
 /// read them. `sort_section` is "name" when `--sort-section=name` was given.
@@ -30,6 +31,7 @@ pub struct Plan {
     resolve_only: bool,
     ordered: List[str],
     provenance: str,
+    strip: str,
 }
 
 fn value(s: str, option: str) -> str ! {Bad(str)} {
@@ -54,6 +56,11 @@ fn link_option(mut p: Plan, arg: str) -> () ! {Bad(str)} {
             return Bad("--provenance must be none, sidecar or embed, not {mode}")
         }
         p.provenance = mode
+    } else if arg == "--strip-all" {
+        p.strip = "all"
+    } else if arg == "--strip-debug" {
+        // --strip-all asks for more; neither order of the two weakens it.
+        if p.strip != "all" { p.strip = "debug" }
     } else if arg.starts_with("--undefined=") {
         (mut p.undefined).push(value(arg[12..], "--undefined")?)
     } else if arg.starts_with("--defsym=") {
@@ -98,6 +105,7 @@ pub fn parse(args: List[str]) -> Plan ! {Bad(str)} {
         resolve_only: false,
         ordered: List[str](),
         provenance: "none",
+        strip: "none",
     }
     var i: int = 0
     var operands = false
@@ -168,6 +176,8 @@ pub fn parse(args: List[str]) -> Plan ! {Bad(str)} {
         } else if a.starts_with("--undefined=") ||
             a.starts_with("--defsym=") ||
             a.starts_with("--provenance=") ||
+            a == "--strip-all" ||
+            a == "--strip-debug" ||
             a == "--gc-sections" ||
             a == "--start-group" ||
             a == "--end-group" {
@@ -226,7 +236,7 @@ pub fn emit(p: Plan) {
         print_raw(",\"sort_section\":{binary.quote(p.sort_section.bytes())}")
     }
     print(
-        ",\"static\":{p.static_link},\"nostdlib\":{p.nostdlib},\"gc_sections\":{p.gc},\"provenance\":{binary.quote(p.provenance.bytes())}}}",
+        ",\"static\":{p.static_link},\"nostdlib\":{p.nostdlib},\"gc_sections\":{p.gc},\"provenance\":{binary.quote(p.provenance.bytes())},\"strip\":{binary.quote(p.strip.bytes())}}}",
     )
 }
 
