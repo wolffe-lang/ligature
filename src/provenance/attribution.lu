@@ -309,6 +309,8 @@ pub fn discards(mut out: List[byte], l: layout.Layout, s: resolve.State) {
             var reason = ""
             if l.kernel && script.discards(name) {
                 reason = "script-DISCARD"
+            } else if l.strip_debug && layout.debug_section(name) {
+                reason = "strip-debug"
             } else if sec.flags & 2147483648 != 0 {
                 reason = "SHF_EXCLUDE"
             } else if s.objects[oi].discarded[si] {

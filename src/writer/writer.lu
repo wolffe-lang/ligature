@@ -449,7 +449,7 @@ fn emit_text(mut out: List[byte], text: str) { for b in text.bytes() { (mut out)
 /// Build and write a static ET_EXEC, naming `linker` in .comment; `verify_output` re-reads it
 /// before success is reported.
 pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
-    var l = layout.read_for(s, p.script.len != 0)?
+    var l = layout.read_for(s, p.script.len != 0, p.strip != "none")?
     l.hot = p.hot.len != 0
     l.page = if p.cold.len != 0 then p.page else 0
     // Every hosted output names its linker in .comment (`linker` is "ligature VERSION"), so an
@@ -492,7 +492,9 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
     if failure.len > 0 { return Bad(failure[0]) }
     relocate.got(mut l, s)?
     let symtab = l.outputs.len
-    let indices = symbols(mut l, s, recording)?
+    // --strip-all writes no symbol table (and is refused where provenance would need one).
+    var indices = List[int]()
+    if p.strip != "all" { indices = symbols(mut l, s, recording)? }
     // Asked for as a sidecar, the retained relocations and the manifest go to the sidecar file;
     // embedded, they are the output's own sections, as before the sidecar existed.
     let embed = p.provenance == "embed"
