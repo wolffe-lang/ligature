@@ -50,7 +50,8 @@ pub struct Output {
 /// atoms[object_atoms[o]..object_atoms[o + 1]] and its relocations
 /// relocs[object_relocs[o]..object_relocs[o + 1]]. got_data is the GOT's bytes, placed at
 /// got_offset in output got_output. `comment` is the linker's own `.comment` string, NUL included,
-/// placed first in `.comment` (empty: none, as in the PAX kernel profile).
+/// placed first in `.comment` (empty: none, as in the PAX kernel profile). `strip_debug`: no input
+/// debug section (`debug_section`) became an atom (`--strip-debug`, `--strip-all`).
 pub struct Layout {
     atoms: List[Atom],
     locations: List[List[int]],
@@ -68,6 +69,7 @@ pub struct Layout {
     hot: bool,
     page: int,
     comment: List[byte],
+    strip_debug: bool,
     machine: int,
     got_output: int,
     got_offset: int,
@@ -232,10 +234,15 @@ fn supported(machine: int, k: int) -> bool {
 }
 
 /// Read selected input sections and relocation tables, refusing unsupported forms.
-pub fn read(s: resolve.State) -> Layout ! {Bad(str)} { read_for(s, false)? }
+pub fn read(s: resolve.State) -> Layout ! {Bad(str)} { read_for(s, false, false)? }
+
+/// Whether an input section is debug information, which `--strip-debug` and `--strip-all` leave out.
+pub fn debug_section(name: str) -> bool {
+    name.starts_with(".debug_") || name.starts_with(".zdebug_")
+}
 
 /// Read the selected profile, applying explicit discard before decoding its payload.
-pub fn read_for(s: resolve.State, kernel: bool) -> Layout ! {Bad(str)} {
+pub fn read_for(s: resolve.State, kernel: bool, strip_debug: bool) -> Layout ! {Bad(str)} {
     var l = Layout {
         atoms: List[Atom](),
         locations: List[List[int]](),
@@ -253,6 +260,7 @@ pub fn read_for(s: resolve.State, kernel: bool) -> Layout ! {Bad(str)} {
         hot: false,
         page: 0,
         comment: List[byte](),
+        strip_debug: strip_debug,
         machine: if s.objects.len == 0 then 62 else s.objects[0].image.machine,
         got_output: 0,
         got_offset: 0,
@@ -301,6 +309,7 @@ pub fn read_for(s: resolve.State, kernel: bool) -> Layout ! {Bad(str)} {
             let sec = copy s.objects[oi].image.sections[si]
             let name = s.objects[oi].names[si]
             if kernel && script.discards(name) ||
+                strip_debug && debug_section(name) ||
                 s.objects[oi].discarded[si] ||
                 sec.kind == 2 ||
                 sec.kind == 3 ||
