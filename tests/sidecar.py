@@ -70,7 +70,7 @@ run(['musl-gcc', '-c', other_source, '-o', other_obj])
 
 
 def link(output, *extra, objects=(obj,)):
-    run([BIN, '-o', output, *objects, '-lpthread', '-ldl', '-lm', '-Wl,--gc-sections', *extra])
+    run([BIN, '-Wl,--provenance=sidecar', '-o', output, *objects, '-lpthread', '-ldl', '-lm', '-Wl,--gc-sections', *extra])
     return output
 
 

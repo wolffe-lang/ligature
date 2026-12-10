@@ -48,7 +48,7 @@ limine_first: .quad 55
 outputs={};bounds={};names=['__pax_image_start','__pax_text_start','__pax_text_end','__pax_rodata_start','__pax_rodata_end','__pax_data_start','__pax_image_end']
 for label,ld in [('candidate',B),('lld17','ld.lld-17'),('gnu','ld.bfd')]:
  out=O/label;args=[ld,'-static','-T',SCRIPT,'-o',out,first,second]
- if label=='candidate':args.insert(1,'-nostdlib')
+ if label=='candidate':args[1:1]=['-nostdlib','-Wl,--provenance=sidecar']
  else:args.insert(1,'--emit-relocs')
  call(args);b,secs,loads=elf(out);outputs[label]=out
  assert struct.unpack_from('<Q',b,24)[0]==0xffffffff80000000
@@ -80,7 +80,7 @@ for label,ld in [('candidate',B),('lld17','ld.lld-17'),('gnu','ld.bfd')]:
    records=json.loads(call([B,'explain',out,'--discarded',name]).stdout)
    assert all(r['reason']=='script-DISCARD' for r in records)
 assert bounds['candidate']==bounds['lld17']==bounds['gnu'],bounds
-again=O/'repeat';call([B,'-nostdlib','-T',SCRIPT,'-o',again,first,second]);assert files['same_files'](again,outputs['candidate'])
+again=O/'repeat';call([B,'-nostdlib','-Wl,--provenance=sidecar','-T',SCRIPT,'-o',again,first,second]);assert files['same_files'](again,outputs['candidate'])
 for name,source,reason in [('orphan','.section .orphan,"a",@progbits\n.quad 0','allocated orphan'),('tls','.section .tdata,"awT",@progbits\n.quad 0','allocated orphan'),('conflict','.global __pax_image_end\n.set __pax_image_end,1','conflicts')]:
  bad=obj(name,source);sentinel=O/'sentinel';sentinel.write_bytes(b'unchanged');call([B,'-nostdlib','-T',SCRIPT,'-o',sentinel,first,bad],1,reason);assert sentinel.read_bytes()==b'unchanged'
 call([B,'-T',SCRIPT,first],1,'requires -nostdlib');call([B,'-nostdlib','-T',SCRIPT,'-T',SCRIPT,first],1,'duplicate -T')

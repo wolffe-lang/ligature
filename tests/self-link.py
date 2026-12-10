@@ -48,7 +48,7 @@ call('objects',[wolf,'build','--no-cache','--emit=obj',ROOT/'src/ligature.lu','-
 objects=sorted(object_dir.glob('*.o'))
 assert len(objects)>1,'self-link compiler module object set is missing'
 def link_args(inputs):
-    return ['-static','-nostdlib','--gc-sections','--undefined=__wolf_rt_trap_at','--defsym=wolf_trap=__wolf_rt_trap_at',LIB/'crt1.o',LIB/'crti.o','--start-group',*inputs,RUNTIME,LIB/'libc.a',LIB/'libunwind.a','--end-group',LIB/'crtn.o']
+    return ['-static','-nostdlib','-Wl,--provenance=sidecar','--gc-sections','--undefined=__wolf_rt_trap_at','--defsym=wolf_trap=__wolf_rt_trap_at',LIB/'crt1.o',LIB/'crti.o','--start-group',*inputs,RUNTIME,LIB/'libc.a',LIB/'libunwind.a','--end-group',LIB/'crtn.o']
 args=link_args(objects)
 first=OUT/'ligature-first';second=OUT/'ligature-second';third=OUT/'ligature-third'
 def same(a,b):

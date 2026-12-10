@@ -72,7 +72,7 @@ def main():
     rows = []
     for name, linker in [('bundle-cc-lld', extracted / 'cc'), ('ligature', ROOT / 'target/ligature')]:
         exe = out / name
-        call([linker, '-static', '-o', exe, obj, extracted / 'libwolf_rt.a', '-lpthread', '-ldl', '-lm',
+        call([linker, '-static', *(['-Wl,--provenance=sidecar'] if name == 'ligature' else []), '-o', exe, obj, extracted / 'libwolf_rt.a', '-lpthread', '-ldl', '-lm',
               '-Wl,--gc-sections', '-Wl,--undefined=__wolf_rt_trap_at', '-Wl,--defsym=wolf_trap=__wolf_rt_trap_at'], env=env)
         result = call([exe])
         assert (result.stdout, result.stderr) == (b'hello, wolf\n', b''), (name, result)

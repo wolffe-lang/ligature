@@ -64,7 +64,7 @@ def fixtures():
         rows.append(dict(name=name, argv=command(relative), stderr=f'ligature: {message(relative)}\n'))
 
     read = lambda p: ['roundtrip', p]
-    link = lambda p: ['-nostdlib', '-o', 'target/evidence/region-payload/output', p]
+    link = lambda p: ['-nostdlib', '-Wl,--provenance=sidecar', '-o', 'target/evidence/region-payload/output', p]
     row('read-x86.o', object_bytes(relocation=999999), read, lambda _: 'unknown x86-64 relocation 999999 (AMD64 psABI 1.0 section 4.4)')
     row('read-arm.o', object_bytes(machine=183, relocation=313), read, lambda _: 'unsupported AArch64 relocation 313 (AAELF64 2025Q1 section 6)')
     row('archive-reloc.a', archive(object_bytes(relocation=999999)), read, lambda _: 'unknown x86-64 relocation 999999 (AMD64 psABI 1.0 section 4.4)')

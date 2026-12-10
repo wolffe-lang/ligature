@@ -29,7 +29,7 @@ h=hs[ns];names=obj[h[4]:h[4]+h[5]]
 strings=next(h for h in hs if names[h[0]:].split(b'\0',1)[0]==b'.strtab')
 at=obj.index(b'target\0',strings[4],strings[4]+strings[5]);obj[at]=255
 source=out/'byte-name.o';source.write_bytes(obj);exe=out/'byte-name'
-r=subprocess.run([BIN,'-nostdlib','-o',exe,source],capture_output=True);assert r.returncode==0,r.stderr
+r=subprocess.run([BIN,'-nostdlib','-Wl,--provenance=sidecar','-o',exe,source],capture_output=True);assert r.returncode==0,r.stderr
 manifest=files['load'](exe)['manifest'];d=c['decode'](manifest)
 legacy_name=bytes([195,191]).decode('latin1')+'arget'
 assert any(s['name']==legacy_name for s in d['symbols'])

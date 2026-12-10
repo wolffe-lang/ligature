@@ -58,7 +58,7 @@ def main():
         call([WOLF, 'build', '--no-cache', '--emit=obj', source, '-o', objects_dir / 'main.o'])
         objects = sorted(objects_dir.glob('*.o'))
         assert objects and (case != 'self-link' or len(objects) > 1)
-        link_args = ['-static', '-nostdlib', '--gc-sections', '--undefined=__wolf_rt_trap_at', '--defsym=wolf_trap=__wolf_rt_trap_at', LIB / 'crt1.o', LIB / 'crti.o', '--start-group', *objects, BUNDLE / 'libwolf_rt.a', LIB / 'libc.a', LIB / 'libunwind.a', '--end-group', LIB / 'crtn.o']
+        link_args = ['-static', '-nostdlib', '-Wl,--provenance=sidecar', '--gc-sections', '--undefined=__wolf_rt_trap_at', '--defsym=wolf_trap=__wolf_rt_trap_at', LIB / 'crt1.o', LIB / 'crti.o', '--start-group', *objects, BUNDLE / 'libwolf_rt.a', LIB / 'libc.a', LIB / 'libunwind.a', '--end-group', LIB / 'crtn.o']
         times = {}
         hashes = {}
         for name, linker in [('baseline', baseline), ('candidate', ROOT / 'target/ligature')]:

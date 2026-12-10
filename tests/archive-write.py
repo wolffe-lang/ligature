@@ -47,7 +47,7 @@ run(['nm','--print-armap',archive]);run([BIN,'roundtrip',archive])
 # the unused duplicate definition must not be extracted by the lazy link.
 for name,ld in [('ligature',BIN),('lld','ld.lld-17'),('gnu','ld.bfd')]:
     output=OUT/name;args=[ld,'-static','-o',output,entry,archive]
-    if name=='ligature':args.insert(1,'-nostdlib')
+    if name=='ligature':args[1:1]=['-nostdlib','-Wl,--provenance=sidecar']
     run(args);run([output],7)
     if name=='ligature':run([BIN,'verify',output])
 # GNU's archive is a behavioral control, not a byte-layout requirement.

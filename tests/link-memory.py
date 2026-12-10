@@ -151,13 +151,13 @@ def objects(cases):
 
 def link_argv(linker, objs, output):
     # The released compiler's cc-shaped --linker line (the line in ligature#32).
-    return [linker, '-o', output, *objs, BUNDLE / 'libwolf_rt.a', '-lpthread', '-ldl', '-lm', '-Wl,--gc-sections']
+    return [linker, '-Wl,--provenance=sidecar', '-o', output, *objs, BUNDLE / 'libwolf_rt.a', '-lpthread', '-ldl', '-lm', '-Wl,--gc-sections']
 
 
 def captured_argv(linker, capture, output):
     """A captured cc-shaped line: link.json's `stashed` argv, `@`-paths relative to the capture."""
     stashed = json.loads((capture / 'link.json').read_text())['stashed']
-    argv, i = [linker], 0
+    argv, i = [linker, '-Wl,--provenance=sidecar'], 0
     while i < len(stashed):
         if stashed[i] == '-o':
             argv += ['-o', output]
@@ -271,7 +271,7 @@ def scaling(linker, base):
         exe = OUT / 'scaling' / str(members) / 'program'
         best = None
         for _ in range(2):
-            result = measured([linker, '-static', '-nostdlib', '--gc-sections', '-o', exe, entry, archive], SCALING_CAP)
+            result = measured([linker, '-static', '-nostdlib', '-Wl,--provenance=sidecar', '--gc-sections', '-o', exe, entry, archive], SCALING_CAP)
             if result['status'] != 0:
                 record(row, result)
                 fail(row, f'synthetic link of {members} members failed: {result["stderr_tail"].strip()[-200:]}')

@@ -10,7 +10,7 @@ marker=OUT/'marker.s';marker_obj=OUT/'marker.o'
 marker.write_text('.section .text.ligature_hello_marker,"ax",@progbits\n.global ligature_hello_marker\n.type ligature_hello_marker,@function\nligature_hello_marker: ret\n ud2\n.size ligature_hello_marker,.-ligature_hello_marker\n.section .note.GNU-stack,"",@progbits\n')
 subprocess.run(['as','--64',marker,'-o',marker_obj],check=True)
 env=dict(os.environ,LIGATURE_SYSROOT='/usr/lib/x86_64-linux-musl')
-p=subprocess.run([ROOT/'target/ligature','-o',exe,obj,marker_obj,'-lpthread','-ldl','-lm','-Wl,--gc-sections','-fuse-ld=lld'],env=env,capture_output=True)
+p=subprocess.run([ROOT/'target/ligature','-Wl,--provenance=sidecar','-o',exe,obj,marker_obj,'-lpthread','-ldl','-lm','-Wl,--gc-sections','-fuse-ld=lld'],env=env,capture_output=True)
 assert p.returncode==0,p.stderr
 p=subprocess.run([exe],capture_output=True);assert (p.stdout,p.stderr,p.returncode)==(b'cc frontend\n',b'',0),(p.stdout,p.stderr,p.returncode)
 print('cc frontend: exact compiler-style option subset links and runs; 0 SKIP')

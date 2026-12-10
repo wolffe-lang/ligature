@@ -28,7 +28,7 @@ pointer: .quad target
 target: .quad {value}
 .section .note.GNU-stack,"",@progbits
 ''')
-    call(['as','--64',source,'-o',obj]);call([BIN,'-nostdlib','-o',exe,obj])
+    call(['as','--64',source,'-o',obj]);call([BIN,'-nostdlib','-Wl,--provenance=sidecar','-o',exe,obj])
     return decode(exe)
 a,sections,doc,prov=link(41)
 assert doc['coverage']=='bytes-and-patches'
@@ -51,7 +51,7 @@ assert any(x.get('name')=='target' for x in answer)
 assert json.loads(call([BIN,'explain',exe,'--why','target']).stdout)
 call([BIN,'explain',exe,'--symbol','absent'],1)
 call([BIN,'explain',exe,'--address','0xffffffffffffffffffff'],1)
-call([BIN,'-nostdlib','-o',exe,obj]);assert exe.read_bytes()==a and files['load'](exe)['side']==side
+call([BIN,'-nostdlib','-Wl,--provenance=sidecar','-o',exe,obj]);assert exe.read_bytes()==a and files['load'](exe)['side']==side
 b,sections2,doc2,prov2=link(42)
 assert len(a)==len(b)
 allowed=[]
