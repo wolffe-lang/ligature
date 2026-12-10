@@ -12,6 +12,8 @@ ELF offsets and lengths are unsigned 64-bit integers; arithmetic is checked.
 `inputs`, `libraries`, `search_paths`, `undefined` and `definitions` are
 convenience projections, not permission to reorder archive/library searches.
 `output` names the output; `static`, `nostdlib` and `gc_sections` are booleans.
+`provenance` is `"none"` (the default: the link records no provenance),
+`"sidecar"` or `"embed"`, as `--provenance=` (or `-Wl,--provenance=`) asks.
 The optional `scripts` projection lists the `-T` inputs in order (at most two);
 `script` repeats it when there is exactly one. `sort_section` is `"name"` when
 `--sort-section=name` was given (no other sort is accepted). A plan is
@@ -91,7 +93,21 @@ bytes. The exact validated script descriptor is also an original hashed input.
 Older `coverage: "sections"` files remain verifiable but `explain` refuses them.
 No sidecar, signature scheme or general linker-script format is implemented.
 
+## Linker identity: `.comment`
+
+Every hosted output has a `.comment` section (`SHT_PROGBITS`, `SHF_MERGE |
+SHF_STRINGS`, entry size 1, not allocated) whose first string is
+`Linker: ligature VERSION` and a NUL, `VERSION` being what `--version` prints.
+The inputs' own `.comment` strings follow it, in input order, unmerged. With
+provenance asked for, the manifest records the linker's string as generated
+bytes of `.comment` and the inputs' strings by member. The PAX kernel profile
+discards `.comment`, so kernel images carry none.
+
 ## `.note.wolf.link`
+
+Written only when the link asks for provenance (`--provenance=sidecar` or
+`embed`); an output linked without it has no note and no manifest, and
+`verify` reports `provenance: none recorded (linked without --provenance)`.
 
 ELF `SHT_NOTE`, alignment 4, not allocated. The ELF note header is three
 little-endian u32 values: `namesz=5`, `descsz=96`, `type=1`. The owner bytes

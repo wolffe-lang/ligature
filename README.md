@@ -6,11 +6,16 @@ a measured AArch64 static-link subset.
 **It links a static x86-64 hello that runs on Linux and PAX, and PAX paging
 kernels that boot under BIOS and UEFI.** It reads GNU
 archives, resolves symbols, collects sections, applies the measured relocation
-set and writes an executable with retained relocations and a verifiable
-byte-and-patch provenance manifest. By default the manifest and the retained
-relocations go to a sidecar file beside the executable, `OUTPUT.provenance`;
-`--provenance=embed` (or `-Wl,--provenance=embed`) keeps them in the executable
-instead, byte for byte as before the sidecar existed.
+set and writes an executable. Every executable names its linker in `.comment`
+(`Linker: ligature VERSION`), as other linkers do.
+
+**A link records provenance only when asked.** `-Wl,--provenance=sidecar` asks
+for retained relocations and a verifiable byte-and-patch provenance manifest in a
+sidecar file beside the executable, `OUTPUT.provenance`. `-Wl,--provenance=embed`
+keeps them in the executable itself instead. Without either (or with
+`--provenance=none`), the link hashes no input and writes no manifest, sidecar,
+retained relocation or seal. Earlier versions wrote the sidecar by default: a
+build that relied on it now asks for it with `-Wl,--provenance=sidecar`.
 
 ## Build and use
 
@@ -29,16 +34,21 @@ target/ligature roundtrip libwolf_rt.a
 target/ligature archive libexample.a first.o second.o
 target/ligature script-plan tests/fixtures/pax-kernel.ld
 target/ligature verify hello
-target/ligature explain hello --symbol main
-target/ligature explain hello --why main
+# explain answers from provenance, which a link records only when asked:
+target/ligature -Wl,--provenance=sidecar -o hello-traced hello.o libwolf_rt.a -lpthread -ldl -lm
+target/ligature explain hello-traced --symbol main
+target/ligature explain hello-traced --why main
 target/ligature --print-plan -o hello hello.o libwolf_rt.a -lpthread -ldl -lm -Wl,--gc-sections
 ```
 
 `inspect` writes byte-preserving JSON Lines. `roundtrip` checks parsed table
 fields by re-serialization, without rewriting the input. `verify` checks ELF
 header consistency, section indices, segment coverage and overlap, alignment,
-entry placement, the TLS template, provenance digests, complete file coverage
-and patch-byte claims when present. `explain` queries symbols, virtual addresses
+entry placement and the TLS template. Where the link recorded provenance, it also
+checks the provenance digests, complete file coverage and patch-byte claims;
+where it did not, it says `provenance: none recorded (linked without
+--provenance)`. Every link re-reads its own output this way before it reports
+success. `explain` refuses an output that records no provenance, by name. `explain` queries symbols, virtual addresses
 and extraction paths; `--dependencies SYMBOL` shows section relocation causes and
 `--discarded SECTION` shows selected-input discard reasons. Ambiguous locals require `--input MEMBER_ORDINAL`. Unknown options and unsupported formats
 fail by name on stderr. ELF32, big-endian ELF, REL relocations, BSD archives, thin archives and extended
@@ -341,12 +351,13 @@ including 17,765 newly explicit discard/consumed-metadata records. Legacy JSON
 manifests remain readable by `verify` and `explain`; no debug sites are omitted. Unwind data has no generated unwind header, strings are not merged,
 and general linker scripts and Mach-O remain future work.
 
-**Where the provenance lives.** The note is always in the executable. Its flags
-word (at note offset 24) says where the rest is. With flags 0 (the embedded
-form) the manifest is the executable's own `.wolf.link.manifest` section, the
-retained relocations are its `SHT_RELA` sections, the note's sizes name the
-manifest section, and its first digest is the manifest's. With flags 1 (the
-default) the executable keeps no manifest and no `SHT_RELA` section; the note's
+**Where the provenance lives.** A link that asks for provenance puts the note
+in the executable. Its flags word (at note offset 24) says where the rest is.
+With flags 0 (`--provenance=embed`) the manifest is the executable's own
+`.wolf.link.manifest` section, the retained relocations are its `SHT_RELA`
+sections, the note's sizes name the manifest section, and its first digest is
+the manifest's. With flags 1 (`--provenance=sidecar`) the executable keeps no
+manifest and no `SHT_RELA` section; the note's
 size field is the sidecar's size, its offset field is 0, and its first digest is
 the whole sidecar's. Either way the second digest is the executable's own, with
 both digest slots zero. The sidecar, `OUTPUT.provenance`, is: a 40-byte head
@@ -359,7 +370,9 @@ that describes the executable it sits beside. `verify` and `explain` read the
 sidecar beside the file they are given, and refuse by name when it is missing,
 altered, or another output's; `inspect` lists the sidecar's retained
 relocations after the executable's own sections. The executable runs without
-its sidecar; only its provenance is lost.
+its sidecar; only its provenance is lost. A link that does not ask writes no
+note, no manifest and no sidecar, and removes a sidecar an earlier link left
+beside the same output, which would no longer describe it.
 
 The exact PAX profile is qualified against real native and release paging-kernel
 inputs: 66,882 and 60,768 retained relocation sites independently validated,
