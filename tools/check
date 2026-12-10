@@ -15,3 +15,5 @@ python3 -I tests/link-cost.py
 # and the linker's own link under 256 MiB, under a 512 MiB address-space cap, and N/10N/100N
 # synthetic archives linear in memory and time.
 python3 -I tests/link-memory.py
+# The evidence directory CI uploads takes only names its artifact store accepts.
+python3 -I tests/evidence-names.py
