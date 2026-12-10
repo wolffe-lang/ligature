@@ -10,6 +10,8 @@ Small ELF64 objects written here (tests/placement_lib.py, no assembler: any host
       with a section header made to point past the end of the file it exits 1
   D4  every hosted-profile output carries .comment `Linker: ligature VERSION` (the version --version prints)
   D5  `ligature explain` on a default output exits 2 and says the output records no provenance
+  D6  inputs that carry their own .comment: the output's .comment holds ligature's string first, then the
+      inputs' strings in input order; the default, sidecar and embedded forms all pass `ligature verify`
 Exit 0 when every row holds; prints each row's name."""
 import importlib.util
 import pathlib
@@ -94,6 +96,24 @@ e = subprocess.run([B, 'explain', out, '--symbol', 'work'], capture_output=True)
 said = e.stderr.decode(errors='replace')
 row('D5-explain-without-provenance', e.returncode == 2 and 'records no provenance' in said,
     f'explain rc={e.returncode} {said.strip()[:200]!r}')
+
+noted = lib.obj(O / 'noted.o', [('.text.noted', 'noted', lib.body(2))], comment=b'GCC: (fixture) 1\0')
+both = [lib.start(O / 'noted-start.o'), noted]
+forms = {}
+for form, extra in (('default', ()), ('sidecar', ('-Wl,--provenance=sidecar',)), ('embed', ('-Wl,--provenance=embed',))):
+    target = O / ('noted-' + form)
+    for x in (target, pathlib.Path(str(target) + '.provenance')):
+        x.unlink(missing_ok=True)
+    lp = subprocess.run([B, '-nostdlib', *extra, '-o', target, *both], capture_output=True)
+    vp = subprocess.run([B, 'verify', target], capture_output=True) if lp.returncode == 0 else lp
+    text = b''
+    if lp.returncode == 0:
+        data, sec, _ = lib.read(target)
+        c = sec.get('.comment')
+        text = bytes(data[c[4]:c[4] + c[5]]) if c else b''
+    forms[form] = (lp.returncode, vp.returncode, text)
+row('D6-comment-ahead-of-inputs', all(f[0] == 0 and f[1] == 0 and f[2] == want + b'\0GCC: (fixture) 1\0'
+                                      for f in forms.values()), f'{forms}')
 
 failed = [n for n, ok in rows if not ok]
 print(f'provenance default: {len(rows) - len(failed)} of {len(rows)} rows hold; 0 SKIP' + (f'; red: {", ".join(failed)}' if failed else ''))
