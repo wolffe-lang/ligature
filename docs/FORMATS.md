@@ -14,6 +14,8 @@ convenience projections, not permission to reorder archive/library searches.
 `output` names the output; `static`, `nostdlib` and `gc_sections` are booleans.
 `provenance` is `"none"` (the default: the link records no provenance),
 `"sidecar"` or `"embed"`, as `--provenance=` (or `-Wl,--provenance=`) asks.
+`strip` is `"none"` (the default), `"debug"` (`--strip-debug`) or `"all"`
+(`--strip-all`, which wins when both are given).
 The optional `scripts` projection lists the `-T` inputs in order (at most two);
 `script` repeats it when there is exactly one. `sort_section` is `"name"` when
 `--sort-section=name` was given (no other sort is accepted). A plan is
@@ -186,7 +188,8 @@ truth. The independent test encoder reconstructs the exact compact bytes.
 
 New metadata adds `discarded`: each absent selected-input section records its
 member, section index/name, size and cause (`GC-unreachable`, `duplicate-COMDAT`,
-`SHF_EXCLUDE`, regenerated metadata, consumed group metadata or stack policy).
+`SHF_EXCLUDE`, `strip-debug` for a debug section a strip option left out,
+regenerated metadata, consumed group metadata or stack policy).
 Unselected archive members are not read and are not called discarded sections.
 `explain --discarded SECTION [--input N]` returns these records; legacy files
 without causes refuse that query explicitly. `explain --dependencies SYMBOL`
