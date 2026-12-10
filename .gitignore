@@ -3,3 +3,4 @@ target/
 .lu-cache/
 *.dSYM/
 .link-inputs/
+ci/inputs/
