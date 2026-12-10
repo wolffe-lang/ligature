@@ -731,7 +731,8 @@ pub fn link(s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
 }
 
 /// Re-read a written executable with ligature's own reader and verify it: headers, tables,
-/// segments and the provenance seal. The link calls it after its own state is freed.
+/// segments and, when the link recorded provenance, its seal. The link calls it after its own
+/// state is freed.
 pub fn verify_output(path: str) -> () ! {Bad(str)} {
     let fd = fs_open(path) else |_| { return Bad("cannot reopen output for verify") }
     defer fs_close(fd) else |_| {}

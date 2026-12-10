@@ -14,6 +14,11 @@ fn load(path: str) -> json.Value ! {Bad(str)} {
     let image = elf.parse(input)?
     verify.check(image)?
     provenance.check(input, image, path)?
+    if !provenance.recorded(input, image)? {
+        return Bad(
+            "{path} records no provenance: link it with -Wl,--provenance=sidecar (or embed) to explain it",
+        )
+    }
     let doc = provenance.document(input, image, path)?
     if provenance.text(doc, "coverage")? != "bytes-and-patches" {
         return Bad("explain requires byte-and-patch provenance")
