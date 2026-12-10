@@ -16,12 +16,13 @@ def object_file(path,code,relocs,value=P,machine=183):
 def case(name,code,relocs,value=P,reason=None):
  obj=O/(name+'.o');out=O/name;object_file(obj,code,relocs,value)
  out.write_bytes(b'unchanged')
- p=subprocess.run([B,'-nostdlib','-o',out,obj],capture_output=True,timeout=30)
+ # The sites are read from the retained relocations, which a link records only when asked.
+ p=subprocess.run([B,'-nostdlib','-Wl,--provenance=sidecar','-o',out,obj],capture_output=True,timeout=30)
  if reason:
   assert p.returncode==1 and reason.encode() in p.stderr,(name,p.returncode,p.stderr)
   assert out.read_bytes()==b'unchanged'
  else:
-  assert p.returncode==0,(name,p.stderr);validate(out)
+  assert p.returncode==0,(name,p.stderr);assert validate(out) or not relocs,(name,'no retained sites read')
  rows.append({'name':name,'status':p.returncode,'stderr':p.stderr.decode()});return out
 word=lambda n:struct.pack('<I',n)
 for k,opcode in [(282,0x14000000),(283,0x94000000)]:
