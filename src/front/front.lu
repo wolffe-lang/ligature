@@ -97,7 +97,7 @@ pub fn parse(args: List[str]) -> Plan ! {Bad(str)} {
         print_plan: false,
         resolve_only: false,
         ordered: List[str](),
-        provenance: "none",
+        provenance: "sidecar",
     }
     var i: int = 0
     var operands = false
