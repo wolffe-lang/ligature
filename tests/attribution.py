@@ -94,7 +94,7 @@ for index in (1,2):
     src=OUT/f'local{index}.s';o=OUT/f'local{index}.o'
     src.write_text('.data\n.local duplicate\nduplicate: .quad 1\n.section .note.GNU-stack,"",@progbits\n')
     call(['as','--64',src,'-o',o]);others.append(o)
-ambiguous=OUT/'ambiguous';call([BIN,'-nostdlib','-o',ambiguous,obj,*others])
+ambiguous=OUT/'ambiguous';call([BIN,'-nostdlib','-Wl,--provenance=sidecar','-o',ambiguous,obj,*others])
 call([BIN,'explain',ambiguous,'--symbol','duplicate'],1)
 rows=json.loads(call([BIN,'explain',ambiguous,'--symbol','duplicate','--input','1']).stdout)
 assert len(rows)==1 and rows[0]['member']==1
@@ -124,7 +124,7 @@ ret
 .section .note.GNU-stack,"",@progbits
 ''')
 call(['as','--64',source,'-o',obj]);gc=OUT/'gc-causes'
-call([BIN,'-nostdlib','--gc-sections','-o',gc,obj])
+call([BIN,'-nostdlib','--gc-sections','-Wl,--provenance=sidecar','-o',gc,obj])
 for section,reason in [('.text.dead','GC-unreachable'),('.excluded','SHF_EXCLUDE'),('.note.GNU-stack','consumed-stack-policy'),('.symtab','regenerated-metadata')]:
     rows=json.loads(call([BIN,'explain',gc,'--discarded',section]).stdout)
     assert len(rows)==1 and rows[0]['reason']==reason,(section,rows)
