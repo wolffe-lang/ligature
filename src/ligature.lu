@@ -35,6 +35,7 @@ fn execute(args: List[str]) -> () ! {Bad(str)} {
     var plan = front.parse(args)?
     if plan.print_plan { front.emit(plan); return }
     sort_scripts(mut plan)?
+    strip_allowed(plan)?
     if !plan.nostdlib {
         let root = env_get("LIGATURE_SYSROOT") else |e| match e {
             missing => "/usr/lib/wolf-musl",
@@ -88,6 +89,20 @@ fn sort_scripts(mut plan: front.Plan) -> () ! {Bad(str)} {
         if plan.hot.len != 0 || plan.cold.len != 0 {
             return Bad("the PAX kernel profile takes no placement script")
         }
+    }
+}
+
+// --strip-all leaves no symbol table, and retained relocations name output symbols by index; the
+// kernel profile's script decides its sections and takes no strip option.
+fn strip_allowed(plan: front.Plan) -> () ! {Bad(str)} {
+    if plan.strip == "none" { return }
+    if plan.script.len != 0 {
+        return Bad("the PAX kernel profile takes no strip option (--strip-{plan.strip})")
+    }
+    if plan.strip == "all" && plan.provenance != "none" {
+        return Bad(
+            "--strip-all cannot be combined with --provenance={plan.provenance}: retained relocations name output symbols, and --strip-all writes none",
+        )
     }
 }
 
