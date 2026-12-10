@@ -16,7 +16,7 @@ def decode(path):
    if s[1]!=8 and s[2]&2 and s[3]<=address and address+width<=s[3]+s[5]:return int.from_bytes(b[s[4]+address-s[3]:s[4]+address-s[3]+width],'little')
   raise AssertionError(('unmapped address',hex(address),width))
  rows=[]
- # The retained RELA sites are wherever the output's provenance note says: the sidecar by default.
+ # The retained RELA sites are wherever the output's provenance note says: the sidecar unless embedded.
  if '.note.wolf.link' in names:tables=[(t['link'],t['info'],t['entries']) for t in files['load'](path)['tables']]
  else:tables=[(t[6],t[7],b[t[4]:t[4]+t[5]]) for t in sh if t[1]==4]
  for link,index,entries in tables:

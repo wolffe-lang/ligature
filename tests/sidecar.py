@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""The provenance sidecar: where a default link puts its manifest and retained relocations.
+"""The provenance sidecar: where a link that asks for it (-Wl,--provenance=sidecar) puts its manifest
+and retained relocations. A link that does not ask records no provenance (tests/provenance-default.py).
 
 Rows, each PASS or FAIL <row>: (each fails by name when the two links every row reads fail):
-  sidecar-default      a default link writes OUTPUT and OUTPUT.provenance; the output keeps the
+  sidecar-default      a sidecar link writes OUTPUT and OUTPUT.provenance; the output keeps the
                        116-byte note (flags 1, the sidecar's size and digest) and no manifest or
                        SHT_RELA section; every head, record and digest checks independently; the
                        program runs and `ligature verify` passes
@@ -11,7 +12,8 @@ Rows, each PASS or FAIL <row>: (each fails by name when the two links every row 
                        sidecar's, byte for byte, and its metadata differs only in what describes the
                        output file itself (output, ranges, sections)
   sidecar-determinism  two links of each form are the same files
-  sidecar-option       an unknown --provenance value is refused by name
+  sidecar-option       an unknown --provenance value is refused by name; the plan names the mode,
+                       none by default
   sidecar-inspect      inspect shows the sidecar's retained relocations as the embedded form's
   sidecar-explain      explain answers from the sidecar, and refuses when it is missing
   sidecar-refusals     verify refuses, by name: a missing sidecar, an altered sidecar, another
@@ -161,7 +163,7 @@ def option_row():
     assert plan['provenance'] == 'embed'
     plan = json.loads(run([BIN, '--print-plan', '-o', 'x', 'x.o', '-Wl,--provenance=none']).stdout)
     assert plan['provenance'] == 'none'
-    assert json.loads(run([BIN, '--print-plan', '-o', 'x', 'x.o']).stdout)['provenance'] == 'sidecar'
+    assert json.loads(run([BIN, '--print-plan', '-o', 'x', 'x.o']).stdout)['provenance'] == 'none'
     return 'unknown values refused by name; the plan names the mode'
 
 
