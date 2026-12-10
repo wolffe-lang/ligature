@@ -17,6 +17,14 @@ keeps them in the executable itself instead. Without either (or with
 retained relocation or seal. Earlier versions wrote the sidecar by default: a
 build that relied on it now asks for it with `-Wl,--provenance=sidecar`.
 
+**Stripping.** `-Wl,--strip-debug` leaves every input `.debug_*` section out of
+the executable, and `-Wl,--strip-all` leaves out the symbol table too. These are
+the two options `wolf build --strip=debug|all` passes, and both are also accepted
+without `-Wl,`. The rows compare what each removes with what ld.lld and GNU ld
+remove from the same objects. `--strip-all` is refused with `--provenance`,
+whose retained relocations name output symbols, and either strip option is
+refused with the PAX kernel profile.
+
 ## Build and use
 
 On x86-64 Linux with a C toolchain and Python 3.12:
