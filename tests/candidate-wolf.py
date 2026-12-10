@@ -47,30 +47,38 @@ def main():
     say('clang-17=1:17.0.6-9ubuntu1' in image and 'WOLF_CLANG=/usr/bin/clang-17' in image,
         'release-image-clang')
     # A pinned base image does not freeze its apt archive. Keep the measured
-    # tools, including the retired .10 binutils, in a dated, signed snapshot.
-    source = ROOT / 'ci/oracle.sources'
-    sources = source.read_text() if source.is_file() else ''
-    say(sources.strip() == '''Types: deb
-URIs: https://snapshot.ubuntu.com/ubuntu/20261125T000000Z/
-Suites: noble noble-updates noble-backports noble-security
-Components: main universe restricted multiverse
-Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
-Check-Valid-Until: no''', 'oracle-snapshot-sources')
+    # tools, including the retired .10 binutils, as the dated snapshot's own
+    # files: ci/oracle-inputs.lock names each .deb by the size and SHA512 of
+    # Ubuntu's signed index at 20261125T000000Z, and nothing else is installed.
+    lock_path = ROOT / 'ci/oracle-inputs.lock'
+    lock = [line.split() for line in lock_path.read_text().splitlines()
+            if line.strip() and not line.startswith('#')] if lock_path.is_file() else []
+    dates = {m[1] for r in lock if len(r) == 5
+             for m in [re.match(r'https://snapshot\.ubuntu\.com/ubuntu/(\d{8}T\d{6}Z)/pool/', r[1])] if m}
+    say(bool(lock) and all(len(r) == 5 and r[3].isdigit() and re.fullmatch(r'SHA512:[0-9a-f]{128}', r[4]) for r in lock)
+        and dates == {'20261125T000000Z'} and not (ROOT / 'ci/oracle.sources').exists(),
+        'oracle-snapshot-lock')
     pins = dict(re.findall(r'\b([\w-]+)=([\w.:+~-]+)', image))
     expected_pins = {'build-essential': '12.10ubuntu1', 'binutils': '2.42-4ubuntu2.10',
                      'lld-17': '1:17.0.6-9ubuntu1', 'clang-17': '1:17.0.6-9ubuntu1',
                      'musl-dev': '1.2.4-2', 'musl-tools': '1.2.4-2'}
     say(all(pins.get(k) == v for k, v in expected_pins.items()), 'oracle-version-pins')
-    copies = ('COPY oracle.sources /etc/apt/sources.list.d/ubuntu.sources',
-              'COPY oracle-bootstrap-ca.crt /etc/ssl/certs/ca-certificates.crt')
-    say(all(copy in image and image.index(copy) < image.index('RUN apt-get update') for copy in copies)
-        and not re.search(r'(?i)trusted\s*[=:]\s*yes|allow-unauthenticated|Verify-Peer', image + sources),
-        'oracle-snapshot-wiring')
-    # Public ISRG Root X1, not a private key or an unverified TLS bypass. The
-    # pinned minimal base has no ca-certificates package; apt installs it later.
-    root = ROOT / 'ci/oracle-bootstrap-ca.crt'
-    say(root.is_file() and sha(root) == '22b557a27055b33606b6559f37703928d3e4ad79f110b407d04986e1843543d1',
-        'oracle-tls-bootstrap')
+    locked = {r[2].split('_')[0]: r[2].split('_')[1].replace('%3a', ':') for r in lock if len(r) == 5}
+    say(all(locked.get(k) == v for k, v in expected_pins.items()), 'oracle-locked-tools')
+    # The image is built with no network from those files alone: no apt index
+    # update, no archive address, no unsigned or unverified apt path.
+    recipe = '\n'.join(line for line in image.splitlines() if not line.lstrip().startswith('#'))
+    workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+    say('COPY inputs/debs/ /pins/debs/' in recipe and '/pins/debs/*.deb' in recipe
+        and 'apt-get update' not in recipe and not re.search(r'https?://', recipe)
+        and not re.search(r'(?i)trusted\s*[=:]\s*yes|allow-unauthenticated|Verify-Peer', recipe)
+        and 'docker build --network=none' in workflow
+        and workflow.index('ci/oracle-inputs fetch') < workflow.index('docker build --network=none'),
+        'oracle-offline-wiring')
+    # With no network in the build there is no TLS to bootstrap: no certificate
+    # is copied in, and none is kept in the tree.
+    say('oracle-bootstrap-ca.crt' not in image and not (ROOT / 'ci/oracle-bootstrap-ca.crt').exists(),
+        'oracle-no-tls-bootstrap')
     (ROOT / 'target').mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='candidate-test-', dir=ROOT / 'target') as tmp:
         work = Path(tmp)
