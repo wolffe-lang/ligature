@@ -4,7 +4,7 @@ use binary
 
 /// The accepted cc-argument subset, without opening inputs or executing a linker. `provenance`
 /// says whether the link records provenance and where its manifest and retained relocations go:
-/// "none" (nothing recorded), "sidecar" (the default, a file beside the output) or "embed"
+/// "none" (the default: nothing recorded), "sidecar" (a file beside the output) or "embed"
 /// (sections of the output itself). `scripts` are the `-T`
 /// operands in order (at most two); the link sorts them into `script` (the PAX kernel profile),
 /// `hot` and `cold` (wolf's placement profiles, `page` the cold profile's page size) once it has
@@ -97,7 +97,7 @@ pub fn parse(args: List[str]) -> Plan ! {Bad(str)} {
         print_plan: false,
         resolve_only: false,
         ordered: List[str](),
-        provenance: "sidecar",
+        provenance: "none",
     }
     var i: int = 0
     var operands = false

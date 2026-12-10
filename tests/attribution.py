@@ -11,7 +11,7 @@ def call(args,status=0):
 
 files=runpy.run_path(str(ROOT/'tests/provenance-files.py'))
 def decode(path):
-    # The manifest is read from wherever the output's note says it is: the sidecar by default.
+    # The manifest is read from wherever the output's note says it is: the sidecar unless embedded.
     prov=files['load'](path)
     return prov['data'],prov['sections'],decode_manifest(prov['manifest']),prov
 

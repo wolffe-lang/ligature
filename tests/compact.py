@@ -4,7 +4,7 @@ import copy,hashlib,json,pathlib,runpy,struct,subprocess
 ROOT=pathlib.Path(__file__).resolve().parent.parent;BIN=ROOT/'target/ligature'
 c=runpy.run_path(str(ROOT/'tests/manifest-codec.py'))
 files=runpy.run_path(str(ROOT/'tests/provenance-files.py'))
-# The manifest is read from wherever the output's note says it is: the sidecar by default.
+# The manifest is read from wherever the output's note says it is: the sidecar unless embedded.
 path=ROOT/'target/evidence/attribution/program';prov=files['load'](path)
 raw=prov['manifest'];doc=c['decode'](raw);out=ROOT/'target/evidence/compact';out.mkdir(exist_ok=True)
 def seal(raw,label):

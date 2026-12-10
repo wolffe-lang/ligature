@@ -45,7 +45,7 @@ for label,linker in [('ligature',BIN),('lld','ld.lld-17'),('gnu','ld.bfd')]:
         # Re-seal so the relocation gate, rather than the digest gate, must fail.
         bad=OUT/(label+'-'+section[1:]+'-bad')
         if '.note.wolf.link' in sections:
-            # The manifest is wherever the note says: the sidecar by default, written beside bad.
+            # The manifest is wherever the note says: the sidecar unless embedded, written beside bad.
             prov=files['load'](path)
             document=decode_manifest(prov['manifest'])
             # Forge matching patch claims too: independent relocation equations
