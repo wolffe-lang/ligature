@@ -55,6 +55,13 @@ pub fn ranges(
             if l.atoms[ai].kind == 8 || l.atoms[ai].size == 0 { continue }
             let begin = fileoff + l.atoms[ai].offset
             if begin < cursor { return Bad("provenance input sections overlap") }
+            if cursor == fileoff && l.outputs[next].data.len != 0 {
+                // The output's own bytes ahead of its inputs: the linker's .comment string.
+                let own = fileoff + l.outputs[next].data.len
+                if own > begin { return Bad("provenance input sections overlap") }
+                span(mut bytes, mark, cursor, own, l.outputs[next].name, -1, next, 0)
+                cursor = own
+            }
             span(mut bytes, mark, cursor, begin, "padding", -1, 0, 0)
             let o = l.atoms[ai].object
             let input_offset = s.objects[o].image.sections[l.atoms[ai].index].off
