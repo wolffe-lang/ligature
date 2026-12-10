@@ -17,17 +17,17 @@ fn witness() -> () ! {Bad(str)} {
     var failed = false
     script.kind(
         "SECTIONS {{ .wolf.cold : ALIGN(4096) {{ *(SORT_BY_NAME(.wolf.cold.*)) . = ALIGN(8192); }} }} INSERT AFTER .text;",
-    ) else |_| { failed = true; none }
+    ) else |_| { failed = true; copy none }
     assert(failed)
     failed = false
     script.kind(
         "SECTIONS {{ .wolf.cold : ALIGN(2048) {{ *(SORT_BY_NAME(.wolf.cold.*)) . = ALIGN(2048); }} }} INSERT AFTER .text;",
-    ) else |_| { failed = true; none }
+    ) else |_| { failed = true; copy none }
     assert(failed)
     failed = false
     script.kind("SECTIONS {{ .text.wolf : {{ *(.text.wolf.*) }} }} INSERT BEFORE .text;") else |_| {
         failed = true
-        none
+        copy none
     }
     assert(failed)
     let plan = front.parse(
@@ -49,13 +49,13 @@ fn witness() -> () ! {Bad(str)} {
     assert(plan.scripts.len == 2 && plan.scripts[0] == "hot.ld" && plan.scripts[1] == "cold.ld")
     assert(plan.sort_section == "name" && plan.inputs.len == 1 && plan.output == "x")
     failed = false
-    front.parse(["-Wl,--sort-section=alignment", "x.o"]) else |_| { failed = true; plan }
+    front.parse(["-Wl,--sort-section=alignment", "x.o"]) else |_| { failed = true; copy plan }
     assert(failed)
     failed = false
-    front.parse(["-T", "a", "-T", "b", "-T", "c", "x.o"]) else |_| { failed = true; plan }
+    front.parse(["-T", "a", "-T", "b", "-T", "c", "x.o"]) else |_| { failed = true; copy plan }
     assert(failed)
     failed = false
-    front.parse(["x.o", "-Xlinker"]) else |_| { failed = true; plan }
+    front.parse(["x.o", "-Xlinker"]) else |_| { failed = true; copy plan }
     assert(failed)
     print("placement profiles: 11 checked assertions, 0 SKIP")
 }
