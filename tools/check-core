@@ -45,5 +45,6 @@ python3 -I tests/kernel-edge.py
 python3 -I tests/layout-controls.py
 python3 -I tests/placement.py
 python3 -I tests/placement-oracles.py
+python3 -I tests/provenance-default.py
 # Read the public runtime too; it is glibc-targeted, not the PAX runtime.
 tools/check-runtime
