@@ -62,7 +62,9 @@ fn section_of(l: layout.Layout, s: resolve.State, id: int) -> int {
 }
 
 // Output symbol index by input symbol id (-1: none), and which ids a live relocation needs.
-fn symbols(mut l: layout.Layout, s: resolve.State) -> List[int] ! {Bad(str)} {
+// `witnesses`: the retained relocations' targets that are not definitions get local symbols;
+// without retained relocations (no provenance recorded) nothing names them.
+fn symbols(mut l: layout.Layout, s: resolve.State, witnesses: bool) -> List[int] ! {Bad(str)} {
     var indices = List[int]()
     var needed = List[bool]()
     (mut indices).reserve(s.symbols.len)
@@ -71,8 +73,10 @@ fn symbols(mut l: layout.Layout, s: resolve.State) -> List[int] ! {Bad(str)} {
         (mut indices).push(-1)
         (mut needed).push(false)
     }
-    for r in l.relocs {
-        if l.atoms[r.atom].live { needed[layout.target(s, r.symbol)?] = true }
+    if witnesses {
+        for r in l.relocs {
+            if l.atoms[r.atom].live { needed[layout.target(s, r.symbol)?] = true }
+        }
     }
     var table = binary.encode([0, 0, 0, 0, 0, 0], [4, 1, 1, 2, 8, 8])?
     var strings: List[byte] = [0 as byte]
@@ -454,9 +458,12 @@ pub fn link(s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
     // Relocate object by object, attributing each object's patch rows from its pristine bytes;
     // those copies are freed with the object's region.
     relocate.prepare(l, s)?
+    // Provenance is recorded only when asked for (sidecar or embed). With none, the link makes no
+    // patch rows, retained relocations, input digests, manifest, note, sidecar or seal.
+    let recording = p.provenance != "none"
     var live: int = 0
-    for r in l.relocs { if l.atoms[r.atom].live { live += 1 } }
-    var table = provenance.patches_start(live, s.symbols.len)
+    if recording { for r in l.relocs { if l.atoms[r.atom].live { live += 1 } } }
+    var table = provenance.patches_start(live, if recording then s.symbols.len else 0)
     // An error built inside an object's region is copied out before the region is freed.
     var failure = List[str]()
     for oi in 0..l.object_relocs.len - 1 {
@@ -470,30 +477,36 @@ pub fn link(s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
             relocate.object(mut l, s, oi, original, sites) else |e| match e {
                 Bad(why) => { (mut failure).push(copy why); break },
             }
-            provenance.attribute(mut table, l, s, oi, original, sites) else |e| match e {
-                Bad(why) => { (mut failure).push(copy why); break },
+            if recording {
+                provenance.attribute(mut table, l, s, oi, original, sites) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
             }
         }
     }
     if failure.len > 0 { return Bad(failure[0]) }
     relocate.got(mut l, s)?
     let symtab = l.outputs.len
-    let indices = symbols(mut l, s)?
-    // By default the retained relocations and the manifest go to the sidecar file; embedded,
-    // they are the output's own sections, as before the sidecar existed.
+    let indices = symbols(mut l, s, recording)?
+    // Asked for as a sidecar, the retained relocations and the manifest go to the sidecar file;
+    // embedded, they are the output's own sections, as before the sidecar existed.
     let embed = p.provenance == "embed"
     var side = List[layout.Output]()
-    retained(mut l, mut side, embed, s, indices, symtab)?
-    let note_index = l.outputs.len
-    var note = layout.output(".note.wolf.link", 7, 0, 4)
-    note.size = 116
-    (mut l.outputs).push(note)
+    var note_index: int = -1
     var manifest_index: int = -1
-    if embed {
-        manifest_index = l.outputs.len
-        (mut l.outputs).push(layout.output(".wolf.link.manifest", 1, 0, 1))
+    var inputs = List[byte]()
+    if recording {
+        retained(mut l, mut side, embed, s, indices, symtab)?
+        note_index = l.outputs.len
+        var note = layout.output(".note.wolf.link", 7, 0, 4)
+        note.size = 116
+        (mut l.outputs).push(note)
+        if embed {
+            manifest_index = l.outputs.len
+            (mut l.outputs).push(layout.output(".wolf.link.manifest", 1, 0, 1))
+        }
+        inputs = provenance.inputs(s)?
     }
-    let inputs = provenance.inputs(s)?
     if table.failed { return Bad("provenance patch outside input") }
     let shstr = l.outputs.len
     (mut l.outputs).push(layout.output(".shstrtab", 3, 0, 1))
@@ -519,6 +532,10 @@ pub fn link(s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
             cursor += l.outputs[j].size
         }
         shoff = layout.align(cursor, 8)
+        if !recording {
+            fixed = true
+            break
+        }
         let total = shoff + l.outputs.len * 64
         let hint = metadata.len
         metadata = copy region manifesting {
@@ -538,14 +555,15 @@ pub fn link(s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
     }
     if !fixed { return Bad("provenance layout failed to reach a fixed point") }
     let total = shoff + l.outputs.len * 64
-    let m = Manifest {
-        index: manifest_index,
-        head: provenance.patches_head(metadata.len, table)?,
-        metadata: metadata,
-    }
+    var head = List[byte]()
+    if recording { head = provenance.patches_head(metadata.len, table)? }
+    let m = Manifest { index: manifest_index, head: head, metadata: metadata }
     // The sidecar is written first, so that its digest is known when the note is filled.
     var side_digest = List[byte]()
-    if embed {
+    if !recording {
+        // A sidecar left beside the output by an earlier link no longer describes it.
+        fs_remove("{p.output}.provenance") else |_| {}
+    } else if embed {
         l.outputs[note_index].data = provenance.note(
             total,
             l.outputs[manifest_index].size,
@@ -685,15 +703,18 @@ pub fn link(s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
         )
     }
     // The seal: the file as it will be written, hashed with both digest slots zero; then the
-    // digests go into the note and the same walk writes the file.
-    var hashed = sink(true, -1)
-    file(mut hashed, l, header, phdrs, shdrs, shoff, members, m, table)?
-    if hashed.at != total { return Bad("output file write outside reserved span") }
-    let content_digest = if embed then sha256.finish(mut hashed.content) else side_digest
-    let whole_digest = sha256.finish(mut hashed.whole)
-    for i in 0..32 {
-        l.outputs[note_index].data[44 + i] = content_digest[i]
-        l.outputs[note_index].data[76 + i] = whole_digest[i]
+    // digests go into the note and the same walk writes the file. Without provenance there is
+    // no note and no seal, and the walk only writes.
+    if recording {
+        var hashed = sink(true, -1)
+        file(mut hashed, l, header, phdrs, shdrs, shoff, members, m, table)?
+        if hashed.at != total { return Bad("output file write outside reserved span") }
+        let content_digest = if embed then sha256.finish(mut hashed.content) else side_digest
+        let whole_digest = sha256.finish(mut hashed.whole)
+        for i in 0..32 {
+            l.outputs[note_index].data[44 + i] = content_digest[i]
+            l.outputs[note_index].data[76 + i] = whole_digest[i]
+        }
     }
     let fd = fs_create(p.output) else |_| { return Bad("cannot write {p.output}") }
     var written = sink(false, fd)
@@ -705,6 +726,7 @@ pub fn link(s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
     }
     fs_close(fd) else |_| { return Bad("cannot write {p.output}") }
     if written.failed { return Bad("cannot write {p.output}") }
+    if written.at != total { return Bad("output file write outside reserved span") }
     fs_set_mode(p.output, 493) else |_| { return Bad("cannot mark {p.output} executable") }
 }
 

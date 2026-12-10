@@ -155,10 +155,12 @@ def determinism_row():
 
 
 def option_row():
-    run([BIN, '-o', OUT / 'refused', obj, '-Wl,--provenance=elsewhere'], 1, '--provenance must be sidecar or embed')
-    run([BIN, '-o', OUT / 'refused', obj, '--provenance='], 1, '--provenance must be sidecar or embed')
+    run([BIN, '-o', OUT / 'refused', obj, '-Wl,--provenance=elsewhere'], 1, '--provenance must be none, sidecar or embed')
+    run([BIN, '-o', OUT / 'refused', obj, '--provenance='], 1, '--provenance must be none, sidecar or embed')
     plan = json.loads(run([BIN, '--print-plan', '-o', 'x', 'x.o', '-Wl,--provenance=embed']).stdout)
     assert plan['provenance'] == 'embed'
+    plan = json.loads(run([BIN, '--print-plan', '-o', 'x', 'x.o', '-Wl,--provenance=none']).stdout)
+    assert plan['provenance'] == 'none'
     assert json.loads(run([BIN, '--print-plan', '-o', 'x', 'x.o']).stdout)['provenance'] == 'sidecar'
     return 'unknown values refused by name; the plan names the mode'
 

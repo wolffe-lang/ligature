@@ -3,8 +3,9 @@
 use binary
 
 /// The accepted cc-argument subset, without opening inputs or executing a linker. `provenance`
-/// says where the provenance manifest and the retained relocations go: "sidecar" (the default, a
-/// file beside the output) or "embed" (sections of the output itself). `scripts` are the `-T`
+/// says whether the link records provenance and where its manifest and retained relocations go:
+/// "none" (nothing recorded), "sidecar" (the default, a file beside the output) or "embed"
+/// (sections of the output itself). `scripts` are the `-T`
 /// operands in order (at most two); the link sorts them into `script` (the PAX kernel profile),
 /// `hot` and `cold` (wolf's placement profiles, `page` the cold profile's page size) once it has
 /// read them. `sort_section` is "name" when `--sort-section=name` was given.
@@ -49,8 +50,8 @@ fn link_option(mut p: Plan, arg: str) -> () ! {Bad(str)} {
         p.sort_section = "name"
     } else if arg.starts_with("--provenance=") {
         let mode = arg[13..]
-        if mode != "sidecar" && mode != "embed" {
-            return Bad("--provenance must be sidecar or embed, not {mode}")
+        if mode != "none" && mode != "sidecar" && mode != "embed" {
+            return Bad("--provenance must be none, sidecar or embed, not {mode}")
         }
         p.provenance = mode
     } else if arg.starts_with("--undefined=") {
