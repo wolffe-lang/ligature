@@ -1,0 +1,333 @@
+//! member: false
+
+use front
+use layout
+use resolve
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+fn build_chain_object(count: int) -> List[byte] {
+    // Sections:
+    // 0: NULL
+    // 1..=count: .text.s0 .. .text.s{count-1}
+    // count+1: .text.dead (unreferenced)
+    // count+2: .text.grp_extra (reached via SHT_GROUP with .text.s{count-1})
+    // count+3: .group (SHT_GROUP)
+    // count+4 .. count+4+(count-2): .rela.text.s{count-2} .. .rela.text.s0 (reverse order)
+    // shstr_idx = 2*count + 3
+    // symtab_idx = 2*count + 4
+    // strtab_idx = 2*count + 5
+    let dead_sec = count + 1
+    let grp_extra_sec = count + 2
+    let group_sec = count + 3
+    let rela_first = count + 4
+    let rela_count = count - 1
+    let shstr_idx = rela_first + rela_count
+    let symtab_idx = shstr_idx + 1
+    let strtab_idx = shstr_idx + 2
+    let shnum = strtab_idx + 1
+
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    var sec_name_offs = List[int]()
+    (mut sec_name_offs).push(0)
+    for i in 0..count {
+        (mut sec_name_offs).push(shstr.len)
+        push_bytes(mut shstr, ".text.s{i}")
+        (mut shstr).push(0 as byte)
+    }
+    let dead_name_off = shstr.len
+    push_bytes(mut shstr, ".text.dead")
+    (mut shstr).push(0 as byte)
+    let grp_extra_name_off = shstr.len
+    push_bytes(mut shstr, ".text.grp_extra")
+    (mut shstr).push(0 as byte)
+    let group_name_off = shstr.len
+    push_bytes(mut shstr, ".group")
+    (mut shstr).push(0 as byte)
+    var rela_name_offs = List[int]()
+    for k in 0..rela_count {
+        let src = count - 2 - k
+        (mut rela_name_offs).push(shstr.len)
+        push_bytes(mut shstr, ".rela.text.s{src}")
+        (mut shstr).push(0 as byte)
+    }
+    let shstr_name_off = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let symtab_name_off = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let strtab_name_off = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    var symtab = List[byte]()
+    // Sym 0: NULL
+    for _ in 0..24 { (mut symtab).push(0 as byte) }
+    // Sym 1: _start -> sec 1
+    let start_ni = strtab.len
+    push_bytes(mut strtab, "_start")
+    (mut strtab).push(0 as byte)
+    push_le(mut symtab, start_ni as u64, 4)
+    push_le(mut symtab, 18, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, 1, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, 8, 8)
+    // Sym 2..=count: s1 .. s{count-1} -> sec 2..=count
+    for i in 1..count {
+        let ni = strtab.len
+        push_bytes(mut strtab, "s{i}")
+        (mut strtab).push(0 as byte)
+        push_le(mut symtab, ni as u64, 4)
+        push_le(mut symtab, 18, 1)
+        push_le(mut symtab, 0, 1)
+        push_le(mut symtab, (i + 1) as u64, 2)
+        push_le(mut symtab, 0, 8)
+        push_le(mut symtab, 8, 8)
+    }
+    // Sym count+1: alias_last (UNDEF)
+    let alias_sym = count + 1
+    let alias_ni = strtab.len
+    push_bytes(mut strtab, "alias_last")
+    (mut strtab).push(0 as byte)
+    push_le(mut symtab, alias_ni as u64, 4)
+    push_le(mut symtab, 16, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, 0, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, 0, 8)
+    // Sym count+2: dead_fn -> dead_sec
+    let dead_ni = strtab.len
+    push_bytes(mut strtab, "dead_fn")
+    (mut strtab).push(0 as byte)
+    push_le(mut symtab, dead_ni as u64, 4)
+    push_le(mut symtab, 18, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, dead_sec as u64, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, 8, 8)
+    // Sym count+3: grp_sig -> grp_extra_sec
+    let grp_sig_sym = count + 3
+    let grp_ni = strtab.len
+    push_bytes(mut strtab, "grp_sig")
+    (mut strtab).push(0 as byte)
+    push_le(mut symtab, grp_ni as u64, 4)
+    push_le(mut symtab, 18, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, grp_extra_sec as u64, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, 8, 8)
+
+    // Payload layout:
+    // 64..72: shared 8 zero bytes for .text.* sections
+    let code_off: int = 64
+    let group_off: int = 72
+    var group_data = List[byte]()
+    push_le(mut group_data, 0, 4)
+    push_le(mut group_data, count as u64, 4)
+    push_le(mut group_data, grp_extra_sec as u64, 4)
+    let rela_off: int = 88
+    var rela_data = List[byte]()
+    for k in 0..rela_count {
+        let src = count - 2 - k
+        let target_sym = if src == count - 2 then alias_sym else src + 2
+        push_le(mut rela_data, 0, 8)
+        push_le(mut rela_data, target_sym as u64 << 32 | 2, 8)
+        push_le(mut rela_data, 0, 8)
+    }
+    let shstr_off = rela_off + rela_data.len
+    let symtab_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let strtab_off = symtab_off + symtab.len
+    let shoff = (strtab_off + strtab.len + 7) / 8 * 8
+
+    var out = List[byte]()
+    (mut out).push(127 as byte)
+    (mut out).push(69 as byte)
+    (mut out).push(76 as byte)
+    (mut out).push(70 as byte)
+    (mut out).push(2 as byte)
+    (mut out).push(1 as byte)
+    (mut out).push(1 as byte)
+    for _ in 0..9 { (mut out).push(0 as byte) }
+    push_le(mut out, 1, 2)
+    push_le(mut out, 62, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, 0, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, shoff as u64, 8)
+    push_le(mut out, 0, 4)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 64, 2)
+    push_le(mut out, shnum as u64, 2)
+    push_le(mut out, shstr_idx as u64, 2)
+
+    for _ in 0..8 { (mut out).push(0 as byte) }
+    for b in group_data { (mut out).push(b) }
+    while out.len < rela_off { (mut out).push(0 as byte) }
+    for b in rela_data { (mut out).push(b) }
+    for b in shstr { (mut out).push(b) }
+    while out.len < symtab_off { (mut out).push(0 as byte) }
+    for b in symtab { (mut out).push(b) }
+    for b in strtab { (mut out).push(b) }
+    while out.len < shoff { (mut out).push(0 as byte) }
+
+    push_shdr(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    for i in 0..count {
+        let fl: u64 = if i == count - 1 then 518 else 6
+        push_shdr(mut out, sec_name_offs[i + 1], 1, fl, code_off, 8, 0, 0, 1, 0)
+    }
+    push_shdr(mut out, dead_name_off, 1, 6, code_off, 8, 0, 0, 1, 0)
+    push_shdr(mut out, grp_extra_name_off, 1, 518, code_off, 8, 0, 0, 1, 0)
+    push_shdr(
+        mut out,
+        group_name_off,
+        17,
+        0,
+        group_off,
+        group_data.len,
+        symtab_idx,
+        grp_sig_sym,
+        4,
+        4,
+    )
+    for k in 0..rela_count {
+        let src_sec = count - 1 - k
+        push_shdr(
+            mut out,
+            rela_name_offs[k],
+            4,
+            0,
+            rela_off + k * 24,
+            24,
+            symtab_idx,
+            src_sec,
+            8,
+            24,
+        )
+    }
+    push_shdr(mut out, shstr_name_off, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut out, symtab_name_off, 2, 0, symtab_off, symtab.len, strtab_idx, 1, 8, 24)
+    push_shdr(mut out, strtab_name_off, 3, 0, strtab_off, strtab.len, 0, 0, 1, 0)
+    out
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let path = "target/layout-work.o"
+    let count: int = 64
+    let raw = build_chain_object(count)
+    fs_write_bytes(path, raw) else |_| { return Bad("cannot write layout fixture") }
+    defer fs_remove(path) else |_| {}
+
+    let plan = front.parse(["-nostdlib", "--gc-sections", "--defsym=alias_last=s63", path])?
+    var state = resolve.empty()
+    defer resolve.finish(state)
+    resolve.run(mut state, plan)?
+    resolve.settle(mut state)
+
+    let alias_id = count + 1
+    let last_id = count
+    var target_bytes: int = 0
+    var resolved: int = -1
+    var failure = List[str]()
+    region target_r {
+        for _ in 0..1 {
+            let t = layout.target(state, alias_id) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            resolved = t
+            target_bytes = region_bytes(target_r)
+        }
+    }
+    if failure.len > 0 { return Bad(failure[0]) }
+    assert(resolved == last_id)
+    assert(target_bytes == 0)
+
+    var placed = layout.read_for(state, false, false)?
+    var collect_bytes: int = 0
+    region col_r {
+        layout.collect(mut placed, state, plan) else |e| match e {
+            Bad(why) => (mut failure).push(copy why),
+        }
+        collect_bytes = region_bytes(col_r)
+    }
+    if failure.len > 0 { return Bad(failure[0]) }
+    // Acyclic --defsym aliases must still use the worklist inside its freed region rather than
+    // repeating SHT_GROUP reads into the outer region once per hop of the 64-section chain.
+    assert(collect_bytes <= 256)
+
+    for sec in 1..count + 1 {
+        let a = layout.location(placed, 0, sec)
+        assert(a > 0 && placed.atoms[a].live)
+    }
+    let dead_atom = layout.location(placed, 0, count + 1)
+    assert(dead_atom > 0 && !placed.atoms[dead_atom].live)
+    let grp_atom = layout.location(placed, 0, count + 2)
+    assert(grp_atom > 0 && placed.atoms[grp_atom].live)
+
+    // Cyclic --defsym aliases must still be refused after settle.
+    var cyc = resolve.empty()
+    defer resolve.finish(cyc)
+    let cyc_plan = front.parse(
+        ["-nostdlib", "--defsym=alias_last=cyc_b", "--defsym=cyc_b=alias_last", path],
+    )?
+    resolve.run(mut cyc, cyc_plan)?
+    resolve.settle(mut cyc)
+    var saw_cycle = false
+    let _bad = layout.target(cyc, alias_id) else |e| match e {
+        Bad(why) => {
+            assert(why == "cyclic --defsym alias alias_last")
+            saw_cycle = true
+            -1
+        },
+    }
+    assert(saw_cycle)
+
+    print(
+        "layout-work: acyclic defsym worklist ({collect_bytes}B) and cycle refusal verified; 0 SKIP",
+    )
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
