@@ -72,6 +72,7 @@ pub struct State {
     aliases: Map[str, str],
     alias_names: List[str],
     winners: List[int],
+    aliases_acyclic: bool,
 }
 
 /// Construct an empty symbol graph.
@@ -93,6 +94,7 @@ pub fn empty() -> State {
         aliases: Map[str, str](),
         alias_names: List[str](),
         winners: List[int](),
+        aliases_acyclic: false,
     }
 }
 
@@ -556,14 +558,61 @@ fn visibility_rank(v: int) -> int {
     0
 }
 
-/// Once resolution is complete, record each global symbol's winning definition (itself when its
-/// name has none), so a relocation finds its target by index instead of by name.
+/// True when every --defsym alias chain terminates without a cycle.
+pub fn aliases_acyclic(s: State) -> bool {
+    if s.alias_names.len == 0 || s.aliases_acyclic { return true }
+    for start in s.alias_names {
+        var cur = start
+        var ended = false
+        for _ in 0..s.alias_names.len + 1 {
+            let next = s.aliases[cur] else { ended = true; break }
+            cur = next
+        }
+        if !ended { return false }
+    }
+    true
+}
+
+/// Once resolution is complete, record each symbol's winning definition (following acyclic
+/// --defsym aliases when none is cyclic), so a relocation finds its target by index instead
+/// of by name.
 pub fn settle(mut s: State) {
+    let acyclic = aliases_acyclic(s)
+    s.aliases_acyclic = acyclic
+    if !acyclic { return }
     (mut s.winners).reserve(s.symbols.len)
-    for i in 0..s.symbols.len {
-        (mut s.winners).push(
-            if s.symbols[i].binding == 0 then i else global_or(s, s.symbols[i].name, i),
-        )
+    if s.alias_names.len == 0 {
+        for i in 0..s.symbols.len {
+            (mut s.winners).push(
+                if s.symbols[i].binding == 0 then i else global_or(s, s.symbols[i].name, i),
+            )
+        }
+    } else if s.alias_names.len == 1 {
+        let alias_from = s.alias_names[0]
+        let alias_to = s.aliases[alias_from] else alias_from
+        let alias_winner = global(s, alias_to)
+        for i in 0..s.symbols.len {
+            if s.symbols[i].binding == 0 {
+                (mut s.winners).push(i)
+            } else if s.symbols[i].name == alias_from {
+                (mut s.winners).push(if alias_winner < 0 then i else alias_winner)
+            } else {
+                (mut s.winners).push(global_or(s, s.symbols[i].name, i))
+            }
+        }
+    } else {
+        for i in 0..s.symbols.len {
+            if s.symbols[i].binding == 0 {
+                (mut s.winners).push(i)
+            } else {
+                var name = s.symbols[i].name
+                for _ in 0..s.alias_names.len + 1 {
+                    let next = s.aliases[name] else { break }
+                    name = next
+                }
+                (mut s.winners).push(global_or(s, name, i))
+            }
+        }
     }
 }
 

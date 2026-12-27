@@ -2,6 +2,7 @@
 
 use binary
 use front
+use nameidx
 use resolve
 use script
 
@@ -176,15 +177,15 @@ pub fn bits(n: int) -> u64 {
 
 /// Resolve aliases and global definitions; unresolved weak symbols retain their identity.
 pub fn target(s: resolve.State, id: int) -> int ! {Bad(str)} {
-    let sym = copy s.symbols[id]
-    if sym.binding == 0 { return id }
-    if s.alias_names.len == 0 { return resolve.winner(s, id) }
-    var name = sym.name
+    if s.winners.len == s.symbols.len { return s.winners[id] }
+    if s.symbols[id].binding == 0 { return id }
+    if s.alias_names.len == 0 { return resolve.global_or(s, s.symbols[id].name, id) }
+    var name = s.symbols[id].name
     for _ in 0..s.alias_names.len + 1 {
         let next = s.aliases[name] else { return resolve.global_or(s, name, id) }
         name = next
     }
-    Bad("cyclic --defsym alias {sym.name}")
+    Bad("cyclic --defsym alias {s.symbols[id].name}")
 }
 
 /// The atom of an object's input section, or 0 when the section has none.
@@ -429,8 +430,8 @@ fn mark(mut l: Layout, s: resolve.State, id: int) -> bool ! {Bad(str)} {
     true
 }
 
-/// Find an eh_frame record containing an offset and return its initial-location relocation offset.
-fn fde_start(a: Atom, at: int) -> int ! {Bad(str)} {
+/// Find an eh_frame record containing an offset and return (record_index, initial_location_offset).
+fn fde_record(a: Atom, at: int) -> (int, int) ! {Bad(str)} {
     var low: int = 0
     var high = a.records.len
     while low < high {
@@ -438,11 +439,48 @@ fn fde_start(a: Atom, at: int) -> int ! {Bad(str)} {
         if a.records[mid] <= at { low = mid + 1 } else { high = mid }
     }
     if low == 0 { return Bad(".eh_frame relocation outside record") }
-    let off = a.records[low - 1]
-    let length = binary.decode(a.data, off, 4)? as int
+    let rec = low - 1
+    let off = a.records[rec]
+    let length = binary.u32_at(a.data, off) as int
     if at >= off + length + 4 { return Bad(".eh_frame relocation outside record") }
-    if binary.decode(a.data, off + 4, 4)? == 0 { return 0 }
-    off + 8
+    if binary.u32_at(a.data, off + 4) == 0 { return (rec, 0) }
+    (rec, off + 8)
+}
+
+fn collect_fdes(
+    l: Layout,
+    s: resolve.State,
+    mut fde_base: List[int],
+    mut fde_target: List[int],
+) -> () ! {Bad(str)} {
+    var has_eh = false
+    var total_recs: int = 0
+    for i in 1..l.atoms.len {
+        if l.atoms[i].name.len == 9 && l.atoms[i].name == ".eh_frame" {
+            has_eh = true
+            total_recs += l.atoms[i].records.len
+        }
+    }
+    if !has_eh { return }
+    (mut fde_base).reserve(l.atoms.len)
+    var cur: int = 0
+    for i in 0..l.atoms.len {
+        (mut fde_base).push(cur)
+        if i > 0 && l.atoms[i].name.len == 9 && l.atoms[i].name == ".eh_frame" {
+            cur += l.atoms[i].records.len
+        }
+    }
+    (mut fde_target).reserve(total_recs)
+    for _ in 0..total_recs { (mut fde_target).push(-1) }
+    for ri in 0..l.relocs.len {
+        let a = l.relocs[ri].atom
+        if l.atoms[a].name.len != 9 || l.atoms[a].name != ".eh_frame" { continue }
+        let off = l.relocs[ri].offset
+        let (rec, start) = fde_record(l.atoms[a], off)?
+        if start != 0 && start == off {
+            fde_target[fde_base[a] + rec] = target(s, l.relocs[ri].symbol)?
+        }
+    }
 }
 
 /// Compute GC roots and relocation reachability without treating debug or dead FDEs as roots.
@@ -470,43 +508,37 @@ pub fn collect(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)
             l.atoms[i].live = true
         }
     }
-    // Each FDE's function, keyed by its .eh_frame atom and record (atom * 2^32 + offset).
-    var fdes = Map[int, int]()
-    for ri in 0..l.relocs.len {
-        let r = copy l.relocs[ri]
-        if l.atoms[r.atom].name != ".eh_frame" { continue }
-        let start = fde_start(l.atoms[r.atom], r.offset)?
-        if start != 0 && start == r.offset {
-            fdes[r.atom * 4294967296 + start] = target(s, r.symbol)?
-        }
-    }
-    if s.alias_names.len == 0 {
-        // Without --defsym aliases no target can be refused, so the order relocations are
-        // followed in cannot change the outcome: a worklist reaches the same live set in one
-        // visit per live atom, its working lists freed with the region.
+    if resolve.aliases_acyclic(s) {
+        // When every --defsym alias chain terminates without a cycle, no target can be refused,
+        // so the order relocations are followed in cannot change the outcome: a worklist reaches
+        // the same live set in one visit per live atom, its working lists freed with the region.
         var failure = List[str]()
         region reaching {
-            reach(mut l, s, p, fdes) else |e| match e {
+            reach(mut l, s, p) else |e| match e {
                 Bad(why) => { (mut failure).push(copy why) },
             }
         }
         if failure.len > 0 { return Bad(failure[0]) }
         return
     }
+    var fde_base = List[int]()
+    var fde_target = List[int]()
+    collect_fdes(l, s, mut fde_base, mut fde_target)?
     loop {
         var changed = false
         for ri in 0..l.relocs.len {
-            let r = copy l.relocs[ri]
-            if !l.atoms[r.atom].live || l.atoms[r.atom].flags & 2 == 0 { continue }
-            if p.gc && l.atoms[r.atom].name == ".eh_frame" {
-                let start = fde_start(l.atoms[r.atom], r.offset)?
+            let a = l.relocs[ri].atom
+            if !l.atoms[a].live || l.atoms[a].flags & 2 == 0 { continue }
+            if p.gc && l.atoms[a].name.len == 9 && l.atoms[a].name == ".eh_frame" {
+                let (rec, start) = fde_record(l.atoms[a], l.relocs[ri].offset)?
                 if start != 0 {
-                    let id = fdes[r.atom * 4294967296 + start] else { continue }
-                    let a = atom_for(l, s, id)
-                    if a == 0 || !l.atoms[a].live { continue }
+                    let id = fde_target[fde_base[a] + rec]
+                    if id < 0 { continue }
+                    let fa = atom_for(l, s, id)
+                    if fa == 0 || !l.atoms[fa].live { continue }
                 }
             }
-            if mark(mut l, s, r.symbol)? { changed = true }
+            if mark(mut l, s, l.relocs[ri].symbol)? { changed = true }
         }
         // Members of a retained ELF group remain a unit.
         for oi in 0..s.objects.len {
@@ -515,14 +547,14 @@ pub fn collect(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)
                 let raw = binary.read(s.objects[oi].file, sec.off, sec.size)?
                 var live = false
                 for j in 1..sec.size / 4 {
-                    let si = binary.decode(raw, j * 4, 4)?
+                    let si = binary.u32_at(raw, j * 4)
                     let a = location(l, oi, si as int)
                     if a == 0 { continue }
                     if l.atoms[a].live { live = true }
                 }
                 if !live { continue }
                 for j in 1..sec.size / 4 {
-                    let si = binary.decode(raw, j * 4, 4)?
+                    let si = binary.u32_at(raw, j * 4)
                     let a = location(l, oi, si as int)
                     if a == 0 { continue }
                     if !l.atoms[a].live { l.atoms[a].live = true; changed = true }
@@ -544,15 +576,24 @@ fn filled(n: int, v: int) -> List[int] {
 // once; its relocations (if allocated) mark their targets live, an .eh_frame relocation inside an
 // FDE waits until the FDE's function is live, and a live member of an ELF group makes the whole
 // group live. Each step only adds atoms, so the set is the passes' fixed point.
-fn reach(mut l: Layout, s: resolve.State, p: front.Plan, fdes: Map[int, int]) -> () ! {Bad(str)} {
-    // Each atom's relocations, in order, as a chain.
+fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
+    var fde_base = List[int]()
+    var fde_target = List[int]()
+    collect_fdes(l, s, mut fde_base, mut fde_target)?
+    // Each allocated atom's relocations, in order, as a compact chain (non-allocated relocs
+    // never mark targets live, so skip them here).
     var head = filled(l.atoms.len, -1)
     var tail = filled(l.atoms.len, -1)
-    var next = filled(l.relocs.len, -1)
+    var alloc_ri = List[int]()
+    var alloc_next = List[int]()
     for ri in 0..l.relocs.len {
         let a = l.relocs[ri].atom
-        if head[a] < 0 { head[a] = ri } else { next[tail[a]] = ri }
-        tail[a] = ri
+        if l.atoms[a].flags & 2 == 0 { continue }
+        let slot = alloc_ri.len
+        (mut alloc_ri).push(ri)
+        (mut alloc_next).push(-1)
+        if head[a] < 0 { head[a] = slot } else { alloc_next[tail[a]] = slot }
+        tail[a] = slot
     }
     // Each atom's groups: (group, next) pairs chained per atom; each group's member atoms.
     var group_members = List[List[int]]()
@@ -566,7 +607,7 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan, fdes: Map[int, int]) ->
             let g = group_members.len
             var members = List[int]()
             for j in 1..sec.size / 4 {
-                let a = location(l, oi, binary.decode(raw, j * 4, 4)? as int)
+                let a = location(l, oi, binary.u32_at(raw, j * 4) as int)
                 if a == 0 { continue }
                 (mut members).push(a)
                 (mut member_group).push(g)
@@ -578,7 +619,8 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan, fdes: Map[int, int]) ->
     }
     // Relocations waiting on an FDE's function atom, chained per atom.
     var waiting_head = filled(l.atoms.len, -1)
-    var waiting_next = filled(l.relocs.len, -1)
+    var waiting_ri = List[int]()
+    var waiting_next = List[int]()
     var queue = List[int]()
     (mut queue).reserve(l.atoms.len)
     for a in 1..l.atoms.len { if l.atoms[a].live { (mut queue).push(a) } }
@@ -595,25 +637,27 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan, fdes: Map[int, int]) ->
         }
         var w = waiting_head[a]
         while w >= 0 {
-            let t = atom_for(l, s, target(s, l.relocs[w].symbol)?)
+            let t = atom_for(l, s, target(s, l.relocs[waiting_ri[w]].symbol)?)
             if t != 0 && !l.atoms[t].live { l.atoms[t].live = true; (mut queue).push(t) }
             w = waiting_next[w]
         }
         if l.atoms[a].flags & 2 == 0 { continue }
-        let frames = p.gc && l.atoms[a].name == ".eh_frame"
-        var ri = head[a]
-        while ri >= 0 {
-            let current = ri
-            ri = next[ri]
+        let frames = p.gc && l.atoms[a].name.len == 9 && l.atoms[a].name == ".eh_frame"
+        var slot = head[a]
+        while slot >= 0 {
+            let current = alloc_ri[slot]
+            slot = alloc_next[slot]
             if frames {
-                let start = fde_start(l.atoms[a], l.relocs[current].offset)?
+                let (rec, start) = fde_record(l.atoms[a], l.relocs[current].offset)?
                 if start != 0 {
-                    let id = fdes[a * 4294967296 + start] else { continue }
+                    let id = fde_target[fde_base[a] + rec]
+                    if id < 0 { continue }
                     let f = atom_for(l, s, id)
                     if f == 0 { continue }
                     if !l.atoms[f].live {
-                        waiting_next[current] = waiting_head[f]
-                        waiting_head[f] = current
+                        (mut waiting_ri).push(current)
+                        (mut waiting_next).push(waiting_head[f])
+                        waiting_head[f] = waiting_ri.len - 1
                         continue
                     }
                 }
@@ -710,22 +754,33 @@ fn insert_placed(mut l: Layout) -> () ! {Bad(str)} {
     l.outputs = out
 }
 
-// Give live atom i its offset in its output section.
-fn assign(mut l: Layout, i: int, name: str) {
-    let flags = l.atoms[i].flags & 18446744071559970111
-    for j in 1..l.outputs.len {
-        if l.outputs[j].name != name ||
-            l.outputs[j].flags != flags ||
-            l.outputs[j].kind != l.atoms[i].kind {
-            continue
-        }
-        let offset = align(l.outputs[j].size, l.atoms[i].align)
-        l.atoms[i].output = j
-        l.atoms[i].offset = offset
-        l.outputs[j].size = offset + l.atoms[i].size
-        if l.atoms[i].align > l.outputs[j].align { l.outputs[j].align = l.atoms[i].align }
-        break
+fn find_output(
+    l: Layout,
+    by_name: nameidx.Names,
+    next: List[int],
+    name: str,
+    h: int,
+    flags: u64,
+    kind: int,
+) -> int {
+    var j = nameidx.lookup_hashed(by_name, name, h)
+    while j >= 0 {
+        if l.outputs[j].flags == flags && l.outputs[j].kind == kind { return j }
+        j = next[j]
     }
+    -1
+}
+
+// Give live atom i its offset in its output section using the name-indexed output table.
+fn assign_indexed(mut l: Layout, i: int, name: str, by_name: nameidx.Names, next: List[int]) {
+    let flags = l.atoms[i].flags & 18446744071559970111
+    let j = find_output(l, by_name, next, name, nameidx.hash_key(name), flags, l.atoms[i].kind)
+    if j <= 0 { return }
+    let offset = align(l.outputs[j].size, l.atoms[i].align)
+    l.atoms[i].output = j
+    l.atoms[i].offset = offset
+    l.outputs[j].size = offset + l.atoms[i].size
+    if l.atoms[i].align > l.outputs[j].align { l.outputs[j].align = l.atoms[i].align }
 }
 
 /// Read the bytes of every live input section, once, after collect has decided liveness.
@@ -766,15 +821,21 @@ pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
         }
     }
     // Discover names, then a stable insertion sort keeps equal-rank input order.
-    for a in l.atoms {
-        if !a.live { continue }
-        let name = merged_in(l, a.name)
-        let flags = a.flags & 18446744071559970111 // strip GROUP, EXCLUDE, INFO_LINK, LINK_ORDER
-        var found = false
-        for o in l.outputs {
-            if o.name == name && o.flags == flags && o.kind == a.kind { found = true }
+    var disc_by_name = nameidx.names()
+    var disc_next: List[int] = [-1]
+    for i in 1..l.atoms.len {
+        if !l.atoms[i].live { continue }
+        let name = merged_in(l, l.atoms[i].name)
+        let flags = l.atoms[i].flags & 18446744071559970111 // strip GROUP, EXCLUDE, INFO_LINK, LINK_ORDER
+        let kind = l.atoms[i].kind
+        let h = nameidx.hash_key(name)
+        if find_output(l, disc_by_name, disc_next, name, h, flags, kind) < 0 {
+            let idx = l.outputs.len
+            (mut l.outputs).push(output(name, kind, flags, l.atoms[i].align))
+            let prev = nameidx.lookup_hashed(disc_by_name, name, h)
+            (mut disc_next).push(prev)
+            nameidx.set_hashed(mut disc_by_name, name, h, idx)
         }
-        if !found { (mut l.outputs).push(output(name, a.kind, flags, a.align)) }
     }
     // The linker's own string opens .comment, as other linkers' do; input .comment sections
     // follow it. Without inputs of its own, .comment holds just that string.
@@ -812,21 +873,34 @@ pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
     }
     insert_placed(mut l)?
     // Input order, except wolf's keyed sections, which follow in name order.
-    var hot = List[int]()
-    var cold = List[int]()
-    for i in 1..l.atoms.len {
-        if !l.atoms[i].live { continue }
-        let name = merged_in(l, l.atoms[i].name)
-        if name == ".text.wolf" && l.atoms[i].name != ".text.wolf" {
-            (mut hot).push(i)
-        } else if name == ".wolf.cold" && l.atoms[i].name != ".wolf.cold" {
-            (mut cold).push(i)
-        } else {
-            assign(mut l, i, name)
+    region assigning {
+        var out_by_name = nameidx.names()
+        nameidx.reserve_for(mut out_by_name, l.outputs.len)
+        var out_next = filled(l.outputs.len, -1)
+        var j = l.outputs.len - 1
+        while j >= 1 {
+            let oname = l.outputs[j].name
+            let h = nameidx.hash_key(oname)
+            out_next[j] = nameidx.lookup_hashed(out_by_name, oname, h)
+            nameidx.set_hashed(mut out_by_name, oname, h, j)
+            j -= 1
         }
+        var hot = List[int]()
+        var cold = List[int]()
+        for i in 1..l.atoms.len {
+            if !l.atoms[i].live { continue }
+            let name = merged_in(l, l.atoms[i].name)
+            if name == ".text.wolf" && l.atoms[i].name != ".text.wolf" {
+                (mut hot).push(i)
+            } else if name == ".wolf.cold" && l.atoms[i].name != ".wolf.cold" {
+                (mut cold).push(i)
+            } else {
+                assign_indexed(mut l, i, name, out_by_name, out_next)
+            }
+        }
+        for i in by_name(l, hot) { assign_indexed(mut l, i, ".text.wolf", out_by_name, out_next) }
+        for i in by_name(l, cold) { assign_indexed(mut l, i, ".wolf.cold", out_by_name, out_next) }
     }
-    for i in by_name(l, hot) { assign(mut l, i, ".text.wolf") }
-    for i in by_name(l, cold) { assign(mut l, i, ".wolf.cold") }
     if l.page != 0 {
         for j in 1..l.outputs.len {
             if l.outputs[j].name != ".wolf.cold" { continue }
@@ -848,13 +922,11 @@ pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
         }
     }
     for ri in 0..l.relocs.len {
-        let r = copy l.relocs[ri]
-        if !l.atoms[r.atom].live ||
-            r.kind != 9 && r.kind != 42 && r.kind != 22 && r.kind != 311 && r.kind != 312 {
-            continue
-        }
-        let id = target(s, r.symbol)?
-        let tls = r.kind == 22
+        let k = l.relocs[ri].kind
+        if k != 9 && k != 42 && k != 22 && k != 311 && k != 312 { continue }
+        if !l.atoms[l.relocs[ri].atom].live { continue }
+        let id = target(s, l.relocs[ri].symbol)?
+        let tls = k == 22
         let key = "{id}:{tls}"
         let _old = l.got[key] else {
             l.got[key] = l.got_symbols.len * 8
