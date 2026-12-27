@@ -70,6 +70,30 @@ pub fn decode(bytes: List[byte], off: int, width: int) -> u64 ! {Bad(str)} {
     value
 }
 
+/// Decode a 2-byte little-endian unsigned integer from a checked buffer.
+pub fn u16_at(bytes: List[byte], off: int) -> u64 {
+    bytes[off] as int as u64 | bytes[off + 1] as int as u64 << 8
+}
+
+/// Decode a 4-byte little-endian unsigned integer from a checked buffer.
+pub fn u32_at(bytes: List[byte], off: int) -> u64 {
+    bytes[off] as int as u64 |
+        bytes[off + 1] as int as u64 << 8 |
+        bytes[off + 2] as int as u64 << 16 |
+        bytes[off + 3] as int as u64 << 24
+}
+
+/// Decode an 8-byte little-endian unsigned integer from a checked buffer.
+pub fn u64_at(bytes: List[byte], off: int) -> u64 {
+    u32_at(bytes, off) | u32_at(bytes, off + 4) << 32
+}
+
+/// True when every byte in `bytes` is 7-bit ASCII.
+pub fn is_ascii(bytes: List[byte]) -> bool {
+    for b in bytes { if b as int >= 128 { return false } }
+    true
+}
+
 /// Serialize unsigned fields without narrowing; Bad names a shape or width mismatch.
 pub fn encode(values: List[u64], widths: List[int]) -> List[byte] ! {Bad(str)} {
     if values.len != widths.len { return Bad("invalid table shape") }

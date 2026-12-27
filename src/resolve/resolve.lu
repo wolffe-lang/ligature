@@ -178,6 +178,15 @@ fn define(mut s: State, id: int) -> () ! {Bad(str)} {
     )
 }
 
+fn key_ascii(bytes: List[byte], text: str, offset: int) -> str ! {Bad(str)} {
+    if offset < 0 || offset >= bytes.len { return Bad("string offset outside ELF table") }
+    if bytes[offset] == 0 as byte { return "" }
+    let end = bytes_find(bytes, 0 as byte, offset) else |_| {
+        return Bad("unterminated ELF string")
+    }
+    text[offset..end]
+}
+
 // One object's parse: what its link keeps, built in a region and copied out once. groups holds
 // each SHT_GROUP's flag, signature symbol id, member count and members, in section order.
 struct Parsed { object: Object, symbols: List[Symbol], groups: List[int] }
@@ -188,6 +197,9 @@ fn parse(f: binary.Input, label: str, obj: int, first: int, machine: int) -> Par
     let image = elf.parse(f)?
     if image.kind != 1 { return Bad("{label}: static writer requires ET_REL") }
     if machine >= 0 && image.machine != machine { return Bad("mixed ELF machines refused") }
+    let shstr = elf.shstrtab(f, image)?
+    let shstr_ascii = binary.is_ascii(shstr)
+    let shstr_text = if shstr_ascii then (str_from_utf8(shstr) else "") else ""
     var names = List[str]()
     var discarded = List[bool]()
     var symbol_base = List[int]()
@@ -196,10 +208,18 @@ fn parse(f: binary.Input, label: str, obj: int, first: int, machine: int) -> Par
     (mut symbol_base).reserve(image.sections.len)
     for sec in image.sections {
         (mut symbol_base).push(-1)
-        let raw = elf.name(f, image, sec)?
-        var terminated = copy raw
-        (mut terminated).push(0 as byte)
-        (mut names).push(key(terminated, 0)?)
+        if image.names == 0 {
+            if sec.name_index != 0 { return Bad("section name without string table") }
+            (mut names).push("")
+        } else {
+            let end = binary.cstring_end(shstr, sec.name_index)?
+            let sec_name = if shstr_ascii {
+                shstr_text[sec.name_index..end]
+            } else {
+                key(shstr, sec.name_index)?
+            }
+            (mut names).push(sec_name)
+        }
         (mut discarded).push(sec.flags & 2147483648 != 0)
     }
     var count: int = 0
@@ -215,27 +235,30 @@ fn parse(f: binary.Input, label: str, obj: int, first: int, machine: int) -> Par
         let strings = copy image.sections[sec.link]
         if strings.kind != 3 { return Bad("symbol sh_link is not STRTAB") }
         let text = binary.read(f, strings.off, strings.size)?
+        let text_ascii = binary.is_ascii(text)
+        let text_str = if text_ascii then (str_from_utf8(text) else "") else ""
         let bytes = binary.read(f, sec.off, sec.size)?
         symbol_base[t] = first + symbols.len
         for i in 0..sec.size / 24 {
             let at = i * 24
-            let ni = binary.decode(bytes, at, 4)? as int
-            let info = binary.decode(bytes, at + 4, 1)? as int
-            let sh = binary.decode(bytes, at + 6, 2)? as int
+            let ni = binary.u32_at(bytes, at) as int
+            let info = bytes[at + 4] as int
+            let sh = binary.u16_at(bytes, at + 6) as int
             if sh >= image.sections.len && sh != 65521 && sh != 65522 {
                 return Bad("{label}: unsupported symbol section {sh} (gABI Symbol Table)")
             }
+            let sym_name = if text_ascii then key_ascii(text, text_str, ni)? else key(text, ni)?
             (mut symbols).push(Symbol {
-                name: key(text, ni)?,
+                name: sym_name,
                 object: obj,
                 table: t,
                 index: i,
                 section: sh,
                 binding: info >> 4,
                 kind: info & 15,
-                other: binary.decode(bytes, at + 5, 1)? as int,
-                value: binary.decode(bytes, at + 8, 8)?,
-                size: binary.decode(bytes, at + 16, 8)?,
+                other: bytes[at + 5] as int,
+                value: binary.u64_at(bytes, at + 8),
+                size: binary.u64_at(bytes, at + 16),
             })
         }
     }
@@ -244,7 +267,7 @@ fn parse(f: binary.Input, label: str, obj: int, first: int, machine: int) -> Par
         if sec.kind != 17 { continue }
         if sec.size < 4 || sec.size % 4 != 0 { return Bad("invalid SHT_GROUP") }
         let raw = binary.read(f, sec.off, sec.size)?
-        let flag = binary.decode(raw, 0, 4)?
+        let flag = binary.u32_at(raw, 0)
         if flag > 1 { return Bad("unknown SHT_GROUP flags") }
         let sig = group_signature(symbol_base, image, sec.link, sec.info)
         if sig < 0 { return Bad("missing COMDAT signature") }
@@ -252,7 +275,7 @@ fn parse(f: binary.Input, label: str, obj: int, first: int, machine: int) -> Par
         (mut groups).push(sig)
         (mut groups).push(sec.size / 4 - 1)
         for j in 1..sec.size / 4 {
-            let member = binary.decode(raw, j * 4, 4)? as int
+            let member = binary.u32_at(raw, j * 4) as int
             if member <= 0 || member >= discarded.len { return Bad("invalid COMDAT member") }
             (mut groups).push(member)
         }
@@ -357,25 +380,44 @@ fn library_index(f: binary.Input, path: str) -> Library ! {Bad(str)} {
     let n = raw[0] as int << 24 | raw[1] as int << 16 | raw[2] as int << 8 | raw[3] as int
     if n > (raw.len - 4) / 4 { return Bad("truncated archive index offsets") }
     var selected = List[bool]()
+    (mut selected).reserve(archive.members.len)
     for _ in 0..archive.members.len { (mut selected).push(false) }
     var names = List[str]()
     var members = List[int]()
-    var at = 4 + n * 4
+    (mut names).reserve(n)
+    (mut members).reserve(n)
+    let str_start = 4 + n * 4
+    let str_bytes = raw[str_start..raw.len]
+    let raw_ascii = binary.is_ascii(str_bytes)
+    let raw_str = if raw_ascii then (str_from_utf8(str_bytes) else "") else ""
+    var at: int = 0
+    var last_off: int = -1
+    var last_member: int = -1
     for i in 0..n {
         let a = 4 + i * 4
         let off = raw[a] as int << 24 |
             raw[a + 1] as int << 16 |
             raw[a + 2] as int << 8 |
             raw[a + 3] as int
-        let member = member_at(archive, off)
-        if member < 0 { return Bad("archive index target is not a member") }
-        let name = key(raw, at)?
-        while at < raw.len && raw[at] != 0 as byte { at += 1 }
-        at += 1
+        var member: int = last_member
+        if off != last_off {
+            member = member_at(archive, off)
+            if member < 0 { return Bad("archive index target is not a member") }
+            last_off = off
+            last_member = member
+        }
+        if at >= str_bytes.len { return Bad("string offset outside ELF table") }
+        let end = bytes_find(str_bytes, 0 as byte, at) else |_| {
+            return Bad("unterminated ELF string")
+        }
+        let name = if raw_ascii then raw_str[at..end] else key(str_bytes, at)?
+        at = end + 1
         (mut names).push(name)
         (mut members).push(member)
     }
-    if at != raw.len && !(at % 2 == 1 && at + 1 == raw.len && raw[at] == 0 as byte) {
+    let final_at = str_start + at
+    if final_at != raw.len &&
+        !(final_at % 2 == 1 && final_at + 1 == raw.len && raw[final_at] == 0 as byte) {
         return Bad("trailing archive index bytes")
     }
     Library {

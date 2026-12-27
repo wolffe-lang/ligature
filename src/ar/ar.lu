@@ -27,19 +27,35 @@ fn decimal(s: str) -> int ! {Bad(str)} {
 
 /// Read GNU/SysV archive headers; Bad names malformed, BSD or thin input.
 pub fn parse(f: binary.Input) -> Archive ! {Bad(str)} {
-    let magic = text(binary.read(f, 0, 8)?)?
+    binary.range(f, 0, 8)?
+    var buf_off: int = 0
+    var buf = binary.read(f, 0, if f.size < 2048 then f.size else 2048)?
+    let magic = text(buf[0..8])?
     if magic == "!<thin>\n" { return Bad("thin archives refused (GNU ar manual)") }
     if magic != "!<arch>\n" { return Bad("not a SysV ar archive") }
     var members = List[Member]()
     var names = List[byte]()
+    var names_ascii = false
+    var names_str = ""
     var index_off: int = 0
     var index_size: int = 0
     var at: int = 8
+    var last_size: int = 0
     while at < f.size {
-        let h = binary.read(f, at, 60)?
-        if h[58] != 96 as byte || h[59] != 10 as byte { return Bad("invalid ar member trailer") }
-        let raw = text(h[0..16])?.trim_end()
-        let size = decimal(text(h[48..58])?.trim())?
+        binary.range(f, at, 60)?
+        if at < buf_off || at + 60 > buf_off + buf.len {
+            let avail = f.size - at
+            let hint = if last_size < 2048 then 2048 else 64
+            let want = if hint > 60 then (if avail < hint then avail else hint) else 60
+            buf = binary.read(f, at, want)?
+            buf_off = at
+        }
+        let p = at - buf_off
+        if buf[p + 58] != 96 as byte || buf[p + 59] != 10 as byte {
+            return Bad("invalid ar member trailer")
+        }
+        let raw = text(buf[p..p + 16])?.trim_end()
+        let size = decimal(text(buf[p + 48..p + 58])?.trim())?
         binary.range(f, at + 60, size)?
         if raw.starts_with("#1/") || raw.starts_with("__.SYMDEF") {
             return Bad("BSD archives refused (ar format)")
@@ -47,7 +63,13 @@ pub fn parse(f: binary.Input) -> Archive ! {Bad(str)} {
         if raw == "/SYM64/" { return Bad("64-bit ar symbol index refused (GNU ar manual)") }
         if raw == "//" {
             if names.len != 0 { return Bad("duplicate ar long-name table") }
-            names = binary.read(f, at + 60, size)?
+            if at + 60 >= buf_off && at + 60 + size <= buf_off + buf.len {
+                names = buf[p + 60..p + 60 + size]
+            } else {
+                names = binary.read(f, at + 60, size)?
+            }
+            names_ascii = binary.is_ascii(names)
+            names_str = if names_ascii then (str_from_utf8(names) else "") else ""
         } else if raw == "/" {
             if index_off != 0 { return Bad("duplicate ar symbol index") }
             index_off = at + 60
@@ -61,7 +83,7 @@ pub fn parse(f: binary.Input) -> Archive ! {Bad(str)} {
                 while end + 1 < names.len &&
                     !(names[end] == 47 as byte && names[end + 1] == 10 as byte) { end += 1 }
                 if end + 1 >= names.len { return Bad("unterminated ar long name") }
-                name = text(names[offset..end])?
+                name = if names_ascii then names_str[offset..end] else text(names[offset..end])?
             } else {
                 if !raw.ends_with("/") {
                     return Bad("BSD/plain ar names refused; SysV slash required")
@@ -72,9 +94,18 @@ pub fn parse(f: binary.Input) -> Archive ! {Bad(str)} {
             (mut members).push(Member { name: name, header: at, off: at + 60, size: size })
         }
         at += 60 + size
+        last_size = size
         if size % 2 != 0 {
-            let pad = binary.read(f, at, 1)?
-            if pad[0] != 10 as byte { return Bad("invalid ar alignment padding") }
+            binary.range(f, at, 1)?
+            if at < buf_off || at + 1 > buf_off + buf.len {
+                let avail = f.size - at
+                // Read the 1-byte pad together with the next 60-byte header in one syscall.
+                let hint = if size < 2048 then 2048 else 64
+                let want = if avail < hint then avail else hint
+                buf = binary.read(f, at, want)?
+                buf_off = at
+            }
+            if buf[at - buf_off] != 10 as byte { return Bad("invalid ar alignment padding") }
             at += 1
         }
     }
