@@ -1,0 +1,243 @@
+//! member: false
+
+use ar
+use binary
+use elf
+use front
+use resolve
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+fn build_object(count: int) -> (List[byte], int, int) {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    var sh_name_offs = List[int]()
+    (mut sh_name_offs).push(0)
+    for i in 0..count {
+        (mut sh_name_offs).push(shstr.len)
+        push_bytes(mut shstr, ".text.f{i}")
+        (mut shstr).push(0 as byte)
+    }
+    let shstr_off_idx = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let symtab_off_idx = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let strtab_off_idx = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    var symtab = List[byte]()
+    for _ in 0..24 { (mut symtab).push(0 as byte) }
+    for i in 0..count {
+        let ni = strtab.len
+        push_bytes(mut strtab, "f{i}")
+        (mut strtab).push(0 as byte)
+        push_le(mut symtab, ni as u64, 4)
+        push_le(mut symtab, 18, 1) // STB_GLOBAL | STT_FUNC
+        push_le(mut symtab, 0, 1)
+        push_le(mut symtab, (i + 1) as u64, 2)
+        push_le(mut symtab, 0, 8)
+        push_le(mut symtab, 0, 8)
+    }
+
+    let shnum = count + 4
+    let shstr_file_off: int = 64
+    let symtab_file_off = (shstr_file_off + shstr.len + 7) / 8 * 8
+    let strtab_file_off = symtab_file_off + symtab.len
+    let shoff = (strtab_file_off + strtab.len + 7) / 8 * 8
+
+    var out = List[byte]()
+    // ELF64 ident
+    (mut out).push(127 as byte)
+    (mut out).push(69 as byte)
+    (mut out).push(76 as byte)
+    (mut out).push(70 as byte)
+    (mut out).push(2 as byte)
+    (mut out).push(1 as byte)
+    (mut out).push(1 as byte)
+    for _ in 0..9 { (mut out).push(0 as byte) }
+    push_le(mut out, 1, 2) // ET_REL
+    push_le(mut out, 62, 2) // EM_X86_64
+    push_le(mut out, 1, 4) // EV_CURRENT
+    push_le(mut out, 0, 8) // e_entry
+    push_le(mut out, 0, 8) // e_phoff
+    push_le(mut out, shoff as u64, 8) // e_shoff
+    push_le(mut out, 0, 4) // e_flags
+    push_le(mut out, 64, 2) // e_ehsize
+    push_le(mut out, 0, 2) // e_phentsize
+    push_le(mut out, 0, 2) // e_phnum
+    push_le(mut out, 64, 2) // e_shentsize
+    push_le(mut out, shnum as u64, 2) // e_shnum
+    push_le(mut out, (count + 1) as u64, 2) // e_shstrndx
+
+    for b in shstr { (mut out).push(b) }
+    while out.len < symtab_file_off { (mut out).push(0 as byte) }
+    for b in symtab { (mut out).push(b) }
+    for b in strtab { (mut out).push(b) }
+    while out.len < shoff { (mut out).push(0 as byte) }
+
+    // Section 0: NULL
+    push_shdr(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    // Sections 1..=count: .text.f*
+    for i in 0..count { push_shdr(mut out, sh_name_offs[i + 1], 1, 6, 64, 0, 0, 0, 1, 0) }
+    // Section count + 1: .shstrtab
+    push_shdr(mut out, shstr_off_idx, 3, 0, shstr_file_off, shstr.len, 0, 0, 1, 0)
+    // Section count + 2: .symtab
+    push_shdr(mut out, symtab_off_idx, 2, 0, symtab_file_off, symtab.len, count + 3, 1, 8, 24)
+    // Section count + 3: .strtab
+    push_shdr(mut out, strtab_off_idx, 3, 0, strtab_file_off, strtab.len, 0, 0, 1, 0)
+    (out, shoff, shnum)
+}
+
+fn push_ar_field(mut out: List[byte], text: str, width: int) {
+    push_bytes(mut out, text)
+    for _ in text.len..width { (mut out).push(32 as byte) }
+}
+
+fn build_archive(members: int) -> List[byte] {
+    var out = List[byte]()
+    push_bytes(mut out, "!<arch>\n")
+    for i in 0..members {
+        push_ar_field(mut out, "m{i}.o/", 16)
+        push_ar_field(mut out, "0", 12)
+        push_ar_field(mut out, "0", 6)
+        push_ar_field(mut out, "0", 6)
+        push_ar_field(mut out, "644", 8)
+        let size = 5 + i % 2
+        push_ar_field(mut out, "{size}", 10)
+        push_bytes(mut out, "`\n")
+        for _ in 0..size { (mut out).push(65 as byte) }
+        if size % 2 != 0 { (mut out).push(10 as byte) }
+    }
+    out
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let obj_path = "target/elf-parse-work.o"
+    let (raw, shoff, shnum) = build_object(64)
+    fs_write_bytes(obj_path, raw) else |_| { return Bad("cannot write work fixture") }
+    defer fs_remove(obj_path) else |_| {}
+
+    let fd = fs_open(obj_path) else |_| { return Bad("cannot open work fixture") }
+    defer fs_close(fd) else |_| {}
+    let f = binary.Input { fd: fd, base: 0, size: raw.len }
+
+    let zero_sec = elf.Section {
+        name_index: 0,
+        kind: 0,
+        flags: 0,
+        addr: 0,
+        off: 0,
+        size: 0,
+        link: 0,
+        info: 0,
+        align: 0,
+        entsize: 0,
+    }
+    var baseline_bytes: int = 0
+    var failure = List[str]()
+    region ref_r {
+        for _ in 0..1 {
+            let _h = binary.read(f, 0, 64) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            let _s = binary.read(f, shoff, shnum * 64) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            var dummy = List[elf.Section]()
+            (mut dummy).reserve(shnum)
+            for _ in 0..shnum { (mut dummy).push(copy zero_sec) }
+            baseline_bytes = region_bytes(ref_r)
+        }
+    }
+    if failure.len > 0 { return Bad(failure[0]) }
+
+    var parse_bytes: int = 0
+    region parse_r {
+        for _ in 0..1 {
+            let img = elf.parse(f) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            assert(img.sections.len == shnum)
+            parse_bytes = region_bytes(parse_r)
+        }
+    }
+    if failure.len > 0 { return Bad(failure[0]) }
+    // Bulk ELF header/shdr decoding avoids per-header binary.table roundtrip allocations.
+    assert(parse_bytes * 10 <= baseline_bytes * 15)
+
+    // Verify elf.walk and resolve.run still parse every section and symbol cleanly.
+    let img = elf.parse(f)?
+    elf.walk(f, img, false)?
+    let plan = front.parse(["-nostdlib", obj_path])?
+    var state = resolve.empty()
+    defer resolve.finish(state)
+    resolve.run(mut state, plan)?
+    assert(state.objects.len == 1)
+    assert(state.objects[0].names.len == shnum)
+    assert(state.objects[0].names[1] == ".text.f0")
+    assert(state.objects[0].names[64] == ".text.f63")
+    assert(resolve.global(state, "f0") >= 0)
+    assert(resolve.global(state, "f63") >= 0)
+
+    // Verify archive parsing across even and odd member sizes.
+    let ar_path = "target/ar-parse-work.a"
+    let ar_raw = build_archive(32)
+    fs_write_bytes(ar_path, ar_raw) else |_| { return Bad("cannot write ar fixture") }
+    defer fs_remove(ar_path) else |_| {}
+    let afd = fs_open(ar_path) else |_| { return Bad("cannot open ar fixture") }
+    defer fs_close(afd) else |_| {}
+    let af = binary.Input { fd: afd, base: 0, size: ar_raw.len }
+    let parsed_ar = ar.parse(af)?
+    assert(parsed_ar.members.len == 32)
+    assert(parsed_ar.members[0].name == "m0.o" && parsed_ar.members[0].size == 5)
+    assert(parsed_ar.members[1].name == "m1.o" && parsed_ar.members[1].size == 6)
+    assert(parsed_ar.members[31].name == "m31.o" && parsed_ar.members[31].size == 6)
+
+    print(
+        "elf-parse-work: bulk header/section parse within budget ({parse_bytes} vs {baseline_bytes}); 0 SKIP",
+    )
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
