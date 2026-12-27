@@ -1,0 +1,159 @@
+//! member: false
+
+use front
+use resolve
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+fn build_wide_name_object(count: int) -> (List[byte], int) {
+    let pad = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    var sec_offs = List[int]()
+    (mut sec_offs).push(0)
+    for i in 0..count {
+        (mut sec_offs).push(shstr.len)
+        push_bytes(mut shstr, ".text.{pad}_{i}")
+        (mut shstr).push(0 as byte)
+    }
+    let shstr_name = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let symtab_name = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let strtab_name = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    var symtab = List[byte]()
+    for _ in 0..24 { (mut symtab).push(0 as byte) }
+    for i in 0..count {
+        let ni = strtab.len
+        push_bytes(mut strtab, "sym_{pad}_{i}")
+        (mut strtab).push(0 as byte)
+        push_le(mut symtab, ni as u64, 4)
+        push_le(mut symtab, 18, 1)
+        push_le(mut symtab, 0, 1)
+        push_le(mut symtab, (i + 1) as u64, 2)
+        push_le(mut symtab, 0, 8)
+        push_le(mut symtab, 0, 8)
+    }
+
+    let shnum = count + 4
+    let shstr_off: int = 64
+    let symtab_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let strtab_off = symtab_off + symtab.len
+    let shoff = (strtab_off + strtab.len + 7) / 8 * 8
+
+    var out = List[byte]()
+    (mut out).reserve(shoff + shnum * 64)
+    (mut out).push(127 as byte)
+    (mut out).push(69 as byte)
+    (mut out).push(76 as byte)
+    (mut out).push(70 as byte)
+    (mut out).push(2 as byte)
+    (mut out).push(1 as byte)
+    (mut out).push(1 as byte)
+    for _ in 0..9 { (mut out).push(0 as byte) }
+    push_le(mut out, 1, 2)
+    push_le(mut out, 62, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, 0, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, shoff as u64, 8)
+    push_le(mut out, 0, 4)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 64, 2)
+    push_le(mut out, shnum as u64, 2)
+    push_le(mut out, (count + 1) as u64, 2)
+
+    for b in shstr { (mut out).push(b) }
+    while out.len < symtab_off { (mut out).push(0 as byte) }
+    for b in symtab { (mut out).push(b) }
+    for b in strtab { (mut out).push(b) }
+    while out.len < shoff { (mut out).push(0 as byte) }
+
+    push_shdr(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    for i in 0..count { push_shdr(mut out, sec_offs[i + 1], 1, 6, 64, 0, 0, 0, 1, 0) }
+    push_shdr(mut out, shstr_name, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut out, symtab_name, 2, 0, symtab_off, symtab.len, count + 3, 1, 8, 24)
+    push_shdr(mut out, strtab_name, 3, 0, strtab_off, strtab.len, 0, 0, 1, 0)
+    (out, shstr.len + strtab.len)
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let path = "target/resolve-copy-work.o"
+    let count: int = 512
+    let (raw, str_total) = build_wide_name_object(count)
+    fs_write_bytes(path, raw) else |_| { return Bad("cannot write resolve copy fixture") }
+    defer fs_remove(path) else |_| {}
+
+    let plan = front.parse(["-nostdlib", path])?
+    var res_bytes: int = 0
+    var failure = List[str]()
+    region res_r {
+        var state = resolve.empty()
+        defer resolve.finish(state)
+        for _ in 0..1 {
+            resolve.run(mut state, plan) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            assert(state.objects.len == 1)
+            assert(state.symbols.len == count + 1)
+            assert(state.objects[0].names[1].starts_with(".text.aaa"))
+            assert(resolve.global(state, state.symbols[count].name) == count)
+            res_bytes = region_bytes(res_r)
+        }
+    }
+    if failure.len > 0 { return Bad(failure[0]) }
+    // Direct zero-copy string-table slicing and pushing symbols once avoids double-copying
+    // every symbol name and section name out of a parsing region.
+    assert(res_bytes * 10 <= str_total * 18)
+    print(
+        "resolve-copy-work: resolve retained bytes within budget ({res_bytes} vs {str_total}); 0 SKIP",
+    )
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
