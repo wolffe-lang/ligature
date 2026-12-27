@@ -48,6 +48,7 @@ pub struct Library {
     names: List[str],
     members: List[int],
     selected: List[bool],
+    scanned: bool,
 }
 
 struct Lazy { library: int, member: int }
@@ -141,40 +142,50 @@ fn key(bytes: List[byte], offset: int) -> str ! {Bad(str)} {
     Bad("unterminated ELF string")
 }
 
-/// Mark a strong undefined reference; weak undefineds deliberately do not pull.
-pub fn demand(mut s: State, name: str, parent: int) -> () ! {Bad(str)} {
-    if !nameidx.has(s.demanders, name) {
-        nameidx.set(mut s.demanders, name, parent + 1)
+fn demand_hashed(mut s: State, name: str, h: int, parent: int) -> () ! {Bad(str)} {
+    if nameidx.insert_if_absent_hashed(mut s.demanders, name, h, parent + 1) {
         (mut s.demands).push(name)
     }
-    extract(mut s, name)?
+    extract_hashed(mut s, name, h)?
+}
+
+/// Mark a strong undefined reference; weak undefineds deliberately do not pull.
+pub fn demand(mut s: State, name: str, parent: int) -> () ! {Bad(str)} {
+    demand_hashed(mut s, name, nameidx.hash_key(name), parent)?
 }
 
 fn define(mut s: State, id: int) -> () ! {Bad(str)} {
-    let sym = copy s.symbols[id]
-    if sym.binding == 0 || sym.name.len == 0 { return }
-    if sym.binding != 1 && sym.binding != 2 {
-        return Bad("unsupported symbol binding {sym.binding} (gABI Symbol Table)")
+    let binding = s.symbols[id].binding
+    let name = s.symbols[id].name
+    if binding == 0 || name.len == 0 { return }
+    if binding != 1 && binding != 2 {
+        return Bad("unsupported symbol binding {binding} (gABI Symbol Table)")
     }
-    if sym.section == 0 {
-        if sym.binding == 1 { demand(mut s, sym.name, sym.object)? }
+    let section = s.symbols[id].section
+    let obj = s.symbols[id].object
+    if section == 0 {
+        if binding == 1 { demand_hashed(mut s, name, nameidx.hash_key(name), obj)? }
         return
     }
-    if sym.section < 65280 && s.objects[sym.object].discarded[sym.section] { return }
-    let old = nameidx.lookup(s.globals, sym.name)
-    if old < 0 { nameidx.set(mut s.globals, sym.name, id); return }
-    let prev = copy s.symbols[old]
-    if sym.binding == 2 { return }
-    if prev.binding == 2 { nameidx.set(mut s.globals, sym.name, id); return }
-    if sym.section == 65522 && prev.section == 65522 {
-        if sym.size > prev.size { s.symbols[old].size = sym.size }
-        if sym.value > prev.value { s.symbols[old].value = sym.value }
+    if section < 65280 && s.objects[obj].discarded[section] { return }
+    let h = nameidx.hash_key(name)
+    let old = nameidx.lookup_hashed(s.globals, name, h)
+    if old < 0 { nameidx.set_hashed(mut s.globals, name, h, id); return }
+    let prev_binding = s.symbols[old].binding
+    if binding == 2 { return }
+    if prev_binding == 2 { nameidx.set_hashed(mut s.globals, name, h, id); return }
+    let prev_section = s.symbols[old].section
+    if section == 65522 && prev_section == 65522 {
+        if s.symbols[id].size > s.symbols[old].size { s.symbols[old].size = s.symbols[id].size }
+        if s.symbols[id].value > s.symbols[old].value {
+            s.symbols[old].value = s.symbols[id].value
+        }
         return
     }
-    if sym.section == 65522 { return }
-    if prev.section == 65522 { nameidx.set(mut s.globals, sym.name, id); return }
+    if section == 65522 { return }
+    if prev_section == 65522 { nameidx.set_hashed(mut s.globals, name, h, id); return }
     return Bad(
-        "duplicate strong symbol {sym.name}: {s.objects[prev.object].label} and {s.objects[sym.object].label} (gABI Symbol Table)",
+        "duplicate strong symbol {name}: {s.objects[s.symbols[old].object].label} and {s.objects[obj].label} (gABI Symbol Table)",
     )
 }
 
@@ -321,8 +332,8 @@ fn object(mut s: State, f: binary.Input, label: str) -> () ! {Bad(str)} {
         let flag = parsed.groups[at]
         let name = s.symbols[parsed.groups[at + 1]].name
         let members = parsed.groups[at + 2]
-        let loser = flag == 1 && nameidx.has(s.groups, name)
-        if flag == 1 { nameidx.set(mut s.groups, name, 1) }
+        let loser = flag == 1 &&
+            !nameidx.insert_if_absent_hashed(mut s.groups, name, nameidx.hash_key(name), 1)
         for j in 0..members {
             if loser { parsed.object.discarded[parsed.groups[at + 3 + j]] = true }
         }
@@ -427,6 +438,7 @@ fn library_index(f: binary.Input, path: str) -> Library ! {Bad(str)} {
         names: names,
         members: members,
         selected: selected,
+        scanned: false,
     }
 }
 
@@ -437,9 +449,10 @@ fn unresolved(s: State, name: str) -> bool {
 // Measured lazy discovery: publish each index entry in archive order, and
 // recurse immediately when an unresolved strong symbol meets an available member.
 // Earlier archives remain lazy, as in the LLD black-box backward-reference control.
-fn extract(mut s: State, name: str) -> () ! {Bad(str)} {
-    if !nameidx.has(s.demanders, name) || !unresolved(s, name) { return }
-    let entry = nameidx.lookup(s.lazy, name)
+fn extract_hashed(mut s: State, name: str, h: int) -> () ! {Bad(str)} {
+    let demander = nameidx.lookup_hashed(s.demanders, name, h)
+    if demander < 0 || nameidx.lookup_hashed(s.globals, name, h) >= 0 { return }
+    let entry = nameidx.lookup_hashed(s.lazy, name, h)
     if entry < 0 { return }
     let lib = s.lazy_entries[entry].library
     let member = s.lazy_entries[entry].member
@@ -447,7 +460,7 @@ fn extract(mut s: State, name: str) -> () ! {Bad(str)} {
     s.libraries[lib].selected[member] = true
     let m = copy s.libraries[lib].archive.members[member]
     let path = s.libraries[lib].path
-    let parent = nameidx.lookup(s.demanders, name) - 1
+    let parent = demander - 1
     let selected = s.objects.len
     let f = binary.Input {
         fd: s.libraries[lib].file.fd,
@@ -461,15 +474,20 @@ fn extract(mut s: State, name: str) -> () ! {Bad(str)} {
 }
 
 fn scan(mut s: State, lib: int) -> bool ! {Bad(str)} {
+    // Once published, every entry of lib is in append-only s.lazy; a repeat scan cannot find a new one.
+    if s.libraries[lib].scanned { return false }
     let before = s.objects.len
-    for i in 0..s.libraries[lib].names.len {
+    let count = s.libraries[lib].names.len
+    nameidx.reserve_for(mut s.lazy, nameidx.count(s.lazy) + count)
+    for i in 0..count {
         let name = s.libraries[lib].names[i]
-        if !nameidx.has(s.lazy, name) {
-            nameidx.set(mut s.lazy, name, s.lazy_entries.len)
+        let h = nameidx.hash_key(name)
+        if nameidx.insert_if_absent_hashed(mut s.lazy, name, h, s.lazy_entries.len) {
             (mut s.lazy_entries).push(Lazy { library: lib, member: s.libraries[lib].members[i] })
-            extract(mut s, name)?
+            extract_hashed(mut s, name, h)?
         }
     }
+    s.libraries[lib].scanned = true
     s.objects.len != before
 }
 
@@ -557,20 +575,16 @@ pub fn winner(s: State, id: int) -> int {
 
 /// Propagate the most constraining visibility from declarations and definitions.
 pub fn visibility(mut s: State) {
-    var seen = nameidx.names()
-    for sym in s.symbols {
-        if sym.binding == 0 { continue }
-        let found = nameidx.lookup(seen, sym.name)
-        let old = if found < 0 then 0 else found
-        let v = sym.other & 3
-        if visibility_rank(v) > visibility_rank(old) { nameidx.set(mut seen, sym.name, v) }
-    }
     for i in 0..s.symbols.len {
-        let name = s.symbols[i].name
-        if global(s, name) != i { continue }
-        let found = nameidx.lookup(seen, name)
-        let v = if found < 0 then 0 else found
-        s.symbols[i].other = s.symbols[i].other & 252 | v
+        if s.symbols[i].binding == 0 { continue }
+        let v = s.symbols[i].other & 3
+        if v == 0 { continue }
+        let w = global(s, s.symbols[i].name)
+        if w < 0 { continue }
+        let old = s.symbols[w].other & 3
+        if visibility_rank(v) > visibility_rank(old) {
+            s.symbols[w].other = s.symbols[w].other & 252 | v
+        }
     }
 }
 
