@@ -1,0 +1,418 @@
+//! member: true
+
+use binary
+use layout
+use resolve
+
+fn put4(mut bytes: List[byte], at: int, bits: u64) -> () ! {Bad(str)} {
+    if at < 0 || at > bytes.len || 4 > bytes.len - at {
+        return Bad("patch outside output section")
+    }
+    bytes[at] = (bits & 255) as int as byte
+    bytes[at + 1] = (bits >> 8 & 255) as int as byte
+    bytes[at + 2] = (bits >> 16 & 255) as int as byte
+    bytes[at + 3] = (bits >> 24 & 255) as int as byte
+}
+
+fn put8(mut bytes: List[byte], at: int, bits: u64) -> () ! {Bad(str)} {
+    if at < 0 || at > bytes.len || 8 > bytes.len - at {
+        return Bad("patch outside output section")
+    }
+    bytes[at] = (bits & 255) as int as byte
+    bytes[at + 1] = (bits >> 8 & 255) as int as byte
+    bytes[at + 2] = (bits >> 16 & 255) as int as byte
+    bytes[at + 3] = (bits >> 24 & 255) as int as byte
+    bytes[at + 4] = (bits >> 32 & 255) as int as byte
+    bytes[at + 5] = (bits >> 40 & 255) as int as byte
+    bytes[at + 6] = (bits >> 48 & 255) as int as byte
+    bytes[at + 7] = (bits >> 56 & 255) as int as byte
+}
+
+fn sym_address(
+    l: layout.Layout,
+    s: resolve.State,
+    cache: layout.SymCache,
+    id: int,
+    tombstone: bool,
+) -> u64 ! {Bad(str)} {
+    if cache.addrs.len == s.symbols.len {
+        let fl = cache.flags[id]
+        if fl == 0 as byte || tombstone && fl == 1 as byte { return cache.addrs[id] }
+    }
+    layout.address(l, s, id, tombstone)?
+}
+
+/// Fast non-provenance relocation of object oi using a precomputed symbol-address cache.
+/// Only copies pristine bytes for atoms with relaxable TLS/GOT relocations and only indexes
+/// sites when TLSGD/TLSLD call pairs are present.
+pub fn object_fast(
+    mut l: layout.Layout,
+    s: resolve.State,
+    oi: int,
+    cache: layout.SymCache,
+) -> () ! {Bad(str)} {
+    let lo = l.object_relocs[oi]
+    let hi = l.object_relocs[oi + 1]
+    if lo == hi { return }
+    if l.machine == 183 {
+        let original = pristine(l, oi)
+        object_aarch64(mut l, s, oi, original)?
+        return
+    }
+    let first = l.object_atoms[oi]
+    let count = l.object_atoms[oi + 1] - first
+    var has_tls_pair = false
+    var has_relax = false
+    for ri in lo..hi {
+        let k = l.relocs[ri].kind
+        if k == 19 || k == 20 {
+            if l.atoms[l.relocs[ri].atom].live { has_tls_pair = true; has_relax = true }
+        } else if k == 9 || k == 22 || k == 42 {
+            if l.atoms[l.relocs[ri].atom].live { has_relax = true }
+        }
+    }
+    var original = List[List[byte]]()
+    if has_relax {
+        var needed = List[bool]()
+        (mut needed).reserve(count)
+        for _ in 0..count { (mut needed).push(false) }
+        for ri in lo..hi {
+            let k = l.relocs[ri].kind
+            if k != 9 && k != 19 && k != 20 && k != 22 && k != 42 { continue }
+            let a = l.relocs[ri].atom
+            if l.atoms[a].live && a >= first && a < first + count { needed[a - first] = true }
+        }
+        (mut original).reserve(count)
+        for k in 0..count {
+            if needed[k] {
+                (mut original).push(copy l.atoms[first + k].data)
+            } else {
+                (mut original).push(List[byte]())
+            }
+        }
+    }
+    var relocation_at = List[int]()
+    var skipped = List[bool]()
+    if has_tls_pair {
+        relocation_at = layout.site_index_range(l.relocs, lo, hi)
+        (mut skipped).reserve(hi - lo)
+        for _ in lo..hi { (mut skipped).push(false) }
+    }
+    let tls_end = layout.align(l.tls_size, l.tls_align)
+    for ri in lo..hi {
+        let atom = l.relocs[ri].atom
+        if !l.atoms[atom].live { continue }
+        let roff = l.relocs[ri].offset
+        if has_tls_pair {
+            let here = layout.site_lookup_range(l.relocs, lo, relocation_at, atom, roff)
+            if here >= 0 && skipped[here - lo] { continue }
+        }
+        let rkind = l.relocs[ri].kind
+        let rsym = l.relocs[ri].symbol
+        let radd = l.relocs[ri].addend
+        let out = l.atoms[atom].output
+        let place = layout.vadd(l.outputs[out].address, l.atoms[atom].offset + roff)?
+        let tombstone = l.atoms[atom].flags & 2 == 0 || l.atoms[atom].name == ".eh_frame"
+        let fullvalue = sym_address(l, s, cache, rsym, tombstone)?
+        if rkind == 2 || rkind == 4 {
+            let v = relative64(fullvalue, radd, place)?
+            if v < -2147483648 || v > 2147483647 {
+                return Bad(
+                    "relocation overflow at {site(l, s, ri)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
+                )
+            }
+            put4(mut l.atoms[atom].data, roff, layout.bits(v))?
+            continue
+        }
+        if rkind == 1 || rkind == 17 {
+            put8(mut l.atoms[atom].data, roff, absolute64(fullvalue, radd)?)?
+            continue
+        }
+        if rkind == 10 || rkind == 11 {
+            let sa = layout.signed(absolute64(fullvalue, radd)?)
+            if rkind == 11 && (sa < -2147483648 || sa > 2147483647) ||
+                rkind == 10 && (sa < 0 || sa > 4294967295) {
+                return Bad(
+                    "relocation overflow at {site(l, s, ri)}: {sa} does not fit 32 bits (AMD64 psABI table 4.9)",
+                )
+            }
+            put4(mut l.atoms[atom].data, roff, layout.bits(sa))?
+            continue
+        }
+        if rkind == 21 || rkind == 23 {
+            let sa = layout.signed(absolute64(fullvalue, radd)?)
+            let tp = rkind == 23 || l.atoms[atom].flags & 4 != 0
+            number(mut l, atom, roff, 4, sa - (if tp then tls_end else 0), true, s, ri)?
+            continue
+        }
+        let symbol = layout.target(s, rsym)?
+        let value = layout.signed(fullvalue)
+        let k = atom - first
+        if rkind == 19 || rkind == 20 {
+            if radd != -4 {
+                return Bad("unsupported TLS addend at {site(l, s, ri)} (psABI 4.5)")
+            }
+            let gd = rkind == 19
+            let begin = roff - (if gd then 4 else 3)
+            var calloff = roff + (if gd then 8 else 5)
+            var indirect = false
+            if gd {
+                if !matches(original[k], begin, [102, 72, 141, 61]) {
+                    return Bad("unrecognized TLSGD prefix at {site(l, s, ri)} (psABI 11.1)")
+                }
+                if !matches(original[k], begin + 8, [102, 102, 72, 232]) {
+                    if !matches(original[k], begin + 8, [102, 72, 255, 21]) {
+                        return Bad("unrecognized TLSGD call at {site(l, s, ri)}")
+                    }
+                    indirect = true
+                }
+            } else {
+                if !matches(original[k], begin, [72, 141, 61]) {
+                    return Bad("unrecognized TLSLD prefix at {site(l, s, ri)} (psABI 11.1)")
+                }
+                if !matches(original[k], begin + 7, [232]) {
+                    if !matches(original[k], begin + 7, [255, 21]) {
+                        return Bad("unrecognized TLSLD call at {site(l, s, ri)}")
+                    }
+                    calloff += 1
+                    indirect = true
+                }
+            }
+            let pair = layout.site_lookup_range(l.relocs, lo, relocation_at, atom, calloff)
+            if pair < 0 { return Bad("missing TLS call relocation at {site(l, s, ri)}") }
+            if s.symbols[l.relocs[pair].symbol].name != "__tls_get_addr" ||
+                l.relocs[pair].kind != (if indirect then 9 else 4) ||
+                l.relocs[pair].addend != -4 {
+                return Bad("invalid TLS call pair at {site(l, s, ri)}")
+            }
+            skipped[pair - lo] = true
+            if gd {
+                if s.symbols[symbol].kind != 6 {
+                    return Bad("TLSGD target is not STT_TLS at {site(l, s, ri)}")
+                }
+                bytes(mut l, atom, begin, [100, 72, 139, 4, 37, 0, 0, 0, 0, 72, 141, 128])?
+                number(mut l, atom, begin + 12, 4, value - tls_end, true, s, ri)?
+            } else if indirect {
+                bytes(mut l, atom, begin, [102, 102, 102, 102, 100, 72, 139, 4, 37, 0, 0, 0, 0])?
+            } else {
+                bytes(mut l, atom, begin, [102, 102, 102, 100, 72, 139, 4, 37, 0, 0, 0, 0])?
+            }
+        } else if rkind == 9 || rkind == 42 || rkind == 22 {
+            let rex = if roff >= 3 then original[k][roff - 3] as int else 0
+            let opcode = if roff >= 2 then original[k][roff - 2] as int else 0
+            let modrm = if roff >= 1 then original[k][roff - 1] as int else 0
+            if rkind == 42 &&
+                (rex == 72 || rex == 76) &&
+                opcode == 139 &&
+                modrm & 199 == 5 &&
+                radd == -4 &&
+                reachable32(fullvalue, radd, place) {
+                l.atoms[atom].data[roff - 2] = 141 as byte
+                number(mut l, atom, roff, 4, relative64(fullvalue, radd, place)?, true, s, ri)?
+            } else if rkind == 22 &&
+                (rex == 72 || rex == 76) &&
+                opcode == 139 &&
+                modrm & 199 == 5 &&
+                radd == -4 {
+                l.atoms[atom].data[roff - 3] = (72 | (rex & 4) >> 2) as byte
+                l.atoms[atom].data[roff - 2] = 199 as byte
+                l.atoms[atom].data[roff - 1] = (192 | modrm >> 3 & 7) as byte
+                number(mut l, atom, roff, 4, value - tls_end, true, s, ri)?
+            } else {
+                let off = l.got["{symbol}:{rkind == 22}"] else {
+                    return Bad("missing GOT slot at {site(l, s, ri)}")
+                }
+                let base = l.synthetics["_GLOBAL_OFFSET_TABLE_"] else {
+                    return Bad("missing GOT base")
+                }
+                number(
+                    mut l,
+                    atom,
+                    roff,
+                    4,
+                    relative64(layout.vadd(base, off)?, radd, place)?,
+                    true,
+                    s,
+                    ri,
+                )?
+            }
+        }
+    }
+}
+
+fn deferred_site(l: layout.Layout, s: resolve.State, atom: int, offset: int, kind: int) -> str {
+    "{s.objects[l.atoms[atom].object].label}:{l.atoms[atom].name}+{offset} type {kind}"
+}
+
+fn apply_deferred_span(
+    mut l: layout.Layout,
+    s: resolve.State,
+    cache: layout.SymCache,
+    oi: int,
+    lo: int,
+    hi: int,
+    span_off: int,
+    span_len: int,
+    tls_end: int,
+) -> () ! {Bad(str)} {
+    let raw = binary.read(s.objects[oi].file, span_off, span_len)?
+    let has_cache = cache.addrs.len == s.symbols.len
+    for k in lo..hi {
+        let atom = l.deferred_atom[k]
+        let rsec = copy s.objects[oi].image.sections[l.deferred_sec[k]]
+        let atom_size = l.atoms[atom].size
+        let atom_live = l.atoms[atom].live
+        let atom_flags = l.atoms[atom].flags
+        let out_addr = l.outputs[l.atoms[atom].output].address
+        let atom_off = l.atoms[atom].offset
+        let link = rsec.link
+        let sym_base = if link >= 0 && link < s.objects[oi].symbol_base.len {
+            s.objects[oi].symbol_base[link]
+        } else {
+            -1
+        }
+        let sym_limit = if sym_base >= 0 {
+            (s.objects[oi].image.sections[link].size / 24) as u64
+        } else {
+            0
+        }
+        let base_off = rsec.off - span_off
+        let count = rsec.size / 24
+        for i in 0..count {
+            let pos = base_off + i * 24
+            let off_u = binary.u64_at(raw, pos)
+            let info = binary.u64_at(raw, pos + 8)
+            let addend_u = binary.u64_at(raw, pos + 16)
+            let kind = (info & 4294967295) as int
+            let sidx = info >> 32
+            if kind == 1 || kind == 10 {
+                if sym_base < 0 || sidx >= sym_limit {
+                    return Bad("relocation symbol index outside table")
+                }
+                let width = if kind == 1 then 8 else 4
+                let off = binary.bounded(off_u, atom_size)?
+                if width > atom_size - off { return Bad("relocation extends past section") }
+                if !atom_live { continue }
+                let sym = sym_base + sidx as int
+                let fullvalue = if has_cache && cache.flags[sym] <= 1 as byte {
+                    cache.addrs[sym]
+                } else {
+                    layout.address(l, s, sym, true)?
+                }
+                let addend = layout.signed(addend_u)
+                let uval = absolute64(fullvalue, addend)?
+                if kind == 1 {
+                    put8(mut l.atoms[atom].data, off, uval)?
+                } else {
+                    if uval > 4294967295 {
+                        let sa = layout.signed(uval)
+                        return Bad(
+                            "relocation overflow at {deferred_site(l, s, atom, off, kind)}: {sa} does not fit 32 bits (AMD64 psABI table 4.9)",
+                        )
+                    }
+                    put4(mut l.atoms[atom].data, off, uval)?
+                }
+                continue
+            }
+            if kind != 2 &&
+                kind != 4 &&
+                kind != 9 &&
+                kind != 11 &&
+                kind != 17 &&
+                kind != 19 &&
+                kind != 20 &&
+                kind != 21 &&
+                kind != 22 &&
+                kind != 23 &&
+                kind != 42 {
+                return Bad("unsupported R_X86_64 relocation {kind} (AMD64 psABI table 4.9)")
+            }
+            if sym_base < 0 || sidx >= sym_limit {
+                return Bad("relocation symbol index outside table")
+            }
+            let width = if kind == 17 then 8 else 4
+            let off = binary.bounded(off_u, atom_size)?
+            if width > atom_size - off { return Bad("relocation extends past section") }
+            if !atom_live { continue }
+            let sym = sym_base + sidx as int
+            let fullvalue = sym_address(l, s, cache, sym, true)?
+            let addend = layout.signed(addend_u)
+            if kind == 17 {
+                put8(mut l.atoms[atom].data, off, absolute64(fullvalue, addend)?)?
+            } else if kind == 11 {
+                let sa = layout.signed(absolute64(fullvalue, addend)?)
+                if sa < -2147483648 || sa > 2147483647 {
+                    return Bad(
+                        "relocation overflow at {deferred_site(l, s, atom, off, kind)}: {sa} does not fit 32 bits (AMD64 psABI table 4.9)",
+                    )
+                }
+                put4(mut l.atoms[atom].data, off, layout.bits(sa))?
+            } else if kind == 2 || kind == 4 {
+                let place = layout.vadd(out_addr, atom_off + off)?
+                let v = relative64(fullvalue, addend, place)?
+                if v < -2147483648 || v > 2147483647 {
+                    return Bad(
+                        "relocation overflow at {deferred_site(l, s, atom, off, kind)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
+                    )
+                }
+                put4(mut l.atoms[atom].data, off, layout.bits(v))?
+            } else if kind == 21 || kind == 23 {
+                let sa = layout.signed(absolute64(fullvalue, addend)?)
+                let tp = kind == 23 || atom_flags & 4 != 0
+                let v = sa - (if tp then tls_end else 0)
+                if v < -2147483648 || v > 2147483647 {
+                    return Bad(
+                        "relocation overflow at {deferred_site(l, s, atom, off, kind)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
+                    )
+                }
+                put4(mut l.atoms[atom].data, off, layout.bits(v))?
+            } else {
+                return Bad("unsupported R_X86_64 relocation {kind} (AMD64 psABI table 4.9)")
+            }
+        }
+    }
+}
+
+/// Validate and apply deferred non-allocated `.debug_*` RELA tables by streaming bounded spans
+/// per object inside freed regions.
+pub fn apply_deferred(mut l: layout.Layout, s: resolve.State, cache: layout.SymCache) -> () ! {
+    Bad(str),
+} {
+    let n = l.deferred_obj.len
+    if n == 0 { return }
+    let tls_end = layout.align(l.tls_size, l.tls_align)
+    var p: int = 0
+    while p < n {
+        let oi = l.deferred_obj[p]
+        let s0 = copy s.objects[oi].image.sections[l.deferred_sec[p]]
+        let span_off = s0.off
+        var span_end = span_off + s0.size
+        var q = p + 1
+        while q < n && l.deferred_obj[q] == oi {
+            let sq = copy s.objects[oi].image.sections[l.deferred_sec[q]]
+            if sq.off < span_off || sq.off > span_end + 8192 { break }
+            let cand_end = if sq.off + sq.size > span_end { sq.off + sq.size } else { span_end }
+            if cand_end - span_off > 1048576 { break }
+            span_end = cand_end
+            q += 1
+        }
+        var failure = List[str]()
+        region dbg_relas {
+            apply_deferred_span(
+                mut l,
+                s,
+                cache,
+                oi,
+                p,
+                q,
+                span_off,
+                span_end - span_off,
+                tls_end,
+            ) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why) },
+            }
+        }
+        if failure.len > 0 { return Bad(failure[0]) }
+        p = q
+    }
+}

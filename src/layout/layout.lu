@@ -82,7 +82,15 @@ pub struct Layout {
     data_file_end: int,
     data_mem_end: int,
     text_end: int,
+    deferred_obj: List[int],
+    deferred_atom: List[int],
+    deferred_sec: List[int],
+    has_reloc: List[bool],
 }
+
+/// Precomputed final symbol addresses for O(1) relocation lookup after placement.
+/// flags: 0 = exact address, 1 = tombstone-zero (dead/undef), 2 = fallback to layout.address.
+pub struct SymCache { addrs: List[u64], flags: List[byte] }
 
 // The relocation-site index (ld06), here so relocation and provenance share one implementation.
 // A site's first slot; capacity is a power of two, so the slot is a mask, not a division.
@@ -244,6 +252,16 @@ pub fn debug_section(name: str) -> bool {
 
 /// Read the selected profile, applying explicit discard before decoding its payload.
 pub fn read_for(s: resolve.State, kernel: bool, strip_debug: bool) -> Layout ! {Bad(str)} {
+    read_plan(s, kernel, strip_debug, false)?
+}
+
+/// Read the selected profile; when `defer_debug` is true on x86-64, non-allocated `.debug_*`
+/// RELA tables are recorded by section index and streamed during relocation instead of filling
+/// `l.relocs`.
+pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug: bool) -> Layout ! {
+    Bad(str),
+} {
+    let machine = if s.objects.len == 0 then 62 else s.objects[0].image.machine
     var l = Layout {
         atoms: List[Atom](),
         locations: List[List[int]](),
@@ -262,7 +280,7 @@ pub fn read_for(s: resolve.State, kernel: bool, strip_debug: bool) -> Layout ! {
         page: 0,
         comment: List[byte](),
         strip_debug: strip_debug,
-        machine: if s.objects.len == 0 then 62 else s.objects[0].image.machine,
+        machine: machine,
         got_output: 0,
         got_offset: 0,
         tls_address: 0,
@@ -273,6 +291,10 @@ pub fn read_for(s: resolve.State, kernel: bool, strip_debug: bool) -> Layout ! {
         data_file_end: 0,
         data_mem_end: 0,
         text_end: 0,
+        deferred_obj: List[int](),
+        deferred_atom: List[int](),
+        deferred_sec: List[int](),
+        has_reloc: List[bool](),
     }
     (mut l.atoms).push(Atom {
         object: 0,
@@ -288,11 +310,29 @@ pub fn read_for(s: resolve.State, kernel: bool, strip_debug: bool) -> Layout ! {
         output: 0,
         offset: 0,
     })
+    (mut l.has_reloc).push(false)
     (mut l.outputs).push(output("", 0, 0, 0))
     var entries: int = 0
     for o in s.objects {
         for sec in o.image.sections {
-            if sec.kind == 4 && sec.entsize == 24 { entries += sec.size / 24 }
+            if sec.kind != 4 || sec.entsize != 24 { continue }
+            let ti = sec.info
+            if ti <= 0 || ti >= o.image.sections.len || o.discarded[ti] { continue }
+            let tname = o.names[ti]
+            if kernel && script.discards(tname) ||
+                strip_debug && debug_section(tname) ||
+                tname == ".note.GNU-stack" {
+                continue
+            }
+            let tk = o.image.sections[ti].kind
+            if tk == 2 || tk == 3 || tk == 4 || tk == 17 { continue }
+            if defer_debug &&
+                machine == 62 &&
+                o.image.sections[ti].flags & 2 == 0 &&
+                debug_section(tname) {
+                continue
+            }
+            entries += sec.size / 24
         }
     }
     (mut l.relocs).reserve(entries)
@@ -302,11 +342,12 @@ pub fn read_for(s: resolve.State, kernel: bool, strip_debug: bool) -> Layout ! {
     for oi in 0..s.objects.len {
         (mut l.object_atoms).push(l.atoms.len)
         (mut l.object_relocs).push(l.relocs.len)
+        let nsec = s.objects[oi].image.sections.len
         var here = List[int]()
-        (mut here).reserve(s.objects[oi].image.sections.len)
-        for _ in 0..s.objects[oi].image.sections.len { (mut here).push(0) }
+        (mut here).reserve(nsec)
+        for _ in 0..nsec { (mut here).push(0) }
         (mut l.locations).push(here)
-        for si in 1..s.objects[oi].image.sections.len {
+        for si in 1..nsec {
             let sec = copy s.objects[oi].image.sections[si]
             let name = s.objects[oi].names[si]
             if kernel && script.discards(name) ||
@@ -342,7 +383,10 @@ pub fn read_for(s: resolve.State, kernel: bool, strip_debug: bool) -> Layout ! {
             if name == ".eh_frame" {
                 var off: int = 0
                 while off < data.len {
-                    let length = binary.decode(data, off, 4)? as int
+                    if data.len - off < 4 {
+                        return Bad("unsupported or truncated .eh_frame record (LSB unwind format)")
+                    }
+                    let length = binary.u32_at(data, off) as int
                     if length == 0 { break }
                     if length == 4294967295 || length < 4 || length > data.len - off - 4 {
                         return Bad("unsupported or truncated .eh_frame record (LSB unwind format)")
@@ -366,22 +410,67 @@ pub fn read_for(s: resolve.State, kernel: bool, strip_debug: bool) -> Layout ! {
                 output: 0,
                 offset: 0,
             })
+            (mut l.has_reloc).push(false)
         }
-        for sec in s.objects[oi].image.sections {
+        var pending_sec = List[int]()
+        var pending_atom = List[int]()
+        for si in 1..nsec {
+            let sec = copy s.objects[oi].image.sections[si]
             if sec.kind != 4 { continue }
             let atom = location(l, oi, sec.info)
             if atom == 0 { continue }
             if sec.entsize != 24 { return Bad("invalid Elf64_Rela size") }
-            // Each table's bytes are freed with its region; only the records stay. An error
-            // built there is copied out before the region is freed.
+            if sec.size == 0 { continue }
+            l.has_reloc[atom] = true
+            if defer_debug &&
+                machine == 62 &&
+                l.atoms[atom].flags & 2 == 0 &&
+                debug_section(l.atoms[atom].name) {
+                (mut l.deferred_obj).push(oi)
+                (mut l.deferred_atom).push(atom)
+                (mut l.deferred_sec).push(si)
+                continue
+            }
+            (mut pending_sec).push(si)
+            (mut pending_atom).push(atom)
+        }
+        // Coalesce contiguous RELA tables of object oi into bounded positional reads.
+        var p: int = 0
+        while p < pending_sec.len {
+            let first_sec = copy s.objects[oi].image.sections[pending_sec[p]]
+            let span_off = first_sec.off
+            var span_end = span_off + first_sec.size
+            var q = p + 1
+            while q < pending_sec.len {
+                let next_sec = copy s.objects[oi].image.sections[pending_sec[q]]
+                if next_sec.off < span_off || next_sec.off > span_end + 8192 { break }
+                let cand_end = if next_sec.off + next_sec.size > span_end {
+                    next_sec.off + next_sec.size
+                } else {
+                    span_end
+                }
+                if cand_end - span_off > 1048576 { break }
+                span_end = cand_end
+                q += 1
+            }
             var failure = List[str]()
             region table {
-                let raw = binary.read(s.objects[oi].file, sec.off, sec.size)?
-                rela_records(mut l, s, oi, atom, sec.link, raw) else |e| match e {
+                read_rela_span(
+                    mut l,
+                    s,
+                    oi,
+                    pending_sec,
+                    pending_atom,
+                    p,
+                    q,
+                    span_off,
+                    span_end - span_off,
+                ) else |e| match e {
                     Bad(why) => { (mut failure).push(copy why) },
                 }
             }
             if failure.len > 0 { return Bad(failure[0]) }
+            p = q
         }
     }
     (mut l.object_atoms).push(l.atoms.len)
@@ -389,17 +478,50 @@ pub fn read_for(s: resolve.State, kernel: bool, strip_debug: bool) -> Layout ! {
     l
 }
 
-// Decode one RELA table's entries for atom, refusing unsupported forms in entry order.
-fn rela_records(
+fn read_rela_span(
+    mut l: Layout,
+    s: resolve.State,
+    oi: int,
+    pending_sec: List[int],
+    pending_atom: List[int],
+    lo: int,
+    hi: int,
+    span_off: int,
+    span_len: int,
+) -> () ! {Bad(str)} {
+    let raw = binary.read(s.objects[oi].file, span_off, span_len)?
+    for k in lo..hi {
+        let rsec = copy s.objects[oi].image.sections[pending_sec[k]]
+        rela_records_slice(
+            mut l,
+            s,
+            oi,
+            pending_atom[k],
+            rsec.link,
+            raw,
+            rsec.off - span_off,
+            rsec.size,
+        )?
+    }
+}
+
+// Decode one RELA table's entries from raw[base..base + size] for atom, refusing unsupported
+// forms in entry order.
+fn rela_records_slice(
     mut l: Layout,
     s: resolve.State,
     oi: int,
     atom: int,
     link: int,
     raw: List[byte],
+    base: int,
+    size: int,
 ) -> () ! {Bad(str)} {
-    for i in 0..raw.len / 24 {
-        let info = binary.decode(raw, i * 24 + 8, 8)?
+    let atom_size = l.atoms[atom].size
+    let count = size / 24
+    for i in 0..count {
+        let pos = base + i * 24
+        let info = binary.u64_at(raw, pos + 8)
         let kind = (info & 4294967295) as int
         if !supported(l.machine, kind) {
             if l.machine == 183 {
@@ -410,14 +532,14 @@ fn rela_records(
         let symbol = resolve.symbol_id(s.objects[oi], link as u64, info >> 32)
         if symbol < 0 { return Bad("relocation symbol index outside table") }
         let width = if kind == 1 || kind == 17 || kind == 257 then 8 else 4
-        let offset = binary.bounded(binary.decode(raw, i * 24, 8)?, l.atoms[atom].size)?
-        if width > l.atoms[atom].size - offset { return Bad("relocation extends past section") }
+        let offset = binary.bounded(binary.u64_at(raw, pos), atom_size)?
+        if width > atom_size - offset { return Bad("relocation extends past section") }
         (mut l.relocs).push(Reloc {
             atom: atom,
             offset: offset,
             symbol: symbol,
             kind: kind,
-            addend: signed(binary.decode(raw, i * 24 + 16, 8)?),
+            addend: signed(binary.u64_at(raw, pos + 16)),
         })
     }
 }
@@ -783,13 +905,88 @@ fn assign_indexed(mut l: Layout, i: int, name: str, by_name: nameidx.Names, next
     if l.atoms[i].align > l.outputs[j].align { l.outputs[j].align = l.atoms[i].align }
 }
 
-/// Read the bytes of every live input section, once, after collect has decided liveness.
+/// Read the bytes of every live input section, coalescing nearby sections per object into
+/// bounded positional reads, after collect has decided liveness.
 pub fn load(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
-    for i in 1..l.atoms.len {
-        if !l.atoms[i].live || l.atoms[i].kind == 8 || l.atoms[i].name == ".eh_frame" { continue }
-        let o = l.atoms[i].object
-        let sec = copy s.objects[o].image.sections[l.atoms[i].index]
-        l.atoms[i].data = binary.read(s.objects[o].file, sec.off, sec.size)?
+    if l.object_atoms.len <= 1 {
+        for i in 1..l.atoms.len {
+            if !l.atoms[i].live ||
+                l.atoms[i].kind == 8 ||
+                l.atoms[i].size == 0 ||
+                l.atoms[i].name == ".eh_frame" {
+                continue
+            }
+            let o = l.atoms[i].object
+            let sec = copy s.objects[o].image.sections[l.atoms[i].index]
+            l.atoms[i].data = binary.read(s.objects[o].file, sec.off, sec.size)?
+        }
+        return
+    }
+    for oi in 0..l.object_atoms.len - 1 {
+        let lo = l.object_atoms[oi]
+        let hi = l.object_atoms[oi + 1]
+        var todo = List[int]()
+        for a in lo..hi {
+            if !l.atoms[a].live ||
+                l.atoms[a].kind == 8 ||
+                l.atoms[a].size == 0 ||
+                l.atoms[a].name == ".eh_frame" {
+                continue
+            }
+            (mut todo).push(a)
+        }
+        let file = copy s.objects[oi].file
+        var p: int = 0
+        while p < todo.len {
+            let a0 = todo[p]
+            let s0 = copy s.objects[oi].image.sections[l.atoms[a0].index]
+            let span_off = s0.off
+            var span_end = span_off + s0.size
+            var q = p + 1
+            if s0.size < 65536 {
+                while q < todo.len {
+                    let aq = todo[q]
+                    let sq = copy s.objects[oi].image.sections[l.atoms[aq].index]
+                    if sq.size >= 65536 || sq.off < span_off || sq.off > span_end + 8192 { break }
+                    let cand_end = if sq.off + sq.size > span_end {
+                        sq.off + sq.size
+                    } else {
+                        span_end
+                    }
+                    if cand_end - span_off > 262144 { break }
+                    span_end = cand_end
+                    q += 1
+                }
+            }
+            if q == p + 1 {
+                l.atoms[a0].data = binary.read(file, s0.off, s0.size)?
+            } else {
+                var failure = List[str]()
+                var parts = copy region loading {
+                    var out = List[List[byte]]()
+                    (mut out).reserve(q - p)
+                    let raw = binary.read(file, span_off, span_end - span_off) else |e| match e {
+                        Bad(why) => { (mut failure).push(copy why); List[byte]() },
+                    }
+                    if failure.len == 0 {
+                        for k in p..q {
+                            let ak = todo[k]
+                            let sk = copy s.objects[oi].image.sections[l.atoms[ak].index]
+                            let rel = sk.off - span_off
+                            (mut out).push(raw[rel..rel + sk.size])
+                        }
+                    }
+                    out
+                }
+                if failure.len > 0 { return Bad(failure[0]) }
+                var k = q
+                while k > p {
+                    k -= 1
+                    l.atoms[todo[k]].data = (mut parts).pop() else List[byte]()
+                }
+            }
+            p = q
+        }
     }
 }
 
@@ -1000,6 +1197,115 @@ pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
 pub fn got_bytes(mut l: Layout) {
     (mut l.got_data).reserve(l.got_symbols.len * 8)
     for _ in 0..l.got_symbols.len * 8 { (mut l.got_data).push(0 as byte) }
+}
+
+/// Precompute each symbol's final address once after placement for O(1) relocation lookups.
+pub fn sym_cache(l: Layout, s: resolve.State) -> SymCache {
+    if !resolve.aliases_acyclic(s) || s.winners.len != s.symbols.len {
+        return SymCache { addrs: List[u64](), flags: List[byte]() }
+    }
+    var bss_addr: u64 = 0
+    var has_bss = false
+    for o in l.outputs {
+        if o.name == ".bss" && o.kind == 8 {
+            bss_addr = o.address
+            has_bss = true
+            break
+        }
+    }
+    let n = s.symbols.len
+    var addrs = List[u64]()
+    var flags = List[byte]()
+    (mut addrs).reserve(n)
+    (mut flags).reserve(n)
+    let single_alias = s.alias_names.len == 1
+    let alias_from = if single_alias then s.alias_names[0] else ""
+    let alias_to = if single_alias then (s.aliases[alias_from] else alias_from) else ""
+    for id in 0..n {
+        let w = s.winners[id]
+        let sec = s.symbols[w].section
+        if sec == 0 {
+            var name = s.symbols[w].name
+            if single_alias {
+                if name == alias_from { name = alias_to }
+            } else if s.alias_names.len > 1 {
+                for _ in 0..s.alias_names.len + 1 { name = s.aliases[name] else { break } }
+            }
+            var found = false
+            var sv: u64 = 0
+            if name.len > 0 {
+                let b0 = name.bytes()[0]
+                if b0 == 95 as byte || b0 == 101 as byte {
+                    let v = l.synthetics[name] else {
+                        (mut addrs).push(0)
+                        (mut flags).push(if s.symbols[w].binding == 2 then 0 as byte else 1 as byte)
+                        continue
+                    }
+                    sv = v
+                    found = true
+                }
+            }
+            if found {
+                (mut addrs).push(sv)
+                (mut flags).push(0 as byte)
+            } else {
+                (mut addrs).push(0)
+                (mut flags).push(if s.symbols[w].binding == 2 then 0 as byte else 1 as byte)
+            }
+            continue
+        }
+        if sec == 65521 {
+            (mut addrs).push(s.symbols[w].value)
+            (mut flags).push(0 as byte)
+            continue
+        }
+        if sec == 65522 {
+            let off = l.common[w] else {
+                (mut addrs).push(0)
+                (mut flags).push(2 as byte)
+                continue
+            }
+            if !has_bss || off < 0 || bss_addr > 18446744073709551615 - off as u64 {
+                (mut addrs).push(0)
+                (mut flags).push(2 as byte)
+                continue
+            }
+            (mut addrs).push(bss_addr + off as u64)
+            (mut flags).push(0 as byte)
+            continue
+        }
+        let atom = atom_for(l, s, w)
+        if atom == 0 || !l.atoms[atom].live {
+            (mut addrs).push(0)
+            (mut flags).push(1 as byte)
+            continue
+        }
+        let base = l.outputs[l.atoms[atom].output].address
+        let aoff = l.atoms[atom].offset
+        let sval = s.symbols[w].value
+        if aoff < 0 ||
+            sval > 9223372036854775807 ||
+            base > 18446744073709551615 - aoff as u64 ||
+            base + aoff as u64 > 18446744073709551615 - sval {
+            (mut addrs).push(0)
+            (mut flags).push(2 as byte)
+            continue
+        }
+        let v = base + aoff as u64 + sval
+        if s.symbols[w].kind == 6 {
+            if l.atoms[atom].flags & 1024 == 0 || v < l.tls_address {
+                (mut addrs).push(0)
+                (mut flags).push(2 as byte)
+                continue
+            }
+            (mut addrs).push(v - l.tls_address)
+            (mut flags).push(0 as byte)
+            continue
+        }
+        (mut addrs).push(v)
+        (mut flags).push(0 as byte)
+    }
+    SymCache { addrs: addrs, flags: flags }
 }
 
 /// Get a final symbol value. Dead debug/FDE references use a zero tombstone.

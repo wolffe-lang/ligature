@@ -449,7 +449,11 @@ fn emit_text(mut out: List[byte], text: str) { for b in text.bytes() { (mut out)
 /// Build and write a static ET_EXEC, naming `linker` in .comment; `verify_output` re-reads it
 /// before success is reported.
 pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
-    var l = layout.read_for(s, p.script.len != 0, p.strip != "none")?
+    // Provenance is recorded only when asked for (sidecar or embed). With none, the link makes no
+    // patch rows, retained relocations, input digests, manifest, note, sidecar or seal.
+    let recording = p.provenance != "none"
+    let defer_debug = !recording && p.strip == "none"
+    var l = layout.read_plan(s, p.script.len != 0, p.strip != "none", defer_debug)?
     l.hot = p.hot.len != 0
     l.page = if p.cold.len != 0 then p.page else 0
     // Every hosted output names its linker in .comment (`linker` is "ligature VERSION"), so an
@@ -463,33 +467,41 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
     // Relocate object by object, attributing each object's patch rows from its pristine bytes;
     // those copies are freed with the object's region.
     relocate.prepare(l, s)?
-    // Provenance is recorded only when asked for (sidecar or embed). With none, the link makes no
-    // patch rows, retained relocations, input digests, manifest, note, sidecar or seal.
-    let recording = p.provenance != "none"
     var live: int = 0
     if recording { for r in l.relocs { if l.atoms[r.atom].live { live += 1 } } }
     var table = provenance.patches_start(live, if recording then s.symbols.len else 0)
     // An error built inside an object's region is copied out before the region is freed.
     var failure = List[str]()
-    for oi in 0..l.object_relocs.len - 1 {
-        region relocating {
-            let original = relocate.pristine(l, oi)
-            let sites = layout.site_index_range(
-                l.relocs,
-                l.object_relocs[oi],
-                l.object_relocs[oi + 1],
-            )
-            relocate.object(mut l, s, oi, original, sites) else |e| match e {
-                Bad(why) => { (mut failure).push(copy why); break },
-            }
-            if recording {
+    if recording {
+        for oi in 0..l.object_relocs.len - 1 {
+            region relocating {
+                let original = relocate.pristine(l, oi)
+                let sites = layout.site_index_range(
+                    l.relocs,
+                    l.object_relocs[oi],
+                    l.object_relocs[oi + 1],
+                )
+                relocate.object(mut l, s, oi, original, sites) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
                 provenance.attribute(mut table, l, s, oi, original, sites) else |e| match e {
                     Bad(why) => { (mut failure).push(copy why); break },
                 }
             }
         }
+        if failure.len > 0 { return Bad(failure[0]) }
+    } else {
+        let cache = layout.sym_cache(l, s)
+        for oi in 0..l.object_relocs.len - 1 {
+            region relocating {
+                relocate.object_fast(mut l, s, oi, cache) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+            }
+        }
+        if failure.len > 0 { return Bad(failure[0]) }
+        if l.deferred_obj.len > 0 { relocate.apply_deferred(mut l, s, cache)? }
     }
-    if failure.len > 0 { return Bad(failure[0]) }
     relocate.got(mut l, s)?
     let symtab = l.outputs.len
     // --strip-all writes no symbol table (and is refused where provenance would need one).
