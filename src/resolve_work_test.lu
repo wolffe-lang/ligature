@@ -1,0 +1,87 @@
+//! member: false
+
+use nameidx
+use resolve
+
+fn make_sym(name: str, binding: int, other: int, section: int, idx: int) -> resolve.Symbol {
+    resolve.Symbol {
+        name: name,
+        object: 0,
+        table: 1,
+        index: idx,
+        section: section,
+        binding: binding,
+        kind: 2,
+        other: other,
+        value: 0,
+        size: 0,
+    }
+}
+
+fn main() -> int {
+    var state = resolve.empty()
+    // 256 global definitions plus constraining declarations and a local shadow.
+    for i in 0..256 {
+        let name = "sym_{i}"
+        let def_other = if i == 0 {
+            0
+        } else if i == 1 {
+            2
+        } else if i == 2 {
+            3
+        } else if i == 3 {
+            1
+        } else {
+            4
+        }
+        let id = state.symbols.len
+        (mut state.symbols).push(make_sym(name, 1, def_other, 1, id + 1))
+        resolve.set_global(mut state, name, id)
+    }
+    // sym_0: default(0) + hidden(2) decl -> hidden(2)
+    (mut state.symbols).push(make_sym("sym_0", 1, 2, 0, 300))
+    // sym_1: hidden(2) + internal(1) decl -> internal(1)
+    (mut state.symbols).push(make_sym("sym_1", 1, 1, 0, 301))
+    // sym_2: protected(3) + default(0) decl -> stays protected(3)
+    (mut state.symbols).push(make_sym("sym_2", 1, 0, 0, 302))
+    // sym_3: internal(1) + hidden(2) decl -> stays internal(1)
+    (mut state.symbols).push(make_sym("sym_3", 1, 2, 0, 303))
+    // sym_4: default(0) with upper bit 4 + protected(3) decl -> 4 | 3 = 7
+    (mut state.symbols).push(make_sym("sym_4", 1, 3, 0, 304))
+    // sym_5: local symbol with internal(1) must not constrain global sym_5
+    (mut state.symbols).push(make_sym("sym_5", 0, 1, 1, 305))
+
+    var vis_bytes: int = 0
+    region vis_r {
+        resolve.visibility(mut state)
+        vis_bytes = region_bytes(vis_r)
+    }
+    // Visibility propagation updates winning definitions directly without a temporary index.
+    assert(vis_bytes == 0)
+    assert(state.symbols[0].other == 2)
+    assert(state.symbols[1].other == 1)
+    assert(state.symbols[2].other == 3)
+    assert(state.symbols[3].other == 1)
+    assert(state.symbols[4].other == 7)
+    assert(state.symbols[5].other == 4)
+
+    var idx = nameidx.names()
+    var keys = List[str]()
+    (mut keys).reserve(4096)
+    for i in 0..4096 {
+        let k = "k_{i}"
+        (mut keys).push(k)
+        nameidx.set(mut idx, k, i * 3 + 1)
+    }
+    var lookup_bytes: int = 0
+    region lookup_r {
+        for i in 0..4096 { assert(nameidx.lookup(idx, keys[i]) == i * 3 + 1) }
+        assert(nameidx.lookup(idx, "missing") == -1)
+        lookup_bytes = region_bytes(lookup_r)
+    }
+    assert(lookup_bytes == 0)
+    assert(nameidx.count(idx) == 4096)
+
+    print("resolve-work: visibility 0-alloc and nameidx verified; 0 SKIP")
+    0
+}
