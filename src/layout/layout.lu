@@ -88,6 +88,7 @@ pub struct Layout {
     deferred_sec: List[int],
     deferred_sec_of: List[int],
     has_reloc: List[bool],
+    atom_rela_sec: List[int],
 }
 
 /// Precomputed final symbol addresses for O(1) relocation lookup after placement.
@@ -275,6 +276,18 @@ pub fn read_for(s: resolve.State, kernel: bool, strip_debug: bool) -> Layout ! {
 pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug: bool) -> Layout ! {
     Bad(str),
 } {
+    read_plan_gc(s, kernel, strip_debug, defer_debug, false)?
+}
+
+/// Read the selected profile; when `lazy_gc` is true, non-`.eh_frame` RELA tables are recorded by
+/// section index and decoded on demand for reachable atoms during `collect`.
+pub fn read_plan_gc(
+    s: resolve.State,
+    kernel: bool,
+    strip_debug: bool,
+    defer_debug: bool,
+    lazy_gc: bool,
+) -> Layout ! {Bad(str)} {
     let machine = if s.objects.len == 0 then 62 else s.objects[0].image.machine
     var l = Layout {
         atoms: List[Atom](),
@@ -311,6 +324,7 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
         deferred_sec: List[int](),
         deferred_sec_of: List[int](),
         has_reloc: List[bool](),
+        atom_rela_sec: List[int](),
     }
     (mut l.atoms).push(Atom {
         object: 0,
@@ -328,6 +342,7 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
     })
     (mut l.deferred_sec_of).push(-1)
     (mut l.has_reloc).push(false)
+    if lazy_gc { (mut l.atom_rela_sec).push(-1) }
     (mut l.outputs).push(output("", 0, 0, 0))
     var atom_est: int = 1
     var entries: int = 0
@@ -352,6 +367,7 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
                     debug_section(tname) {
                     continue
                 }
+                if lazy_gc && !(tname.len == 9 && tname == ".eh_frame") { continue }
                 entries += o.image.sections[si].size / 24
                 continue
             }
@@ -369,6 +385,7 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
     // oversize l.atoms and l.relocs arrays back-to-back without abandoning a fresh chunk tail.
     (mut l.deferred_sec_of).reserve(atom_est)
     (mut l.has_reloc).reserve(atom_est)
+    if lazy_gc { (mut l.atom_rela_sec).reserve(atom_est) }
     (mut l.locations).reserve(s.objects.len)
     (mut l.object_atoms).reserve(s.objects.len + 1)
     (mut l.object_relocs).reserve(s.objects.len + 1)
@@ -388,6 +405,8 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
         for _ in 0..nsec { (mut here).push(0) }
         (mut l.locations).push(here)
         let raw_len = if s.object_raw.len == s.objects.len then s.object_raw[oi].len else 0
+        let tail_len = if s.object_tail.len == s.objects.len then s.object_tail[oi].len else 0
+        let tail_off = if tail_len > 0 then s.object_tail_off[oi] else 0
         (mut rela_secs).reset()
         for si in 1..nsec {
             let sk = s.objects[oi].image.sections[si].kind
@@ -425,6 +444,11 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
                     let soff = s.objects[oi].image.sections[si].off
                     data = if soff + ssize <= raw_len {
                         s.object_raw[oi][soff..soff + ssize]
+                    } else if tail_len > 0 &&
+                        soff >= tail_off &&
+                        soff + ssize <= tail_off + tail_len {
+                        let rel = soff - tail_off
+                        s.object_tail[oi][rel..rel + ssize]
                     } else {
                         binary.read(s.objects[oi].file, soff, ssize)?
                     }
@@ -460,6 +484,7 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
             })
             (mut l.deferred_sec_of).push(-1)
             (mut l.has_reloc).push(false)
+            if lazy_gc { (mut l.atom_rela_sec).push(-1) }
         }
         (mut pending_sec).reset()
         (mut pending_atom).reset()
@@ -486,6 +511,18 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
                 (mut l.deferred_sec).push(si)
                 continue
             }
+            if lazy_gc && !(l.atoms[atom].name.len == 9 && l.atoms[atom].name == ".eh_frame") {
+                let prev_si = l.atom_rela_sec[atom]
+                if prev_si == -1 {
+                    l.atom_rela_sec[atom] = si
+                    continue
+                }
+                if prev_si >= 0 {
+                    l.atom_rela_sec[atom] = -2
+                    (mut pending_sec).push(prev_si)
+                    (mut pending_atom).push(atom)
+                }
+            }
             (mut pending_sec).push(si)
             (mut pending_atom).push(atom)
         }
@@ -493,20 +530,35 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
         // positional reads for any remaining RELA tables.
         (mut disk_sec).reset()
         (mut disk_atom).reset()
-        if raw_len > 0 {
+        if raw_len > 0 || tail_len > 0 {
             for k in 0..pending_sec.len {
                 let si = pending_sec[k]
                 let roff = s.objects[oi].image.sections[si].off
                 let rsize = s.objects[oi].image.sections[si].size
                 if roff + rsize <= raw_len {
                     rela_records_slice(
-                        mut l,
+                        mut l.relocs,
+                        l.machine,
+                        l.atoms[pending_atom[k]].size,
                         s,
                         oi,
                         pending_atom[k],
                         s.objects[oi].image.sections[si].link,
                         s.object_raw[oi],
                         roff,
+                        rsize,
+                    )?
+                } else if tail_len > 0 && roff >= tail_off && roff + rsize <= tail_off + tail_len {
+                    rela_records_slice(
+                        mut l.relocs,
+                        l.machine,
+                        l.atoms[pending_atom[k]].size,
+                        s,
+                        oi,
+                        pending_atom[k],
+                        s.objects[oi].image.sections[si].link,
+                        s.object_tail[oi],
+                        roff - tail_off,
                         rsize,
                     )?
                 } else {
@@ -539,7 +591,9 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
             var failure = List[str]()
             region table {
                 read_rela_span(
-                    mut l,
+                    mut l.relocs,
+                    l.machine,
+                    l.atoms,
                     s,
                     oi,
                     disk_sec,
@@ -562,7 +616,9 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
 }
 
 fn read_rela_span(
-    mut l: Layout,
+    mut dst: List[Reloc],
+    machine: int,
+    atoms: List[Atom],
     s: resolve.State,
     oi: int,
     pending_sec: List[int],
@@ -578,12 +634,24 @@ fn read_rela_span(
         let base = s.objects[oi].image.sections[si].off - span_off
         let size = s.objects[oi].image.sections[si].size
         let link = s.objects[oi].image.sections[si].link
+        let a = pending_atom[k]
+        let atom_size = atoms[a].size
         if base == 0 {
-            rela_records_zero(mut l, s, oi, pending_atom[k], link, raw, size)?
+            rela_records_zero(mut dst, machine, atom_size, s, oi, a, link, raw, size)?
         } else if size >= 96 {
-            rela_records_zero(mut l, s, oi, pending_atom[k], link, raw[base..base + size], size)?
+            rela_records_zero(
+                mut dst,
+                machine,
+                atom_size,
+                s,
+                oi,
+                a,
+                link,
+                raw[base..base + size],
+                size,
+            )?
         } else {
-            rela_records_slice(mut l, s, oi, pending_atom[k], link, raw, base, size)?
+            rela_records_slice(mut dst, machine, atom_size, s, oi, a, link, raw, base, size)?
         }
     }
 }
@@ -591,7 +659,9 @@ fn read_rela_span(
 // Fast zero-based RELA decoder: constant start offset `p = 0` allows LLVM to eliminate bounds
 // checks and fuse 24-byte entries into three 64-bit loads.
 fn rela_records_zero(
-    mut l: Layout,
+    mut dst: List[Reloc],
+    machine: int,
+    atom_size: int,
     s: resolve.State,
     oi: int,
     atom: int,
@@ -599,7 +669,6 @@ fn rela_records_zero(
     raw: List[byte],
     size: int,
 ) -> () ! {Bad(str)} {
-    let atom_size = l.atoms[atom].size
     let count = size / 24
     let sym_base = if link >= 0 && link < s.objects[oi].symbol_base.len {
         s.objects[oi].symbol_base[link]
@@ -641,9 +710,9 @@ fn rela_records_zero(
             raw[p + 23] as int as u64 << 56
         p += 24
         let kind = (info & 4294967295) as int
-        if !(l.machine == 62 && kind >= 0 && kind <= 42 && x86_mask >> kind as u64 & 1 != 0) &&
-            !supported(l.machine, kind) {
-            if l.machine == 183 {
+        if !(machine == 62 && kind >= 0 && kind <= 42 && x86_mask >> kind as u64 & 1 != 0) &&
+            !supported(machine, kind) {
+            if machine == 183 {
                 return Bad("unsupported AArch64 relocation {kind} (AAELF64 2025Q1 section 6)")
             }
             return Bad("unsupported R_X86_64 relocation {kind} (AMD64 psABI table 4.9)")
@@ -662,7 +731,7 @@ fn rela_records_zero(
         } else {
             -1 - (18446744073709551615 - add_u) as int
         }
-        (mut l.relocs).push(Reloc {
+        (mut dst).push(Reloc {
             atom: atom,
             offset: offset,
             symbol: symbol,
@@ -675,7 +744,9 @@ fn rela_records_zero(
 // Decode one RELA table's entries from raw[base..base + size] for atom, refusing unsupported
 // forms in entry order.
 fn rela_records_slice(
-    mut l: Layout,
+    mut dst: List[Reloc],
+    machine: int,
+    atom_size: int,
     s: resolve.State,
     oi: int,
     atom: int,
@@ -684,7 +755,6 @@ fn rela_records_slice(
     base: int,
     size: int,
 ) -> () ! {Bad(str)} {
-    let atom_size = l.atoms[atom].size
     let count = size / 24
     let sym_base = if link >= 0 && link < s.objects[oi].symbol_base.len {
         s.objects[oi].symbol_base[link]
@@ -709,9 +779,9 @@ fn rela_records_slice(
             raw[p + 14] as int as u64 << 48 |
             raw[p + 15] as int as u64 << 56
         let kind = (info & 4294967295) as int
-        if !(l.machine == 62 && kind >= 0 && kind <= 42 && x86_mask >> kind as u64 & 1 != 0) &&
-            !supported(l.machine, kind) {
-            if l.machine == 183 {
+        if !(machine == 62 && kind >= 0 && kind <= 42 && x86_mask >> kind as u64 & 1 != 0) &&
+            !supported(machine, kind) {
+            if machine == 183 {
                 return Bad("unsupported AArch64 relocation {kind} (AAELF64 2025Q1 section 6)")
             }
             return Bad("unsupported R_X86_64 relocation {kind} (AMD64 psABI table 4.9)")
@@ -746,7 +816,7 @@ fn rela_records_slice(
         } else {
             -1 - (18446744073709551615 - add_u) as int
         }
-        (mut l.relocs).push(Reloc {
+        (mut dst).push(Reloc {
             atom: atom,
             offset: offset,
             symbol: symbol,
@@ -924,6 +994,52 @@ fn fde_record_hint(a: Atom, at: int, hint: int) -> (int, int) ! {Bad(str)} {
     fde_record(a, at)
 }
 
+// Scan only the 32-bit symbol index of each Elf64_Rela entry during BFS reachability without
+// allocating temporary Reloc records. Full validation and decoding runs once after convergence.
+fn scan_rela_symbols(
+    mut l: Layout,
+    mut queue: List[int],
+    s: resolve.State,
+    has_winners: bool,
+    oi: int,
+    link: int,
+    raw: List[byte],
+    base: int,
+    size: int,
+) -> () ! {Bad(str)} {
+    let count = size / 24
+    let sym_base = if link >= 0 && link < s.objects[oi].symbol_base.len {
+        s.objects[oi].symbol_base[link]
+    } else {
+        -1
+    }
+    if sym_base < 0 { return Bad("relocation symbol index outside table") }
+    let sym_limit = (s.objects[oi].image.sections[link].size / 24) as u64
+    var p: int = base
+    for _ in 0..count {
+        if p < 0 || p > raw.len - 24 { return Bad("truncated range (gABI ch.4)") }
+        let sidx = raw[p + 12] as int as u64 |
+            raw[p + 13] as int as u64 << 8 |
+            raw[p + 14] as int as u64 << 16 |
+            raw[p + 15] as int as u64 << 24
+        p += 24
+        if sidx >= sym_limit { return Bad("relocation symbol index outside table") }
+        let rsym = sym_base + sidx as int
+        let wid = if has_winners then s.winners[rsym] else target(s, rsym)?
+        let wsec = s.symbols[wid].section
+        if wsec > 0 {
+            let wobj = s.symbols[wid].object
+            if wsec < l.locations[wobj].len {
+                let t = l.locations[wobj][wsec]
+                if t != 0 && !l.atoms[t].live {
+                    l.atoms[t].live = true
+                    (mut queue).push(t)
+                }
+            }
+        }
+    }
+}
+
 // The least set of live atoms collect's passes reach, by a worklist: every live atom is visited
 // once; its relocations (if allocated) mark their targets live, an .eh_frame relocation inside an
 // FDE waits until the FDE's function is live, and a live member of an ELF group makes the whole
@@ -932,6 +1048,20 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
     let natoms = l.atoms.len
     let nsyms = s.symbols.len
     let has_winners = s.winners.len == nsyms
+    let has_lazy = l.atom_rela_sec.len == natoms
+    let eager_relocs = if has_lazy then copy l.relocs else List[Reloc]()
+    let eager_obj_relocs = if has_lazy then copy l.object_relocs else List[int]()
+    var obj_head = if has_lazy then filled(s.objects.len, -1) else List[int]()
+    var atom_next = if has_lazy then filled(natoms, -1) else List[int]()
+    var obj_touched = List[int]()
+    var obj_atoms = List[int]()
+    var win_lo = if has_lazy then filled(s.objects.len, -1) else List[int]()
+    var win_hi = if has_lazy then filled(s.objects.len, 0) else List[int]()
+    var win_off = List[int]()
+    var win_end = List[int]()
+    var win_loaded = List[bool]()
+    var win_raw = List[List[byte]]()
+    var obj_all_sec = List[int]()
     // Most atoms have one contiguous slice of relocations in `l.relocs`; only rare multi-RELA
     // atoms spill into `extra_head`/`extra_ri`/`extra_next`.
     var rel_lo = filled(natoms, -1)
@@ -1022,64 +1152,58 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
     for a in 1..natoms { if l.atoms[a].live { (mut queue).push(a) } }
     var q: int = 0
     while q < queue.len {
-        let a = queue[q]
-        q += 1
-        if has_any_group {
-            var m = member_head[a]
-            while m >= 0 {
-                for b in group_members[member_group[m]] {
-                    if !l.atoms[b].live { l.atoms[b].live = true; (mut queue).push(b) }
-                }
-                m = member_next[m]
-            }
-        }
-        var w = waiting_head[a]
-        while w >= 0 {
-            let rsym = l.relocs[waiting_ri[w]].symbol
-            let wid = if has_winners then s.winners[rsym] else target(s, rsym)?
-            let wsec = s.symbols[wid].section
-            if wsec > 0 {
-                let wobj = s.symbols[wid].object
-                if wsec < l.locations[wobj].len {
-                    let t = l.locations[wobj][wsec]
-                    if t != 0 && !l.atoms[t].live { l.atoms[t].live = true; (mut queue).push(t) }
+        while q < queue.len {
+            let a = queue[q]
+            q += 1
+            if has_any_group {
+                var m = member_head[a]
+                while m >= 0 {
+                    for b in group_members[member_group[m]] {
+                        if !l.atoms[b].live { l.atoms[b].live = true; (mut queue).push(b) }
+                    }
+                    m = member_next[m]
                 }
             }
-            w = waiting_next[w]
-        }
-        let rlo = rel_lo[a]
-        if rlo < 0 { continue }
-        let rhi = rel_hi[a]
-        let is_eh = l.atoms[a].name.len == 9 && l.atoms[a].name == ".eh_frame"
-        if is_eh {
-            // Validate every .eh_frame relocation once and collect per-record FDE targets in a
-            // single linear-cursor pass before marking CIE/live-FDE targets.
-            let nrecs = l.atoms[a].records.len
-            var fde_target = filled(nrecs, -1)
-            var eh_ris = List[int]()
-            var eh_recs = List[int]()
-            var eh_fde = List[bool]()
-            (mut eh_ris).reserve(rhi - rlo)
-            (mut eh_recs).reserve(rhi - rlo)
-            (mut eh_fde).reserve(rhi - rlo)
-            var cur_rec: int = 0
-            for ri in rlo..rhi {
-                let off = l.relocs[ri].offset
-                let (rec, start) = fde_record_hint(l.atoms[a], off, cur_rec)?
-                cur_rec = rec
-                if start != 0 && start == off {
-                    let rsym = l.relocs[ri].symbol
-                    fde_target[rec] = if has_winners then s.winners[rsym] else target(s, rsym)?
+            var w = waiting_head[a]
+            while w >= 0 {
+                let rsym = l.relocs[waiting_ri[w]].symbol
+                let wid = if has_winners then s.winners[rsym] else target(s, rsym)?
+                let wsec = s.symbols[wid].section
+                if wsec > 0 {
+                    let wobj = s.symbols[wid].object
+                    if wsec < l.locations[wobj].len {
+                        let t = l.locations[wobj][wsec]
+                        if t != 0 && !l.atoms[t].live {
+                            l.atoms[t].live = true
+                            (mut queue).push(t)
+                        }
+                    }
                 }
-                (mut eh_ris).push(ri)
-                (mut eh_recs).push(rec)
-                (mut eh_fde).push(start != 0)
+                w = waiting_next[w]
             }
-            if has_extra {
-                var slot = extra_head[a]
-                while slot >= 0 {
-                    let ri = extra_ri[slot]
-                    slot = extra_next[slot]
+            if has_lazy && l.atom_rela_sec[a] >= 0 && l.atoms[a].flags & 2 != 0 {
+                let oi = l.atoms[a].object
+                if obj_head[oi] < 0 { (mut obj_touched).push(oi) }
+                atom_next[a] = obj_head[oi]
+                obj_head[oi] = a
+            }
+            let rlo = rel_lo[a]
+            if rlo < 0 { continue }
+            let rhi = rel_hi[a]
+            let is_eh = l.atoms[a].name.len == 9 && l.atoms[a].name == ".eh_frame"
+            if is_eh {
+                // Validate every .eh_frame relocation once and collect per-record FDE targets in a
+                // single linear-cursor pass before marking CIE/live-FDE targets.
+                let nrecs = l.atoms[a].records.len
+                var fde_target = filled(nrecs, -1)
+                var eh_ris = List[int]()
+                var eh_recs = List[int]()
+                var eh_fde = List[bool]()
+                (mut eh_ris).reserve(rhi - rlo)
+                (mut eh_recs).reserve(rhi - rlo)
+                (mut eh_fde).reserve(rhi - rlo)
+                var cur_rec: int = 0
+                for ri in rlo..rhi {
                     let off = l.relocs[ri].offset
                     let (rec, start) = fde_record_hint(l.atoms[a], off, cur_rec)?
                     cur_rec = rec
@@ -1091,76 +1215,458 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
                     (mut eh_recs).push(rec)
                     (mut eh_fde).push(start != 0)
                 }
+                if has_extra {
+                    var slot = extra_head[a]
+                    while slot >= 0 {
+                        let ri = extra_ri[slot]
+                        slot = extra_next[slot]
+                        let off = l.relocs[ri].offset
+                        let (rec, start) = fde_record_hint(l.atoms[a], off, cur_rec)?
+                        cur_rec = rec
+                        if start != 0 && start == off {
+                            let rsym = l.relocs[ri].symbol
+                            fde_target[rec] = if has_winners {
+                                s.winners[rsym]
+                            } else {
+                                target(s, rsym)?
+                            }
+                        }
+                        (mut eh_ris).push(ri)
+                        (mut eh_recs).push(rec)
+                        (mut eh_fde).push(start != 0)
+                    }
+                }
+                if l.atoms[a].flags & 2 == 0 { continue }
+                for idx in 0..eh_ris.len {
+                    let current = eh_ris[idx]
+                    if p.gc && eh_fde[idx] {
+                        let id = fde_target[eh_recs[idx]]
+                        if id < 0 { continue }
+                        let fsec = s.symbols[id].section
+                        let f = if fsec > 0 && fsec < l.locations[s.symbols[id].object].len {
+                            l.locations[s.symbols[id].object][fsec]
+                        } else {
+                            0
+                        }
+                        if f == 0 { continue }
+                        if !l.atoms[f].live {
+                            (mut waiting_ri).push(current)
+                            (mut waiting_next).push(waiting_head[f])
+                            waiting_head[f] = waiting_ri.len - 1
+                            continue
+                        }
+                    }
+                    let rsym = l.relocs[current].symbol
+                    let wid = if has_winners then s.winners[rsym] else target(s, rsym)?
+                    let wsec = s.symbols[wid].section
+                    if wsec > 0 {
+                        let wobj = s.symbols[wid].object
+                        if wsec < l.locations[wobj].len {
+                            let t = l.locations[wobj][wsec]
+                            if t != 0 && !l.atoms[t].live {
+                                l.atoms[t].live = true
+                                (mut queue).push(t)
+                            }
+                        }
+                    }
+                }
+                continue
             }
             if l.atoms[a].flags & 2 == 0 { continue }
-            for idx in 0..eh_ris.len {
-                let current = eh_ris[idx]
-                if p.gc && eh_fde[idx] {
-                    let id = fde_target[eh_recs[idx]]
-                    if id < 0 { continue }
-                    let fsec = s.symbols[id].section
-                    let f = if fsec > 0 && fsec < l.locations[s.symbols[id].object].len {
-                        l.locations[s.symbols[id].object][fsec]
-                    } else {
-                        0
+            for current in rlo..rhi {
+                let rsym = l.relocs[current].symbol
+                let wid = if has_winners then s.winners[rsym] else target(s, rsym)?
+                let wsec = s.symbols[wid].section
+                if wsec > 0 {
+                    let wobj = s.symbols[wid].object
+                    if wsec < l.locations[wobj].len {
+                        let t = l.locations[wobj][wsec]
+                        if t != 0 && !l.atoms[t].live {
+                            l.atoms[t].live = true
+                            (mut queue).push(t)
+                        }
                     }
-                    if f == 0 { continue }
-                    if !l.atoms[f].live {
-                        (mut waiting_ri).push(current)
-                        (mut waiting_next).push(waiting_head[f])
-                        waiting_head[f] = waiting_ri.len - 1
+                }
+            }
+            if has_extra {
+                var slot = extra_head[a]
+                while slot >= 0 {
+                    let current = extra_ri[slot]
+                    slot = extra_next[slot]
+                    let rsym = l.relocs[current].symbol
+                    let wid = if has_winners then s.winners[rsym] else target(s, rsym)?
+                    let wsec = s.symbols[wid].section
+                    if wsec > 0 {
+                        let wobj = s.symbols[wid].object
+                        if wsec < l.locations[wobj].len {
+                            let t = l.locations[wobj][wsec]
+                            if t != 0 && !l.atoms[t].live {
+                                l.atoms[t].live = true
+                                (mut queue).push(t)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !has_lazy || obj_touched.len == 0 { break }
+        // Scan RELA target symbols for this BFS wave using cached <= 112 KiB windows without
+        // allocating Reloc records; full live Reloc decoding happens once after BFS converges.
+        for oi in obj_touched {
+            (mut obj_atoms).reset()
+            var cur_a = obj_head[oi]
+            obj_head[oi] = -1
+            while cur_a >= 0 {
+                let nxt = atom_next[cur_a]
+                atom_next[cur_a] = -1
+                (mut obj_atoms).push(cur_a)
+                cur_a = nxt
+            }
+            if obj_atoms.len == 0 { continue }
+            for idx in 1..obj_atoms.len {
+                let key_a = obj_atoms[idx]
+                let key_off = s.objects[oi].image.sections[l.atom_rela_sec[key_a]].off
+                var j = idx - 1
+                while j >= 0 &&
+                    s.objects[oi].image.sections[l.atom_rela_sec[obj_atoms[j]]].off > key_off {
+                    obj_atoms[j + 1] = obj_atoms[j]
+                    j -= 1
+                }
+                obj_atoms[j + 1] = key_a
+            }
+            let raw_len = if s.object_raw.len == s.objects.len then s.object_raw[oi].len else 0
+            let tail_len = if s.object_tail.len == s.objects.len then s.object_tail[oi].len else 0
+            let tail_off = if tail_len > 0 then s.object_tail_off[oi] else 0
+            var need_disk = false
+            for a in obj_atoms {
+                let si = l.atom_rela_sec[a]
+                let roff = s.objects[oi].image.sections[si].off
+                let rsize = s.objects[oi].image.sections[si].size
+                let link = s.objects[oi].image.sections[si].link
+                if roff + rsize <= raw_len {
+                    scan_rela_symbols(
+                        mut l,
+                        mut queue,
+                        s,
+                        has_winners,
+                        oi,
+                        link,
+                        s.object_raw[oi],
+                        roff,
+                        rsize,
+                    )?
+                } else if tail_len > 0 && roff >= tail_off && roff + rsize <= tail_off + tail_len {
+                    scan_rela_symbols(
+                        mut l,
+                        mut queue,
+                        s,
+                        has_winners,
+                        oi,
+                        link,
+                        s.object_tail[oi],
+                        roff - tail_off,
+                        rsize,
+                    )?
+                } else {
+                    need_disk = true
+                }
+            }
+            if need_disk {
+                if win_lo[oi] < 0 {
+                    (mut obj_all_sec).reset()
+                    let oa_lo = l.object_atoms[oi]
+                    let oa_hi = l.object_atoms[oi + 1]
+                    for oa in oa_lo..oa_hi {
+                        let rsi = l.atom_rela_sec[oa]
+                        if rsi < 0 { continue }
+                        let roff = s.objects[oi].image.sections[rsi].off
+                        let rsize = s.objects[oi].image.sections[rsi].size
+                        if roff + rsize <= raw_len { continue }
+                        if tail_len > 0 && roff >= tail_off && roff + rsize <= tail_off + tail_len {
+                            continue
+                        }
+                        (mut obj_all_sec).push(rsi)
+                    }
+                    for idx in 1..obj_all_sec.len {
+                        let key_si = obj_all_sec[idx]
+                        let key_off = s.objects[oi].image.sections[key_si].off
+                        var j = idx - 1
+                        while j >= 0 && s.objects[oi].image.sections[obj_all_sec[j]].off > key_off {
+                            obj_all_sec[j + 1] = obj_all_sec[j]
+                            j -= 1
+                        }
+                        obj_all_sec[j + 1] = key_si
+                    }
+                    win_lo[oi] = win_off.len
+                    var sp: int = 0
+                    while sp < obj_all_sec.len {
+                        let p_si = obj_all_sec[sp]
+                        let span_off = s.objects[oi].image.sections[p_si].off
+                        var span_end = span_off + s.objects[oi].image.sections[p_si].size
+                        var sq = sp + 1
+                        while sq < obj_all_sec.len {
+                            let q_si = obj_all_sec[sq]
+                            let n_off = s.objects[oi].image.sections[q_si].off
+                            let n_size = s.objects[oi].image.sections[q_si].size
+                            if n_off < span_off || n_off > span_end + 8192 { break }
+                            let cand_end = if n_off + n_size > span_end {
+                                n_off + n_size
+                            } else {
+                                span_end
+                            }
+                            if cand_end - span_off > 114688 { break }
+                            span_end = cand_end
+                            sq += 1
+                        }
+                        (mut win_off).push(span_off)
+                        (mut win_end).push(span_end)
+                        (mut win_loaded).push(false)
+                        (mut win_raw).push(List[byte]())
+                        sp = sq
+                    }
+                    win_hi[oi] = win_off.len
+                }
+                var wi = win_lo[oi]
+                let whi = win_hi[oi]
+                for a in obj_atoms {
+                    let si = l.atom_rela_sec[a]
+                    let roff = s.objects[oi].image.sections[si].off
+                    let rsize = s.objects[oi].image.sections[si].size
+                    if roff + rsize <= raw_len { continue }
+                    if tail_len > 0 && roff >= tail_off && roff + rsize <= tail_off + tail_len {
                         continue
                     }
-                }
-                let rsym = l.relocs[current].symbol
-                let wid = if has_winners then s.winners[rsym] else target(s, rsym)?
-                let wsec = s.symbols[wid].section
-                if wsec > 0 {
-                    let wobj = s.symbols[wid].object
-                    if wsec < l.locations[wobj].len {
-                        let t = l.locations[wobj][wsec]
-                        if t != 0 && !l.atoms[t].live {
-                            l.atoms[t].live = true
-                            (mut queue).push(t)
+                    let link = s.objects[oi].image.sections[si].link
+                    while wi < whi && win_end[wi] < roff + rsize { wi += 1 }
+                    if wi >= whi || win_off[wi] > roff {
+                        wi = win_lo[oi]
+                        while wi < whi && (win_off[wi] > roff || win_end[wi] < roff + rsize) {
+                            wi += 1
                         }
+                    }
+                    if wi < whi && win_end[wi] - win_off[wi] <= 114688 {
+                        if !win_loaded[wi] {
+                            win_raw[wi] = binary.read(
+                                s.objects[oi].file,
+                                win_off[wi],
+                                win_end[wi] - win_off[wi],
+                            )?
+                            win_loaded[wi] = true
+                        }
+                        scan_rela_symbols(
+                            mut l,
+                            mut queue,
+                            s,
+                            has_winners,
+                            oi,
+                            link,
+                            win_raw[wi],
+                            roff - win_off[wi],
+                            rsize,
+                        )?
+                    } else {
+                        var wfail = List[str]()
+                        region wave_span {
+                            for _ in 0..1 {
+                                let raw = binary.read(
+                                    s.objects[oi].file,
+                                    roff,
+                                    rsize,
+                                ) else |e| match e {
+                                    Bad(why) => { (mut wfail).push(copy why); break },
+                                }
+                                scan_rela_symbols(
+                                    mut l,
+                                    mut queue,
+                                    s,
+                                    has_winners,
+                                    oi,
+                                    link,
+                                    raw,
+                                    0,
+                                    rsize,
+                                ) else |e| match e {
+                                    Bad(why) => { (mut wfail).push(copy why); break },
+                                }
+                            }
+                        }
+                        if wfail.len > 0 { return Bad(wfail[0]) }
                     }
                 }
             }
-            continue
         }
-        if l.atoms[a].flags & 2 == 0 { continue }
-        for current in rlo..rhi {
-            let rsym = l.relocs[current].symbol
-            let wid = if has_winners then s.winners[rsym] else target(s, rsym)?
-            let wsec = s.symbols[wid].section
-            if wsec > 0 {
-                let wobj = s.symbols[wid].object
-                if wsec < l.locations[wobj].len {
-                    let t = l.locations[wobj][wsec]
-                    if t != 0 && !l.atoms[t].live { l.atoms[t].live = true; (mut queue).push(t) }
-                }
+        (mut obj_touched).reset()
+    }
+    if has_lazy {
+        // Decode only live atoms' relocations once directly into exact-sized l.relocs in
+        // (oi, rela_si, entry) order, reusing cached raw RELA windows from region reaching.
+        var total_live: int = 0
+        for a in 1..natoms {
+            if l.atoms[a].live && l.atom_rela_sec[a] >= 0 {
+                let oi = l.atoms[a].object
+                total_live += s.objects[oi].image.sections[l.atom_rela_sec[a]].size / 24
             }
         }
-        if has_extra {
-            var slot = extra_head[a]
-            while slot >= 0 {
-                let current = extra_ri[slot]
-                slot = extra_next[slot]
-                let rsym = l.relocs[current].symbol
-                let wid = if has_winners then s.winners[rsym] else target(s, rsym)?
-                let wsec = s.symbols[wid].section
-                if wsec > 0 {
-                    let wobj = s.symbols[wid].object
-                    if wsec < l.locations[wobj].len {
-                        let t = l.locations[wobj][wsec]
-                        if t != 0 && !l.atoms[t].live {
-                            l.atoms[t].live = true
-                            (mut queue).push(t)
+        for ri in 0..eager_relocs.len {
+            if l.atoms[eager_relocs[ri].atom].live { total_live += 1 }
+        }
+        (mut l.relocs).reset()
+        (mut l.relocs).reserve(total_live)
+        (mut l.object_relocs).reset()
+        var emitted_eager = List[bool]()
+        (mut emitted_eager).reserve(natoms)
+        for _ in 0..natoms { (mut emitted_eager).push(false) }
+        for oi in 0..s.objects.len {
+            (mut l.object_relocs).push(l.relocs.len)
+            let e_lo = eager_obj_relocs[oi]
+            let e_hi = eager_obj_relocs[oi + 1]
+            let raw_len = if s.object_raw.len == s.objects.len then s.object_raw[oi].len else 0
+            let tail_len = if s.object_tail.len == s.objects.len then s.object_tail[oi].len else 0
+            let tail_off = if tail_len > 0 then s.object_tail_off[oi] else 0
+            let wlo = win_lo[oi]
+            let whi = win_hi[oi]
+            var wi = if wlo >= 0 then wlo else 0
+            let nsec = s.objects[oi].image.sections.len
+            for si in 1..nsec {
+                if s.objects[oi].image.sections[si].kind != 4 { continue }
+                let sinfo = s.objects[oi].image.sections[si].info
+                let a = location(l, oi, sinfo)
+                if a == 0 || !l.atoms[a].live { continue }
+                if l.atom_rela_sec[a] == si {
+                    let roff = s.objects[oi].image.sections[si].off
+                    let rsize = s.objects[oi].image.sections[si].size
+                    let link = s.objects[oi].image.sections[si].link
+                    if roff + rsize <= raw_len {
+                        rela_records_slice(
+                            mut l.relocs,
+                            l.machine,
+                            l.atoms[a].size,
+                            s,
+                            oi,
+                            a,
+                            link,
+                            s.object_raw[oi],
+                            roff,
+                            rsize,
+                        )?
+                    } else if tail_len > 0 &&
+                        roff >= tail_off &&
+                        roff + rsize <= tail_off + tail_len {
+                        rela_records_slice(
+                            mut l.relocs,
+                            l.machine,
+                            l.atoms[a].size,
+                            s,
+                            oi,
+                            a,
+                            link,
+                            s.object_tail[oi],
+                            roff - tail_off,
+                            rsize,
+                        )?
+                    } else {
+                        var hit_win = false
+                        if wlo >= 0 {
+                            while wi < whi && win_end[wi] < roff + rsize { wi += 1 }
+                            if wi >= whi || win_off[wi] > roff {
+                                wi = wlo
+                                while wi < whi &&
+                                    (win_off[wi] > roff || win_end[wi] < roff + rsize) {
+                                    wi += 1
+                                }
+                            }
+                            if wi < whi && win_end[wi] - win_off[wi] <= 114688 {
+                                if !win_loaded[wi] {
+                                    win_raw[wi] = binary.read(
+                                        s.objects[oi].file,
+                                        win_off[wi],
+                                        win_end[wi] - win_off[wi],
+                                    )?
+                                    win_loaded[wi] = true
+                                }
+                                let base = roff - win_off[wi]
+                                if base == 0 {
+                                    rela_records_zero(
+                                        mut l.relocs,
+                                        l.machine,
+                                        l.atoms[a].size,
+                                        s,
+                                        oi,
+                                        a,
+                                        link,
+                                        win_raw[wi],
+                                        rsize,
+                                    )?
+                                } else if rsize >= 96 {
+                                    rela_records_zero(
+                                        mut l.relocs,
+                                        l.machine,
+                                        l.atoms[a].size,
+                                        s,
+                                        oi,
+                                        a,
+                                        link,
+                                        win_raw[wi][base..base + rsize],
+                                        rsize,
+                                    )?
+                                } else {
+                                    rela_records_slice(
+                                        mut l.relocs,
+                                        l.machine,
+                                        l.atoms[a].size,
+                                        s,
+                                        oi,
+                                        a,
+                                        link,
+                                        win_raw[wi],
+                                        base,
+                                        rsize,
+                                    )?
+                                }
+                                hit_win = true
+                            }
                         }
+                        if !hit_win {
+                            var wfail = List[str]()
+                            region wave_span {
+                                for _ in 0..1 {
+                                    let raw = binary.read(
+                                        s.objects[oi].file,
+                                        roff,
+                                        rsize,
+                                    ) else |e| match e {
+                                        Bad(why) => { (mut wfail).push(copy why); break },
+                                    }
+                                    rela_records_zero(
+                                        mut l.relocs,
+                                        l.machine,
+                                        l.atoms[a].size,
+                                        s,
+                                        oi,
+                                        a,
+                                        link,
+                                        raw,
+                                        rsize,
+                                    ) else |e| match e {
+                                        Bad(why) => { (mut wfail).push(copy why); break },
+                                    }
+                                }
+                            }
+                            if wfail.len > 0 { return Bad(wfail[0]) }
+                        }
+                    }
+                } else if !emitted_eager[a] &&
+                    l.atom_rela_sec[a] < 0 &&
+                    l.deferred_sec_of[a] != si &&
+                    l.deferred_sec_of[a] != -2 {
+                    emitted_eager[a] = true
+                    for ri in e_lo..e_hi {
+                        if eager_relocs[ri].atom == a { (mut l.relocs).push(eager_relocs[ri]) }
                     }
                 }
             }
         }
+        (mut l.object_relocs).push(l.relocs.len)
     }
 }
 
@@ -1298,14 +1804,19 @@ pub fn load_plan(mut l: Layout, s: resolve.State, skip_unreloc: bool) -> () ! {B
         }
         if todo.len == 0 { continue }
         let raw_len = if s.object_raw.len == s.objects.len then s.object_raw[oi].len else 0
+        let tail_len = if s.object_tail.len == s.objects.len then s.object_tail[oi].len else 0
+        let tail_off = if tail_len > 0 then s.object_tail_off[oi] else 0
         var disk_todo = List[int]()
-        if raw_len > 0 {
+        if raw_len > 0 || tail_len > 0 {
             for a in todo {
                 let si = l.atoms[a].index
                 let soff = s.objects[oi].image.sections[si].off
                 let ssz = s.objects[oi].image.sections[si].size
                 if soff + ssz <= raw_len {
                     l.atoms[a].data = s.object_raw[oi][soff..soff + ssz]
+                } else if tail_len > 0 && soff >= tail_off && soff + ssz <= tail_off + tail_len {
+                    let rel = soff - tail_off
+                    l.atoms[a].data = s.object_tail[oi][rel..rel + ssz]
                 } else {
                     (mut disk_todo).push(a)
                 }

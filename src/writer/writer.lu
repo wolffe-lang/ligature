@@ -1136,7 +1136,8 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
     // patch rows, retained relocations, input digests, manifest, note, sidecar or seal.
     let recording = p.provenance != "none"
     let defer_debug = !recording && p.strip == "none"
-    var l = layout.read_plan(s, p.script.len != 0, p.strip != "none", defer_debug)?
+    let lazy_gc = p.gc && !recording && resolve.aliases_acyclic(s)
+    var l = layout.read_plan_gc(s, p.script.len != 0, p.strip != "none", defer_debug, lazy_gc)?
     l.hot = p.hot.len != 0
     l.page = if p.cold.len != 0 then p.page else 0
     // Every hosted output names its linker in .comment (`linker` is "ligature VERSION"), so an

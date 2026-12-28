@@ -413,6 +413,44 @@ pub fn member_from_buf(buf: List[byte], f: binary.Input, idx: Index, header: int
     Member { name: name, header: header, off: header + 60, size: size }
 }
 
+/// Decode one SysV archive member header at `header` using raw // long-name bytes.
+pub fn member_from_buf_raw(
+    buf: List[byte],
+    f: binary.Input,
+    names_raw: List[byte],
+    header: int,
+) -> Member ! {Bad(str)} {
+    if buf.len < 60 { return Bad("truncated range (gABI ch.4)") }
+    if buf[58] != 96 as byte || buf[59] != 10 as byte {
+        return Bad("invalid ar member trailer")
+    }
+    let raw = text(buf[0..16])?.trim_end()
+    let size = decimal_slice(buf, 48, 58)?
+    binary.range(f, header + 60, size)?
+    if raw.starts_with("#1/") || raw.starts_with("__.SYMDEF") {
+        return Bad("BSD archives refused (ar format)")
+    }
+    if raw == "/SYM64/" { return Bad("64-bit ar symbol index refused (GNU ar manual)") }
+    if raw == "/" || raw == "//" { return Bad("archive index target is not a member") }
+    var name = ""
+    if raw.starts_with("/") {
+        let offset = decimal(raw[1..])?
+        if offset >= names_raw.len { return Bad("ar long-name offset outside // table") }
+        var end = offset
+        while end + 1 < names_raw.len &&
+            !(names_raw[end] == 47 as byte && names_raw[end + 1] == 10 as byte) {
+            end += 1
+        }
+        if end + 1 >= names_raw.len { return Bad("unterminated ar long name") }
+        name = text(names_raw[offset..end])?
+    } else {
+        if !raw.ends_with("/") { return Bad("BSD/plain ar names refused; SysV slash required") }
+        name = raw[..raw.len - 1]
+    }
+    if name.len == 0 { return Bad("empty ar member name") }
+    Member { name: name, header: header, off: header + 60, size: size }
+}
+
 /// Validate every symbol-index target and member ELF; Bad names malformed metadata.
 pub fn walk(f: binary.Input, archive: Archive, emit: bool) -> () ! {Bad(str)} {
     if archive.index_off != 0 {
