@@ -1,0 +1,394 @@
+//! member: false
+
+use front
+use resolve
+use writer
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_be32(mut out: List[byte], value: int) {
+    (mut out).push((value >> 24 & 255) as byte)
+    (mut out).push((value >> 16 & 255) as byte)
+    (mut out).push((value >> 8 & 255) as byte)
+    (mut out).push((value & 255) as byte)
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+fn push_sym(
+    mut out: List[byte],
+    name: int,
+    info: int,
+    other: int,
+    shndx: int,
+    value: u64,
+    size: u64,
+) {
+    push_le(mut out, name as u64, 4)
+    (mut out).push(info as byte)
+    (mut out).push(other as byte)
+    push_le(mut out, shndx as u64, 2)
+    push_le(mut out, value, 8)
+    push_le(mut out, size, 8)
+}
+
+fn push_rela(mut out: List[byte], off: int, sym: int, kind: int, addend: u64) {
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, sym as u64 << 32 | kind as u64, 8)
+    push_le(mut out, addend, 8)
+}
+
+fn push_ar_header(mut out: List[byte], name: str, size: int) {
+    let n = name.len
+    push_bytes(mut out, name)
+    for _ in n..16 { (mut out).push(32 as byte) }
+    push_bytes(mut out, "0           ")
+    push_bytes(mut out, "0     ")
+    push_bytes(mut out, "0     ")
+    push_bytes(mut out, "100644  ")
+    let sz = "{size}"
+    push_bytes(mut out, sz)
+    for _ in sz.len..10 { (mut out).push(32 as byte) }
+    (mut out).push(96 as byte)
+    (mut out).push(10 as byte)
+}
+
+// Build an ET_REL object with 2 live chained sections (_start -> live_helper -> live_val)
+// plus `dead_secs` unreachable sections each carrying `relocs_per_dead` dead relocations.
+fn build_gc_object(dead_secs: int, relocs_per_dead: int) -> List[byte] {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let sh_start = shstr.len
+    push_bytes(mut shstr, ".text.start")
+    (mut shstr).push(0 as byte)
+    let sh_rstart = shstr.len
+    push_bytes(mut shstr, ".rela.text.start")
+    (mut shstr).push(0 as byte)
+    let sh_helper = shstr.len
+    push_bytes(mut shstr, ".text.helper")
+    (mut shstr).push(0 as byte)
+    let sh_rhelper = shstr.len
+    push_bytes(mut shstr, ".rela.text.helper")
+    (mut shstr).push(0 as byte)
+    let sh_ro = shstr.len
+    push_bytes(mut shstr, ".rodata.live")
+    (mut shstr).push(0 as byte)
+    var dead_sh_names = List[int]()
+    var dead_rsh_names = List[int]()
+    for i in 0..dead_secs {
+        (mut dead_sh_names).push(shstr.len)
+        push_bytes(mut shstr, ".text.dead_{i}")
+        (mut shstr).push(0 as byte)
+        (mut dead_rsh_names).push(shstr.len)
+        push_bytes(mut shstr, ".rela.text.dead_{i}")
+        (mut shstr).push(0 as byte)
+    }
+    let sh_shstr = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let sh_sym = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let sh_str = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    // Sections:
+    // 0: NULL
+    // 1: .text.start, 2: .rela.text.start
+    // 3: .text.helper, 4: .rela.text.helper
+    // 5: .rodata.live
+    // 6..6+2*dead_secs: pairs of (.text.dead_i, .rela.text.dead_i)
+    // shstr_idx = 6 + 2 * dead_secs
+    // sym_idx   = 7 + 2 * dead_secs
+    // str_idx   = 8 + 2 * dead_secs
+    let shstr_idx = 6 + 2 * dead_secs
+    let sym_idx = 7 + 2 * dead_secs
+    let str_idx = 8 + 2 * dead_secs
+    let shnum = 9 + 2 * dead_secs
+
+    // .text.start: call rel32 (e8 00 00 00 00) + ret (c3)
+    var start_code: List[byte] = [
+        232 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        195 as byte,
+    ]
+    // .text.helper: mov eax, [rip+disp32] (8b 05 00 00 00 00) + ret (c3)
+    var helper_code: List[byte] = [
+        139 as byte,
+        5 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        195 as byte,
+    ]
+    var rodata: List[byte] = [7 as byte, 0 as byte, 0 as byte, 0 as byte]
+
+    // Each dead section has relocs_per_dead * 4 bytes of zeros with relocs_per_dead PC32 relocs.
+    let dead_code_len = relocs_per_dead * 4
+    var dead_code = List[byte]()
+    (mut dead_code).reserve(dead_code_len)
+    for _ in 0..dead_code_len { (mut dead_code).push(0 as byte) }
+
+    var rstart = List[byte]()
+    // sym 2 = live_helper, R_X86_64_PLT32 (4), addend -4
+    push_rela(mut rstart, 1, 2, 4, 18446744073709551612)
+    var rhelper = List[byte]()
+    // sym 3 = live_val, R_X86_64_PC32 (2), addend -4
+    push_rela(mut rhelper, 2, 3, 2, 18446744073709551612)
+
+    var dead_rela = List[byte]()
+    (mut dead_rela).reserve(relocs_per_dead * 24)
+    for r in 0..relocs_per_dead {
+        push_rela(mut dead_rela, r * 4, 2, 4, 18446744073709551612)
+    }
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    let nm_start = strtab.len
+    push_bytes(mut strtab, "_start")
+    (mut strtab).push(0 as byte)
+    let nm_helper = strtab.len
+    push_bytes(mut strtab, "live_helper")
+    (mut strtab).push(0 as byte)
+    let nm_val = strtab.len
+    push_bytes(mut strtab, "live_val")
+    (mut strtab).push(0 as byte)
+
+    var symtab = List[byte]()
+    push_sym(mut symtab, 0, 0, 0, 0, 0, 0)
+    push_sym(mut symtab, nm_start, 18, 0, 1, 0, start_code.len as u64)
+    push_sym(mut symtab, nm_helper, 18, 0, 3, 0, helper_code.len as u64)
+    push_sym(mut symtab, nm_val, 17, 0, 5, 0, rodata.len as u64)
+
+    var out = List[byte]()
+    // ELF64 header placeholder (64 bytes)
+    let hdr_start = 0
+    let _ = hdr_start
+    var sec_offs = List[int]()
+    (mut sec_offs).reserve(shnum)
+    for _ in 0..shnum { (mut sec_offs).push(0) }
+
+    var pos: int = 64
+    sec_offs[1] = pos
+    pos += start_code.len
+    pos = pos + 7 & -8
+    sec_offs[2] = pos
+    pos += rstart.len
+    sec_offs[3] = pos
+    pos += helper_code.len
+    pos = pos + 7 & -8
+    sec_offs[4] = pos
+    pos += rhelper.len
+    sec_offs[5] = pos
+    pos += rodata.len
+    for i in 0..dead_secs {
+        pos = pos + 7 & -8
+        sec_offs[6 + 2 * i] = pos
+        pos += dead_code.len
+        pos = pos + 7 & -8
+        sec_offs[7 + 2 * i] = pos
+        pos += dead_rela.len
+    }
+    sec_offs[shstr_idx] = pos
+    pos += shstr.len
+    pos = pos + 7 & -8
+    sec_offs[sym_idx] = pos
+    pos += symtab.len
+    sec_offs[str_idx] = pos
+    pos += strtab.len
+    let shoff = pos + 7 & -8
+
+    (mut out).reserve(shoff + shnum * 64)
+    (mut out).push(127 as byte)
+    push_bytes(mut out, "ELF")
+    (mut out).push(2 as byte)
+    (mut out).push(1 as byte)
+    (mut out).push(1 as byte)
+    for _ in 0..9 { (mut out).push(0 as byte) }
+    push_le(mut out, 1, 2)
+    push_le(mut out, 62, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, 0, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, shoff as u64, 8)
+    push_le(mut out, 0, 4)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 64, 2)
+    push_le(mut out, shnum as u64, 2)
+    push_le(mut out, shstr_idx as u64, 2)
+
+    for b in start_code { (mut out).push(b) }
+    while out.len < sec_offs[2] { (mut out).push(0 as byte) }
+    for b in rstart { (mut out).push(b) }
+    for b in helper_code { (mut out).push(b) }
+    while out.len < sec_offs[4] { (mut out).push(0 as byte) }
+    for b in rhelper { (mut out).push(b) }
+    for b in rodata { (mut out).push(b) }
+    for i in 0..dead_secs {
+        while out.len < sec_offs[6 + 2 * i] { (mut out).push(0 as byte) }
+        for b in dead_code { (mut out).push(b) }
+        while out.len < sec_offs[7 + 2 * i] { (mut out).push(0 as byte) }
+        for b in dead_rela { (mut out).push(b) }
+    }
+    for b in shstr { (mut out).push(b) }
+    while out.len < sec_offs[sym_idx] { (mut out).push(0 as byte) }
+    for b in symtab { (mut out).push(b) }
+    for b in strtab { (mut out).push(b) }
+    while out.len < shoff { (mut out).push(0 as byte) }
+
+    push_shdr(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut out, sh_start, 1, 6, sec_offs[1], start_code.len, 0, 0, 16, 0)
+    push_shdr(mut out, sh_rstart, 4, 0, sec_offs[2], rstart.len, sym_idx, 1, 8, 24)
+    push_shdr(mut out, sh_helper, 1, 6, sec_offs[3], helper_code.len, 0, 0, 16, 0)
+    push_shdr(mut out, sh_rhelper, 4, 0, sec_offs[4], rhelper.len, sym_idx, 3, 8, 24)
+    push_shdr(mut out, sh_ro, 1, 2, sec_offs[5], rodata.len, 0, 0, 4, 0)
+    for i in 0..dead_secs {
+        let si = 6 + 2 * i
+        push_shdr(mut out, dead_sh_names[i], 1, 6, sec_offs[si], dead_code.len, 0, 0, 16, 0)
+        push_shdr(
+            mut out,
+            dead_rsh_names[i],
+            4,
+            0,
+            sec_offs[si + 1],
+            dead_rela.len,
+            sym_idx,
+            si,
+            8,
+            24,
+        )
+    }
+    push_shdr(mut out, sh_shstr, 3, 0, sec_offs[shstr_idx], shstr.len, 0, 0, 1, 0)
+    push_shdr(mut out, sh_sym, 2, 0, sec_offs[sym_idx], symtab.len, str_idx, 1, 8, 24)
+    push_shdr(mut out, sh_str, 3, 0, sec_offs[str_idx], strtab.len, 0, 0, 1, 0)
+    out
+}
+
+fn build_unused_archive(members: int) -> List[byte] {
+    let stub = build_gc_object(0, 0)
+    var names = List[str]()
+    var syms = List[byte]()
+    for i in 0..members {
+        let nm = "unused_archive_symbol_with_long_name_padding_0123456789abcdef_0123456789abcdef_{i}"
+        (mut names).push(nm)
+        push_bytes(mut syms, nm)
+        (mut syms).push(0 as byte)
+    }
+    let idx_size = 4 + members * 4 + syms.len
+    let idx_pad = idx_size + idx_size % 2
+    let mem_off = 8 + 60 + idx_pad
+    var idx = List[byte]()
+    push_be32(mut idx, members)
+    for _ in 0..members { push_be32(mut idx, mem_off) }
+    for b in syms { (mut idx).push(b) }
+    var ar = List[byte]()
+    push_bytes(mut ar, "!<arch>\n")
+    push_ar_header(mut ar, "/", idx.len)
+    for b in idx { (mut ar).push(b) }
+    if idx.len % 2 == 1 { (mut ar).push(10 as byte) }
+    push_ar_header(mut ar, "unused.o/", stub.len)
+    for b in stub { (mut ar).push(b) }
+    if stub.len % 2 == 1 { (mut ar).push(10 as byte) }
+    ar
+}
+
+fn measure_link(obj_path: str, ar_path: str, out_path: str) -> int ! {Bad(str)} {
+    let plan = front.parse(
+        ["-nostdlib", "--gc-sections", "--strip-all", "-o", out_path, obj_path, ar_path],
+    )?
+    var failure = List[str]()
+    var used: int = 0
+    region linking {
+        for _ in 0..1 {
+            var state = resolve.empty()
+            defer resolve.finish(state)
+            resolve.run_link(mut state, plan) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            resolve.settle(mut state)
+            writer.link(state, plan, "ligature test") else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            used = region_bytes(linking)
+        }
+    }
+    if failure.len > 0 { return Bad(failure[0]) }
+    writer.verify_output(out_path)?
+    used
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let o_sm = "target/lazy-gc-sm.o"
+    let a_sm = "target/lazy-gc-sm.a"
+    let e_sm = "target/lazy-gc-sm.elf"
+    let o_lg = "target/lazy-gc-lg.o"
+    let a_lg = "target/lazy-gc-lg.a"
+    let e_lg = "target/lazy-gc-lg.elf"
+
+    fs_write_bytes(o_sm, build_gc_object(2, 4)) else |_| { return Bad("cannot write small obj") }
+    fs_write_bytes(a_sm, build_unused_archive(8)) else |_| { return Bad("cannot write small ar") }
+    fs_write_bytes(o_lg, build_gc_object(32, 256)) else |_| { return Bad("cannot write large obj") }
+    fs_write_bytes(a_lg, build_unused_archive(512)) else |_| { return Bad("cannot write large ar") }
+    defer fs_remove(o_sm) else |_| {}
+    defer fs_remove(a_sm) else |_| {}
+    defer fs_remove(e_sm) else |_| {}
+    defer fs_remove(o_lg) else |_| {}
+    defer fs_remove(a_lg) else |_| {}
+    defer fs_remove(e_lg) else |_| {}
+
+    let bytes_sm = measure_link(o_sm, a_sm, e_sm)?
+    let bytes_lg = measure_link(o_lg, a_lg, e_lg)?
+    let growth = bytes_lg - bytes_sm
+
+    // Reclaiming transient archive indexes and skipping dead-section RELA decoding under
+    // --gc-sections must keep outer-region growth well below the 8192 dead Reloc + 512-entry
+    // archive index cost (~500 KiB eager vs < 120 KiB lazy).
+    assert(growth < 120000)
+    print(
+        "lazy-gc-reloc-work: outer-region growth for 8192 dead relocs + 512 unused archive symbols = {growth} bytes ({bytes_sm} vs {bytes_lg}); 0 SKIP",
+    )
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
