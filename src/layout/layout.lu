@@ -151,6 +151,14 @@ pub fn site_lookup_range(
     -1
 }
 
+fn u32_le(bytes: List[byte], off: int) -> u64 {
+    let o = off as wrapping[int]
+    bytes[o as int] as int as u64 |
+        bytes[(o + 1) as int] as int as u64 << 8 |
+        bytes[(o + 2) as int] as int as u64 << 16 |
+        bytes[(o + 3) as int] as int as u64 << 24
+}
+
 /// Checked positive alignment for file and virtual layouts.
 pub fn align(n: int, a: int) -> int { if a <= 1 { return n }; (n + a - 1) / a * a }
 
@@ -366,46 +374,49 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
         (mut here).reserve(nsec)
         for _ in 0..nsec { (mut here).push(0) }
         (mut l.locations).push(here)
+        var rela_secs = List[int]()
         for si in 1..nsec {
-            let sec = copy s.objects[oi].image.sections[si]
+            let sk = s.objects[oi].image.sections[si].kind
+            if sk == 4 { (mut rela_secs).push(si); continue }
+            if sk == 2 || sk == 3 || sk == 17 || s.objects[oi].discarded[si] { continue }
             let name = s.objects[oi].names[si]
             if kernel && script.discards(name) ||
                 strip_debug && debug_section(name) ||
-                s.objects[oi].discarded[si] ||
-                sec.kind == 2 ||
-                sec.kind == 3 ||
-                sec.kind == 4 ||
-                sec.kind == 17 ||
                 name == ".note.GNU-stack" {
                 continue
             }
-            if sec.kind != 1 &&
-                sec.kind != 7 &&
-                sec.kind != 8 &&
-                sec.kind != 14 &&
-                sec.kind != 15 &&
-                sec.kind != 16 &&
-                sec.kind != 1879048193 {
-                return Bad("{name}: unsupported writer section type {sec.kind} (gABI Sections)")
+            if sk != 1 &&
+                sk != 7 &&
+                sk != 8 &&
+                sk != 14 &&
+                sk != 15 &&
+                sk != 16 &&
+                sk != 1879048193 {
+                return Bad("{name}: unsupported writer section type {sk} (gABI Sections)")
             }
-            if sec.flags & 256 != 0 {
+            let sflags = s.objects[oi].image.sections[si].flags
+            if sflags & 256 != 0 {
                 return Bad("{name}: SHF_OS_NONCONFORMING refused (gABI Sections)")
             }
-            let alignment = binary.bounded(sec.align, 1073741824)?
+            let salign = s.objects[oi].image.sections[si].align
+            if salign > 1073741824 { return Bad("offset exceeds input (gABI ch.4)") }
+            let alignment = salign as int
+            let ssize = s.objects[oi].image.sections[si].size
             // Only .eh_frame's bytes decide liveness; every other section's bytes wait for
             // load, after collect, so a section --gc-sections drops is never read.
             var data = List[byte]()
-            if sec.kind != 8 && name == ".eh_frame" {
-                data = binary.read(s.objects[oi].file, sec.off, sec.size)?
-            }
             var records = List[int]()
-            if name == ".eh_frame" {
+            if name.len == 9 && name == ".eh_frame" {
+                if sk != 8 {
+                    let soff = s.objects[oi].image.sections[si].off
+                    data = binary.read(s.objects[oi].file, soff, ssize)?
+                }
                 var off: int = 0
                 while off < data.len {
                     if data.len - off < 4 {
                         return Bad("unsupported or truncated .eh_frame record (LSB unwind format)")
                     }
-                    let length = binary.u32_at(data, off) as int
+                    let length = u32_le(data, off) as int
                     if length == 0 { break }
                     if length == 4294967295 || length < 4 || length > data.len - off - 4 {
                         return Bad("unsupported or truncated .eh_frame record (LSB unwind format)")
@@ -419,10 +430,10 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
                 object: oi,
                 index: si,
                 name: name,
-                kind: sec.kind,
-                flags: sec.flags,
+                kind: sk,
+                flags: sflags,
                 align: alignment,
-                size: sec.size,
+                size: ssize,
                 data: data,
                 records: records,
                 live: false,
@@ -433,13 +444,14 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
         }
         var pending_sec = List[int]()
         var pending_atom = List[int]()
-        for si in 1..nsec {
-            let sec = copy s.objects[oi].image.sections[si]
-            if sec.kind != 4 { continue }
-            let atom = location(l, oi, sec.info)
+        for si in rela_secs {
+            let sinfo = s.objects[oi].image.sections[si].info
+            let atom = location(l, oi, sinfo)
             if atom == 0 { continue }
-            if sec.entsize != 24 { return Bad("invalid Elf64_Rela size") }
-            if sec.size == 0 { continue }
+            if s.objects[oi].image.sections[si].entsize != 24 {
+                return Bad("invalid Elf64_Rela size")
+            }
+            if s.objects[oi].image.sections[si].size == 0 { continue }
             l.has_reloc[atom] = true
             if defer_debug &&
                 machine == 62 &&
@@ -456,18 +468,16 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
         // Coalesce contiguous RELA tables of object oi into bounded positional reads.
         var p: int = 0
         while p < pending_sec.len {
-            let first_sec = copy s.objects[oi].image.sections[pending_sec[p]]
-            let span_off = first_sec.off
-            var span_end = span_off + first_sec.size
+            let p_si = pending_sec[p]
+            let span_off = s.objects[oi].image.sections[p_si].off
+            var span_end = span_off + s.objects[oi].image.sections[p_si].size
             var q = p + 1
             while q < pending_sec.len {
-                let next_sec = copy s.objects[oi].image.sections[pending_sec[q]]
-                if next_sec.off < span_off || next_sec.off > span_end + 8192 { break }
-                let cand_end = if next_sec.off + next_sec.size > span_end {
-                    next_sec.off + next_sec.size
-                } else {
-                    span_end
-                }
+                let q_si = pending_sec[q]
+                let n_off = s.objects[oi].image.sections[q_si].off
+                let n_size = s.objects[oi].image.sections[q_si].size
+                if n_off < span_off || n_off > span_end + 8192 { break }
+                let cand_end = if n_off + n_size > span_end { n_off + n_size } else { span_end }
                 if cand_end - span_off > 114688 { break }
                 span_end = cand_end
                 q += 1
@@ -510,16 +520,16 @@ fn read_rela_span(
 ) -> () ! {Bad(str)} {
     let raw = binary.read(s.objects[oi].file, span_off, span_len)?
     for k in lo..hi {
-        let rsec = copy s.objects[oi].image.sections[pending_sec[k]]
+        let si = pending_sec[k]
         rela_records_slice(
             mut l,
             s,
             oi,
             pending_atom[k],
-            rsec.link,
+            s.objects[oi].image.sections[si].link,
             raw,
-            rsec.off - span_off,
-            rsec.size,
+            s.objects[oi].image.sections[si].off - span_off,
+            s.objects[oi].image.sections[si].size,
         )?
     }
 }
@@ -548,9 +558,17 @@ fn rela_records_slice(
     } else {
         0
     }
-    var pos = base as wrapping[int]
+    var p: int = base
     for _ in 0..count {
-        let info = binary.u64_at(raw, (pos + 8) as int)
+        if p < 0 || p > raw.len - 24 { return Bad("truncated range (gABI ch.4)") }
+        let info = raw[p + 8] as int as u64 |
+            raw[p + 9] as int as u64 << 8 |
+            raw[p + 10] as int as u64 << 16 |
+            raw[p + 11] as int as u64 << 24 |
+            raw[p + 12] as int as u64 << 32 |
+            raw[p + 13] as int as u64 << 40 |
+            raw[p + 14] as int as u64 << 48 |
+            raw[p + 15] as int as u64 << 56
         let kind = (info & 4294967295) as int
         if !supported(l.machine, kind) {
             if l.machine == 183 {
@@ -564,11 +582,25 @@ fn rela_records_slice(
         }
         let symbol = sym_base + sidx as int
         let width = if kind == 1 || kind == 17 || kind == 257 then 8 else 4
-        let off_u = binary.u64_at(raw, pos as int)
+        let off_u = raw[p] as int as u64 |
+            raw[p + 1] as int as u64 << 8 |
+            raw[p + 2] as int as u64 << 16 |
+            raw[p + 3] as int as u64 << 24 |
+            raw[p + 4] as int as u64 << 32 |
+            raw[p + 5] as int as u64 << 40 |
+            raw[p + 6] as int as u64 << 48 |
+            raw[p + 7] as int as u64 << 56
         if off_u > atom_size as u64 { return Bad("offset exceeds input (gABI ch.4)") }
         let offset = off_u as int
         if width > atom_size - offset { return Bad("relocation extends past section") }
-        let add_u = binary.u64_at(raw, (pos + 16) as int)
+        let add_u = raw[p + 16] as int as u64 |
+            raw[p + 17] as int as u64 << 8 |
+            raw[p + 18] as int as u64 << 16 |
+            raw[p + 19] as int as u64 << 24 |
+            raw[p + 20] as int as u64 << 32 |
+            raw[p + 21] as int as u64 << 40 |
+            raw[p + 22] as int as u64 << 48 |
+            raw[p + 23] as int as u64 << 56
         let addend = if add_u <= 9223372036854775807 {
             add_u as int
         } else {
@@ -581,7 +613,7 @@ fn rela_records_slice(
             kind: kind,
             addend: addend,
         })
-        pos = pos + 24
+        p += 24
     }
 }
 
@@ -604,9 +636,9 @@ fn fde_record(a: Atom, at: int) -> (int, int) ! {Bad(str)} {
     if low == 0 { return Bad(".eh_frame relocation outside record") }
     let rec = low - 1
     let off = a.records[rec]
-    let length = binary.u32_at(a.data, off) as int
+    let length = u32_le(a.data, off) as int
     if at >= off + length + 4 { return Bad(".eh_frame relocation outside record") }
-    if binary.u32_at(a.data, off + 4) == 0 { return (rec, 0) }
+    if u32_le(a.data, off + 4) == 0 { return (rec, 0) }
     (rec, off + 8)
 }
 
@@ -618,8 +650,13 @@ fn collect_fdes(
 ) -> () ! {Bad(str)} {
     var has_eh = false
     var total_recs: int = 0
+    var is_eh = List[bool]()
+    (mut is_eh).reserve(l.atoms.len)
+    (mut is_eh).push(false)
     for i in 1..l.atoms.len {
-        if l.atoms[i].name.len == 9 && l.atoms[i].name == ".eh_frame" {
+        let eh = l.atoms[i].name.len == 9 && l.atoms[i].name == ".eh_frame"
+        (mut is_eh).push(eh)
+        if eh {
             has_eh = true
             total_recs += l.atoms[i].records.len
         }
@@ -629,15 +666,13 @@ fn collect_fdes(
     var cur: int = 0
     for i in 0..l.atoms.len {
         (mut fde_base).push(cur)
-        if i > 0 && l.atoms[i].name.len == 9 && l.atoms[i].name == ".eh_frame" {
-            cur += l.atoms[i].records.len
-        }
+        if is_eh[i] { cur += l.atoms[i].records.len }
     }
     (mut fde_target).reserve(total_recs)
     for _ in 0..total_recs { (mut fde_target).push(-1) }
     for ri in 0..l.relocs.len {
         let a = l.relocs[ri].atom
-        if l.atoms[a].name.len != 9 || l.atoms[a].name != ".eh_frame" { continue }
+        if !is_eh[a] { continue }
         let off = l.relocs[ri].offset
         let (rec, start) = fde_record(l.atoms[a], off)?
         if start != 0 && start == off {
@@ -749,6 +784,8 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
     var tail = filled(l.atoms.len, -1)
     var alloc_ri = List[int]()
     var alloc_next = List[int]()
+    (mut alloc_ri).reserve(l.relocs.len)
+    (mut alloc_next).reserve(l.relocs.len)
     for ri in 0..l.relocs.len {
         let a = l.relocs[ri].atom
         if l.atoms[a].flags & 2 == 0 { continue }
@@ -967,10 +1004,10 @@ fn assign_indexed(mut l: Layout, i: int, name: str, by_name: nameidx.Names, next
 }
 
 /// Read the bytes of every live input section, coalescing nearby sections per object into
-/// bounded positional reads, after collect has decided liveness. When `skip_unreloc_nonalloc`
-/// is true, large unrelocated non-allocated sections are left unloaded for direct file-to-file
-/// streaming during output emission.
-pub fn load_plan(mut l: Layout, s: resolve.State, skip_unreloc_nonalloc: bool) -> () ! {Bad(str)} {
+/// bounded positional reads, after collect has decided liveness. When `skip_unreloc` is true,
+/// large unrelocated sections (allocated or non-allocated, other than `.eh_frame`) are left
+/// unloaded for direct file-to-file streaming during output emission.
+pub fn load_plan(mut l: Layout, s: resolve.State, skip_unreloc: bool) -> () ! {Bad(str)} {
     let has_reloc_info = l.has_reloc.len == l.atoms.len
     if l.object_atoms.len <= 1 {
         for i in 1..l.atoms.len {
@@ -980,16 +1017,16 @@ pub fn load_plan(mut l: Layout, s: resolve.State, skip_unreloc_nonalloc: bool) -
                 l.atoms[i].name == ".eh_frame" {
                 continue
             }
-            if skip_unreloc_nonalloc &&
-                has_reloc_info &&
-                l.atoms[i].flags & 2 == 0 &&
-                l.atoms[i].size >= 4096 &&
-                !l.has_reloc[i] {
+            if skip_unreloc && has_reloc_info && l.atoms[i].size >= 4096 && !l.has_reloc[i] {
                 continue
             }
             let o = l.atoms[i].object
-            let sec = copy s.objects[o].image.sections[l.atoms[i].index]
-            l.atoms[i].data = binary.read(s.objects[o].file, sec.off, sec.size)?
+            let si = l.atoms[i].index
+            l.atoms[i].data = binary.read(
+                s.objects[o].file,
+                s.objects[o].image.sections[si].off,
+                s.objects[o].image.sections[si].size,
+            )?
         }
         return
     }
@@ -1004,11 +1041,7 @@ pub fn load_plan(mut l: Layout, s: resolve.State, skip_unreloc_nonalloc: bool) -
                 l.atoms[a].name == ".eh_frame" {
                 continue
             }
-            if skip_unreloc_nonalloc &&
-                has_reloc_info &&
-                l.atoms[a].flags & 2 == 0 &&
-                l.atoms[a].size >= 4096 &&
-                !l.has_reloc[a] {
+            if skip_unreloc && has_reloc_info && l.atoms[a].size >= 4096 && !l.has_reloc[a] {
                 continue
             }
             (mut todo).push(a)
@@ -1017,17 +1050,20 @@ pub fn load_plan(mut l: Layout, s: resolve.State, skip_unreloc_nonalloc: bool) -
         var p: int = 0
         while p < todo.len {
             let a0 = todo[p]
-            let s0 = copy s.objects[oi].image.sections[l.atoms[a0].index]
-            let span_off = s0.off
-            var span_end = span_off + s0.size
+            let s0_idx = l.atoms[a0].index
+            let span_off = s.objects[oi].image.sections[s0_idx].off
+            let s0_size = s.objects[oi].image.sections[s0_idx].size
+            var span_end = span_off + s0_size
             var q = p + 1
-            if s0.size < 65536 {
+            if s0_size < 65536 {
                 while q < todo.len {
                     let aq = todo[q]
-                    let sq = copy s.objects[oi].image.sections[l.atoms[aq].index]
-                    if sq.size >= 65536 || sq.off < span_off || sq.off > span_end + 8192 { break }
-                    let cand_end = if sq.off + sq.size > span_end {
-                        sq.off + sq.size
+                    let sq_idx = l.atoms[aq].index
+                    let sq_off = s.objects[oi].image.sections[sq_idx].off
+                    let sq_size = s.objects[oi].image.sections[sq_idx].size
+                    if sq_size >= 65536 || sq_off < span_off || sq_off > span_end + 8192 { break }
+                    let cand_end = if sq_off + sq_size > span_end {
+                        sq_off + sq_size
                     } else {
                         span_end
                     }
@@ -1037,7 +1073,7 @@ pub fn load_plan(mut l: Layout, s: resolve.State, skip_unreloc_nonalloc: bool) -
                 }
             }
             if q == p + 1 {
-                l.atoms[a0].data = binary.read(file, s0.off, s0.size)?
+                l.atoms[a0].data = binary.read(file, span_off, s0_size)?
             } else {
                 var failure = List[str]()
                 var parts = copy region loading {
@@ -1049,9 +1085,10 @@ pub fn load_plan(mut l: Layout, s: resolve.State, skip_unreloc_nonalloc: bool) -
                     if failure.len == 0 {
                         for k in p..q {
                             let ak = todo[k]
-                            let sk = copy s.objects[oi].image.sections[l.atoms[ak].index]
-                            let rel = sk.off - span_off
-                            (mut out).push(raw[rel..rel + sk.size])
+                            let sk_idx = l.atoms[ak].index
+                            let rel = s.objects[oi].image.sections[sk_idx].off - span_off
+                            let sz = s.objects[oi].image.sections[sk_idx].size
+                            (mut out).push(raw[rel..rel + sz])
                         }
                     }
                     out
@@ -1188,17 +1225,22 @@ pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
             l.outputs[j].size = align(l.outputs[j].size, l.page)
         }
     }
-    for i in 0..s.symbols.len {
-        let sym = copy s.symbols[i]
-        if sym.section != 65522 || resolve.global_or(s, sym.name, 0) != i { continue }
-        if !binary.pow2(sym.value) { return Bad("COMMON alignment is not a power of two") }
-        for j in 1..l.outputs.len {
-            if l.outputs[j].name != ".bss" || l.outputs[j].kind != 8 { continue }
-            let a = binary.bounded(sym.value, 1073741824)?
-            l.common[i] = align(l.outputs[j].size, a)
-            l.outputs[j].size = (l.common[i] else 0) + binary.bounded(sym.size, 1073741824)?
-            if a > l.outputs[j].align { l.outputs[j].align = a }
-            break
+    if common_needed {
+        for i in 0..s.symbols.len {
+            if s.symbols[i].section != 65522 || resolve.global_or(s, s.symbols[i].name, 0) != i {
+                continue
+            }
+            let sval = s.symbols[i].value
+            let ssz = s.symbols[i].size
+            if !binary.pow2(sval) { return Bad("COMMON alignment is not a power of two") }
+            for j in 1..l.outputs.len {
+                if l.outputs[j].name != ".bss" || l.outputs[j].kind != 8 { continue }
+                let a = binary.bounded(sval, 1073741824)?
+                l.common[i] = align(l.outputs[j].size, a)
+                l.outputs[j].size = (l.common[i] else 0) + binary.bounded(ssz, 1073741824)?
+                if a > l.outputs[j].align { l.outputs[j].align = a }
+                break
+            }
         }
     }
     for ri in 0..l.relocs.len {

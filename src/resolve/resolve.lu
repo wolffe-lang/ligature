@@ -383,12 +383,38 @@ fn parse_object_large(mut s: State, f: binary.Input, label: str) -> int ! {Bad(s
                                 Bad(why) => { (mut sym_fail).push(copy why); break },
                             }
                             if ascii {
-                                var at = 0 as wrapping[int]
+                                var p: int = 0
                                 for k in 0..n {
-                                    let pos = at as int
-                                    let ni = binary.u32_at(sym_raw, pos) as int
-                                    let info = sym_raw[(at + 4) as int] as int
-                                    let sh = binary.u16_at(sym_raw, (at + 6) as int) as int
+                                    if p < 0 || p > sym_raw.len - 24 {
+                                        (mut sym_fail).push("truncated range (gABI ch.4)")
+                                        break
+                                    }
+                                    let ni = (
+                                        sym_raw[p] as int as u64 |
+                                            sym_raw[p + 1] as int as u64 << 8 |
+                                            sym_raw[p + 2] as int as u64 << 16 |
+                                            sym_raw[p + 3] as int as u64 << 24
+                                    ) as int
+                                    let info = sym_raw[p + 4] as int
+                                    let other = sym_raw[p + 5] as int
+                                    let sh = sym_raw[p + 6] as int | sym_raw[p + 7] as int << 8
+                                    let val = sym_raw[p + 8] as int as u64 |
+                                        sym_raw[p + 9] as int as u64 << 8 |
+                                        sym_raw[p + 10] as int as u64 << 16 |
+                                        sym_raw[p + 11] as int as u64 << 24 |
+                                        sym_raw[p + 12] as int as u64 << 32 |
+                                        sym_raw[p + 13] as int as u64 << 40 |
+                                        sym_raw[p + 14] as int as u64 << 48 |
+                                        sym_raw[p + 15] as int as u64 << 56
+                                    let sz = sym_raw[p + 16] as int as u64 |
+                                        sym_raw[p + 17] as int as u64 << 8 |
+                                        sym_raw[p + 18] as int as u64 << 16 |
+                                        sym_raw[p + 19] as int as u64 << 24 |
+                                        sym_raw[p + 20] as int as u64 << 32 |
+                                        sym_raw[p + 21] as int as u64 << 40 |
+                                        sym_raw[p + 22] as int as u64 << 48 |
+                                        sym_raw[p + 23] as int as u64 << 56
+                                    p += 24
                                     if sh >= nsec && sh != 65521 && sh != 65522 {
                                         (mut sym_fail).push(
                                             copy "{label}: unsupported symbol section {sh} (gABI Symbol Table)",
@@ -419,13 +445,12 @@ fn parse_object_large(mut s: State, f: binary.Input, label: str) -> int ! {Bad(s
                                             section: sh,
                                             binding: binding,
                                             kind: info & 15,
-                                            other: sym_raw[(at + 5) as int] as int,
-                                            value: binary.u64_at(sym_raw, (at + 8) as int),
-                                            size: binary.u64_at(sym_raw, (at + 16) as int),
+                                            other: other,
+                                            value: val,
+                                            size: sz,
                                         },
                                     )
                                     s.symbols[s.symbols.len - 1].name = sym_name
-                                    at = at + 24
                                 }
                             } else {
                                 for k in 0..n {
@@ -730,12 +755,39 @@ fn parse_object_entry(
                         !has_grp &&
                         slen > 0 &&
                         str_raw[slen - 1] == 0 as byte
-                    var at = 0 as wrapping[int]
+                    var p: int = 0
                     for i in 0..count {
-                        let pos = at as int
-                        let ni = binary.u32_at(sym_raw, pos) as int
-                        let info = sym_raw[(at + 4) as int] as int
-                        let sh = binary.u16_at(sym_raw, (at + 6) as int) as int
+                        if p < 0 || p > sym_raw.len - 24 {
+                            (mut failure).push("truncated range (gABI ch.4)")
+                            sym_failed = true
+                            break
+                        }
+                        let ni = (
+                            sym_raw[p] as int as u64 |
+                                sym_raw[p + 1] as int as u64 << 8 |
+                                sym_raw[p + 2] as int as u64 << 16 |
+                                sym_raw[p + 3] as int as u64 << 24
+                        ) as int
+                        let info = sym_raw[p + 4] as int
+                        let other = sym_raw[p + 5] as int
+                        let sh = sym_raw[p + 6] as int | sym_raw[p + 7] as int << 8
+                        let val = sym_raw[p + 8] as int as u64 |
+                            sym_raw[p + 9] as int as u64 << 8 |
+                            sym_raw[p + 10] as int as u64 << 16 |
+                            sym_raw[p + 11] as int as u64 << 24 |
+                            sym_raw[p + 12] as int as u64 << 32 |
+                            sym_raw[p + 13] as int as u64 << 40 |
+                            sym_raw[p + 14] as int as u64 << 48 |
+                            sym_raw[p + 15] as int as u64 << 56
+                        let sz = sym_raw[p + 16] as int as u64 |
+                            sym_raw[p + 17] as int as u64 << 8 |
+                            sym_raw[p + 18] as int as u64 << 16 |
+                            sym_raw[p + 19] as int as u64 << 24 |
+                            sym_raw[p + 20] as int as u64 << 32 |
+                            sym_raw[p + 21] as int as u64 << 40 |
+                            sym_raw[p + 22] as int as u64 << 48 |
+                            sym_raw[p + 23] as int as u64 << 56
+                        p += 24
                         if sh >= nsec && sh != 65521 && sh != 65522 {
                             (mut failure).push(
                                 copy "{obj_label}: unsupported symbol section {sh} (gABI Symbol Table)",
@@ -769,13 +821,12 @@ fn parse_object_entry(
                                 section: sh,
                                 binding: binding,
                                 kind: info & 15,
-                                other: sym_raw[(at + 5) as int] as int,
-                                value: binary.u64_at(sym_raw, (at + 8) as int),
-                                size: binary.u64_at(sym_raw, (at + 16) as int),
+                                other: other,
+                                value: val,
+                                size: sz,
                             },
                         )
                         s.symbols[s.symbols.len - 1].name = sym_name
-                        at = at + 24
                     }
                     if sym_failed { break }
                 } else {

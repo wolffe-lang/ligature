@@ -388,8 +388,8 @@ struct Sink {
 
 fn sink(hashing: bool, fd: int) -> Sink {
     var zeros = List[byte]()
-    (mut zeros).reserve(4096)
-    for _ in 0..4096 { (mut zeros).push(0 as byte) }
+    (mut zeros).reserve(16384)
+    for _ in 0..16384 { (mut zeros).push(0 as byte) }
     var staged = List[byte]()
     (mut staged).reserve(114688)
     Sink {
@@ -404,9 +404,28 @@ fn sink(hashing: bool, fd: int) -> Sink {
     }
 }
 
+// Write all of `data` to `fd` without copying through a heap Vec (`fs_write_some` borrows
+// the list backing buffer directly). Returns false on write failure.
+fn write_all(fd: int, data: List[byte]) -> bool {
+    if data.len == 0 { return true }
+    let n = fs_write_some(fd, data) else |_| { return false }
+    if n == data.len { return true }
+    if n <= 0 { return false }
+    var at = n
+    while at < data.len {
+        let got = region part {
+            let tail = data[at..]
+            fs_write_some(fd, tail) else |_| -1
+        }
+        if got <= 0 { return false }
+        at += got
+    }
+    true
+}
+
 fn flush(mut k: Sink) {
     if k.staged.len == 0 { return }
-    fs_write_chunk(k.fd, k.staged) else |_| { k.failed = true }
+    if !write_all(k.fd, k.staged) { k.failed = true }
     (mut k.staged).reset()
 }
 
@@ -419,7 +438,7 @@ fn put(mut k: Sink, data: List[byte], manifest: bool) {
     if k.fd >= 0 {
         if data.len >= 4096 {
             flush(mut k)
-            fs_write_chunk(k.fd, data) else |_| { k.failed = true }
+            if !write_all(k.fd, data) { k.failed = true }
         } else {
             if k.staged.len + data.len > 114688 { flush(mut k) }
             for b in data { (mut k.staged).push(b) }
@@ -434,11 +453,11 @@ fn zeros(mut k: Sink, n: int, manifest: bool) {
     if !k.hashing {
         if k.fd >= 0 {
             var left = n
-            if left >= 4096 {
+            if left >= 16384 {
                 flush(mut k)
-                while left >= 4096 {
-                    fs_write_chunk(k.fd, k.zeros) else |_| { k.failed = true }
-                    left -= 4096
+                while left >= 16384 {
+                    if !write_all(k.fd, k.zeros) { k.failed = true }
+                    left -= 16384
                 }
             }
             if left > 0 {
@@ -451,13 +470,13 @@ fn zeros(mut k: Sink, n: int, manifest: bool) {
     }
     var left = n
     while left > 0 {
-        let step = if left > 4096 then 4096 else left
+        let step = if left > 16384 then 16384 else left
         sha256.absorb(mut k.whole, k.zeros, 0, step)
         if manifest { sha256.absorb(mut k.content, k.zeros, 0, step) }
         if k.fd >= 0 {
-            if step == 4096 {
+            if step == 16384 {
                 flush(mut k)
-                fs_write_chunk(k.fd, k.zeros) else |_| { k.failed = true }
+                if !write_all(k.fd, k.zeros) { k.failed = true }
             } else {
                 if k.staged.len + step > 114688 { flush(mut k) }
                 for _ in 0..step { (mut k.staged).push(0 as byte) }
@@ -525,9 +544,10 @@ fn content(
                 put(mut k, l.atoms[ai].data, false)
             } else {
                 let obj = l.atoms[ai].object
-                let src = copy s.objects[obj].file
-                let sec = copy s.objects[obj].image.sections[l.atoms[ai].index]
-                copy_from(mut k, src.fd, src.base + sec.off, l.atoms[ai].size)?
+                let src_fd = s.objects[obj].file.fd
+                let src_off = s.objects[obj].file.base +
+                    s.objects[obj].image.sections[l.atoms[ai].index].off
+                copy_from(mut k, src_fd, src_off, l.atoms[ai].size)?
             }
         }
         if j == l.got_output && l.got_data.len != 0 {

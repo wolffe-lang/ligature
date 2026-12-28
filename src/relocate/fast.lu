@@ -4,6 +4,35 @@ use binary
 use layout
 use resolve
 
+fn u64_le(bytes: List[byte], off: int) -> u64 {
+    let o = off as wrapping[int]
+    bytes[o as int] as int as u64 |
+        bytes[(o + 1) as int] as int as u64 << 8 |
+        bytes[(o + 2) as int] as int as u64 << 16 |
+        bytes[(o + 3) as int] as int as u64 << 24 |
+        bytes[(o + 4) as int] as int as u64 << 32 |
+        bytes[(o + 5) as int] as int as u64 << 40 |
+        bytes[(o + 6) as int] as int as u64 << 48 |
+        bytes[(o + 7) as int] as int as u64 << 56
+}
+
+fn signed_u64(bits: u64) -> int {
+    if bits <= 9223372036854775807 { return bits as int }
+    -1 - (18446744073709551615 - bits) as int
+}
+
+fn bits_i64(n: int) -> u64 {
+    if n >= 0 { return n as u64 }
+    18446744073709551615 - (-1 - n) as u64
+}
+
+fn vadd_fast(base: u64, off: int) -> u64 ! {Bad(str)} {
+    if off < 0 { return Bad("negative virtual offset") }
+    let u = off as u64
+    if base > 18446744073709551615 - u { return Bad("virtual address overflow") }
+    base + u
+}
+
 fn put4(mut bytes: List[byte], at: int, bits: u64) -> () ! {Bad(str)} {
     if bytes.len < 4 || at < 0 || at > bytes.len - 4 {
         return Bad("patch outside output section")
@@ -28,20 +57,6 @@ fn put8(mut bytes: List[byte], at: int, bits: u64) -> () ! {Bad(str)} {
     bytes[(o + 5) as int] = (bits >> 40 & 255) as int as byte
     bytes[(o + 6) as int] = (bits >> 48 & 255) as int as byte
     bytes[(o + 7) as int] = (bits >> 56 & 255) as int as byte
-}
-
-fn sym_address(
-    l: layout.Layout,
-    s: resolve.State,
-    cache: layout.SymCache,
-    id: int,
-    tombstone: bool,
-) -> u64 ! {Bad(str)} {
-    if cache.addrs.len == s.symbols.len {
-        let fl = cache.flags[id]
-        if fl == 0 as byte || tombstone && fl == 1 as byte { return cache.addrs[id] }
-    }
-    layout.address(l, s, id, tombstone)?
 }
 
 /// Fast non-provenance relocation of object oi using a precomputed symbol-address cache.
@@ -101,6 +116,7 @@ pub fn object_fast(
         for _ in lo..hi { (mut skipped).push(false) }
     }
     let tls_end = layout.align(l.tls_size, l.tls_align)
+    let has_cache = cache.addrs.len == s.symbols.len
     for ri in lo..hi {
         let atom = l.relocs[ri].atom
         if !l.atoms[atom].live { continue }
@@ -113,9 +129,14 @@ pub fn object_fast(
         let rsym = l.relocs[ri].symbol
         let radd = l.relocs[ri].addend
         let out = l.atoms[atom].output
-        let place = layout.vadd(l.outputs[out].address, l.atoms[atom].offset + roff)?
+        let place = vadd_fast(l.outputs[out].address, l.atoms[atom].offset + roff)?
         let tombstone = l.atoms[atom].flags & 2 == 0 || l.atoms[atom].name == ".eh_frame"
-        let fullvalue = sym_address(l, s, cache, rsym, tombstone)?
+        let fullvalue = if has_cache &&
+            (cache.flags[rsym] == 0 as byte || tombstone && cache.flags[rsym] == 1 as byte) {
+            cache.addrs[rsym]
+        } else {
+            layout.address(l, s, rsym, tombstone)?
+        }
         if rkind == 2 || rkind == 4 {
             let v = relative64(fullvalue, radd, place)?
             if v < -2147483648 || v > 2147483647 {
@@ -123,7 +144,7 @@ pub fn object_fast(
                     "relocation overflow at {site(l, s, ri)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
                 )
             }
-            put4(mut l.atoms[atom].data, roff, layout.bits(v))?
+            put4(mut l.atoms[atom].data, roff, bits_i64(v))?
             continue
         }
         if rkind == 1 || rkind == 17 {
@@ -131,24 +152,24 @@ pub fn object_fast(
             continue
         }
         if rkind == 10 || rkind == 11 {
-            let sa = layout.signed(absolute64(fullvalue, radd)?)
+            let sa = signed_u64(absolute64(fullvalue, radd)?)
             if rkind == 11 && (sa < -2147483648 || sa > 2147483647) ||
                 rkind == 10 && (sa < 0 || sa > 4294967295) {
                 return Bad(
                     "relocation overflow at {site(l, s, ri)}: {sa} does not fit 32 bits (AMD64 psABI table 4.9)",
                 )
             }
-            put4(mut l.atoms[atom].data, roff, layout.bits(sa))?
+            put4(mut l.atoms[atom].data, roff, bits_i64(sa))?
             continue
         }
         if rkind == 21 || rkind == 23 {
-            let sa = layout.signed(absolute64(fullvalue, radd)?)
+            let sa = signed_u64(absolute64(fullvalue, radd)?)
             let tp = rkind == 23 || l.atoms[atom].flags & 4 != 0
             number(mut l, atom, roff, 4, sa - (if tp then tls_end else 0), true, s, ri)?
             continue
         }
         let symbol = layout.target(s, rsym)?
-        let value = layout.signed(fullvalue)
+        let value = signed_u64(fullvalue)
         let k = atom - first
         if rkind == 19 || rkind == 20 {
             if radd != -4 {
@@ -255,32 +276,47 @@ fn apply_deferred_entries(
     atom_off: int,
     obj_label: str,
     atom_name: str,
-    s: resolve.State,
-    cache: layout.SymCache,
-    oi: int,
-    link: int,
+    has_cache: bool,
+    addrs: List[u64],
+    flags: List[byte],
+    sym_base: int,
+    sym_limit: u64,
     raw: List[byte],
     base_off: int,
     count: int,
     tls_end: int,
 ) -> int ! {Bad(str)} {
-    let has_cache = cache.addrs.len == s.symbols.len
     if atom_live && data.len < atom_size { return Bad("patch outside output section") }
-    let sym_base = if link >= 0 && link < s.objects[oi].symbol_base.len {
-        s.objects[oi].symbol_base[link]
-    } else {
-        -1
-    }
-    let sym_limit = if sym_base >= 0 {
-        (s.objects[oi].image.sections[link].size / 24) as u64
-    } else {
-        0
+    if base_off < 0 || count < 0 || count * 24 > raw.len - base_off {
+        return Bad("truncated range (gABI ch.4)")
     }
     var pos = base_off as wrapping[int]
     for i in 0..count {
-        let off_u = binary.u64_at(raw, pos as int)
-        let info = binary.u64_at(raw, (pos + 8) as int)
-        let addend_u = binary.u64_at(raw, (pos + 16) as int)
+        let p = pos as int
+        let off_u = raw[p] as int as u64 |
+            raw[(pos + 1) as int] as int as u64 << 8 |
+            raw[(pos + 2) as int] as int as u64 << 16 |
+            raw[(pos + 3) as int] as int as u64 << 24 |
+            raw[(pos + 4) as int] as int as u64 << 32 |
+            raw[(pos + 5) as int] as int as u64 << 40 |
+            raw[(pos + 6) as int] as int as u64 << 48 |
+            raw[(pos + 7) as int] as int as u64 << 56
+        let info = raw[(pos + 8) as int] as int as u64 |
+            raw[(pos + 9) as int] as int as u64 << 8 |
+            raw[(pos + 10) as int] as int as u64 << 16 |
+            raw[(pos + 11) as int] as int as u64 << 24 |
+            raw[(pos + 12) as int] as int as u64 << 32 |
+            raw[(pos + 13) as int] as int as u64 << 40 |
+            raw[(pos + 14) as int] as int as u64 << 48 |
+            raw[(pos + 15) as int] as int as u64 << 56
+        let addend_u = raw[(pos + 16) as int] as int as u64 |
+            raw[(pos + 17) as int] as int as u64 << 8 |
+            raw[(pos + 18) as int] as int as u64 << 16 |
+            raw[(pos + 19) as int] as int as u64 << 24 |
+            raw[(pos + 20) as int] as int as u64 << 32 |
+            raw[(pos + 21) as int] as int as u64 << 40 |
+            raw[(pos + 22) as int] as int as u64 << 48 |
+            raw[(pos + 23) as int] as int as u64 << 56
         pos = pos + 24
         let kind = (info & 4294967295) as int
         let sidx = info >> 32
@@ -294,8 +330,8 @@ fn apply_deferred_entries(
             if width > atom_size - off { return Bad("relocation extends past section") }
             if !atom_live { continue }
             let sym = sym_base + sidx as int
-            if !has_cache || cache.flags[sym] > 1 as byte { return i }
-            let fullvalue = cache.addrs[sym]
+            if !has_cache || flags[sym] > 1 as byte { return i }
+            let fullvalue = addrs[sym]
             var uval: u64 = 0
             if addend_u <= 9223372036854775807 {
                 if fullvalue > 18446744073709551615 - addend_u {
@@ -303,7 +339,7 @@ fn apply_deferred_entries(
                 }
                 uval = fullvalue + addend_u
             } else {
-                uval = absolute64(fullvalue, layout.signed(addend_u))?
+                uval = absolute64(fullvalue, signed_u64(addend_u))?
             }
             let o = off as wrapping[int]
             if kind == 1 {
@@ -317,7 +353,7 @@ fn apply_deferred_entries(
                 data[(o + 7) as int] = (uval >> 56 & 255) as int as byte
             } else {
                 if uval > 4294967295 {
-                    let sa = layout.signed(uval)
+                    let sa = signed_u64(uval)
                     return Bad(
                         "relocation overflow at {deferred_site_names(obj_label, atom_name, off, kind)}: {sa} does not fit 32 bits (AMD64 psABI table 4.9)",
                     )
@@ -350,30 +386,30 @@ fn apply_deferred_entries(
         if width > atom_size - off { return Bad("relocation extends past section") }
         if !atom_live { continue }
         let sym = sym_base + sidx as int
-        if !has_cache || cache.flags[sym] > 1 as byte { return i }
-        let fullvalue = cache.addrs[sym]
-        let addend = layout.signed(addend_u)
+        if !has_cache || flags[sym] > 1 as byte { return i }
+        let fullvalue = addrs[sym]
+        let addend = signed_u64(addend_u)
         if kind == 17 {
             put8(mut data, off, absolute64(fullvalue, addend)?)?
         } else if kind == 11 {
-            let sa = layout.signed(absolute64(fullvalue, addend)?)
+            let sa = signed_u64(absolute64(fullvalue, addend)?)
             if sa < -2147483648 || sa > 2147483647 {
                 return Bad(
                     "relocation overflow at {deferred_site_names(obj_label, atom_name, off, kind)}: {sa} does not fit 32 bits (AMD64 psABI table 4.9)",
                 )
             }
-            put4(mut data, off, layout.bits(sa))?
+            put4(mut data, off, bits_i64(sa))?
         } else if kind == 2 || kind == 4 {
-            let place = layout.vadd(out_addr, atom_off + off)?
+            let place = vadd_fast(out_addr, atom_off + off)?
             let v = relative64(fullvalue, addend, place)?
             if v < -2147483648 || v > 2147483647 {
                 return Bad(
                     "relocation overflow at {deferred_site_names(obj_label, atom_name, off, kind)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
                 )
             }
-            put4(mut data, off, layout.bits(v))?
+            put4(mut data, off, bits_i64(v))?
         } else if kind == 21 || kind == 23 {
-            let sa = layout.signed(absolute64(fullvalue, addend)?)
+            let sa = signed_u64(absolute64(fullvalue, addend)?)
             let tp = kind == 23 || atom_flags & 4 != 0
             let v = sa - (if tp then tls_end else 0)
             if v < -2147483648 || v > 2147483647 {
@@ -381,7 +417,7 @@ fn apply_deferred_entries(
                     "relocation overflow at {deferred_site_names(obj_label, atom_name, off, kind)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
                 )
             }
-            put4(mut data, off, layout.bits(v))?
+            put4(mut data, off, bits_i64(v))?
         } else {
             return Bad("unsupported R_X86_64 relocation {kind} (AMD64 psABI table 4.9)")
         }
@@ -401,7 +437,7 @@ fn apply_deferred_k(
     tls_end: int,
 ) -> () ! {Bad(str)} {
     let atom = l.deferred_atom[k]
-    let rsec = copy s.objects[oi].image.sections[l.deferred_sec[k]]
+    let rlink = s.objects[oi].image.sections[l.deferred_sec[k]].link
     let atom_size = l.atoms[atom].size
     let atom_live = l.atoms[atom].live
     let atom_flags = l.atoms[atom].flags
@@ -409,6 +445,17 @@ fn apply_deferred_k(
     let atom_off = l.atoms[atom].offset
     let obj_label = s.objects[l.atoms[atom].object].label
     let atom_name = l.atoms[atom].name
+    let has_cache = cache.addrs.len == s.symbols.len
+    let sym_base = if rlink >= 0 && rlink < s.objects[oi].symbol_base.len {
+        s.objects[oi].symbol_base[rlink]
+    } else {
+        -1
+    }
+    let sym_limit = if sym_base >= 0 {
+        (s.objects[oi].image.sections[rlink].size / 24) as u64
+    } else {
+        0
+    }
     var start: int = 0
     while start < count {
         let miss = apply_deferred_entries(
@@ -420,10 +467,11 @@ fn apply_deferred_k(
             atom_off,
             obj_label,
             atom_name,
-            s,
-            cache,
-            oi,
-            rsec.link,
+            has_cache,
+            cache.addrs,
+            cache.flags,
+            sym_base,
+            sym_limit,
             raw,
             base_off + start * 24,
             count - start,
@@ -432,11 +480,11 @@ fn apply_deferred_k(
         if miss < 0 { return }
         let idx = start + miss
         let pos = base_off + idx * 24
-        let off = binary.u64_at(raw, pos) as int
-        let info = binary.u64_at(raw, pos + 8)
-        let addend = layout.signed(binary.u64_at(raw, pos + 16))
+        let off = u64_le(raw, pos) as int
+        let info = u64_le(raw, pos + 8)
+        let addend = signed_u64(u64_le(raw, pos + 16))
         let kind = (info & 4294967295) as int
-        let sym = s.objects[oi].symbol_base[rsec.link] + (info >> 32) as int
+        let sym = sym_base + (info >> 32) as int
         let fullvalue = layout.address(l, s, sym, true)?
         if kind == 1 || kind == 17 {
             put8(mut l.atoms[atom].data, off, absolute64(fullvalue, addend)?)?

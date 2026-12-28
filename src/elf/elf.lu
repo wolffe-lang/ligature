@@ -39,6 +39,31 @@ pub struct Image {
     programs: List[Program],
 }
 
+fn u16_le(bytes: List[byte], off: int) -> u64 {
+    let o = off as wrapping[int]
+    bytes[o as int] as int as u64 | bytes[(o + 1) as int] as int as u64 << 8
+}
+
+fn u32_le(bytes: List[byte], off: int) -> u64 {
+    let o = off as wrapping[int]
+    bytes[o as int] as int as u64 |
+        bytes[(o + 1) as int] as int as u64 << 8 |
+        bytes[(o + 2) as int] as int as u64 << 16 |
+        bytes[(o + 3) as int] as int as u64 << 24
+}
+
+fn u64_le(bytes: List[byte], off: int) -> u64 {
+    let o = off as wrapping[int]
+    bytes[o as int] as int as u64 |
+        bytes[(o + 1) as int] as int as u64 << 8 |
+        bytes[(o + 2) as int] as int as u64 << 16 |
+        bytes[(o + 3) as int] as int as u64 << 24 |
+        bytes[(o + 4) as int] as int as u64 << 32 |
+        bytes[(o + 5) as int] as int as u64 << 40 |
+        bytes[(o + 6) as int] as int as u64 << 48 |
+        bytes[(o + 7) as int] as int as u64 << 56
+}
+
 fn decode_sections_from(
     shraw: List[byte],
     base: int,
@@ -46,31 +71,101 @@ fn decode_sections_from(
     shnum: int,
     mut sections: List[Section],
 ) -> () ! {Bad(str)} {
-    for i in 0..shnum {
-        let at = base + i * 64
-        let name_idx = binary.u32_at(shraw, at) as int
-        let st = binary.u32_at(shraw, at + 4) as int
-        let flags = binary.u64_at(shraw, at + 8)
-        let addr = binary.u64_at(shraw, at + 16)
-        let off_u = binary.u64_at(shraw, at + 24)
-        let size_u = binary.u64_at(shraw, at + 32)
-        let link = binary.u32_at(shraw, at + 40) as int
-        let info = binary.u32_at(shraw, at + 44) as int
-        let align = binary.u64_at(shraw, at + 48)
-        let entsize_u = binary.u64_at(shraw, at + 56)
-        let off = binary.bounded(off_u, if st == 8 then 9223372036854775807 else f.size)?
+    var p: int = base
+    for _ in 0..shnum {
+        if p < 0 || p > shraw.len - 64 { return Bad("truncated range (gABI ch.4)") }
+        let name_idx = (
+            shraw[p] as int as u64 |
+                shraw[p + 1] as int as u64 << 8 |
+                shraw[p + 2] as int as u64 << 16 |
+                shraw[p + 3] as int as u64 << 24
+        ) as int
+        let st = (
+            shraw[p + 4] as int as u64 |
+                shraw[p + 5] as int as u64 << 8 |
+                shraw[p + 6] as int as u64 << 16 |
+                shraw[p + 7] as int as u64 << 24
+        ) as int
+        let flags = shraw[p + 8] as int as u64 |
+            shraw[p + 9] as int as u64 << 8 |
+            shraw[p + 10] as int as u64 << 16 |
+            shraw[p + 11] as int as u64 << 24 |
+            shraw[p + 12] as int as u64 << 32 |
+            shraw[p + 13] as int as u64 << 40 |
+            shraw[p + 14] as int as u64 << 48 |
+            shraw[p + 15] as int as u64 << 56
+        let addr = shraw[p + 16] as int as u64 |
+            shraw[p + 17] as int as u64 << 8 |
+            shraw[p + 18] as int as u64 << 16 |
+            shraw[p + 19] as int as u64 << 24 |
+            shraw[p + 20] as int as u64 << 32 |
+            shraw[p + 21] as int as u64 << 40 |
+            shraw[p + 22] as int as u64 << 48 |
+            shraw[p + 23] as int as u64 << 56
+        let off_u = shraw[p + 24] as int as u64 |
+            shraw[p + 25] as int as u64 << 8 |
+            shraw[p + 26] as int as u64 << 16 |
+            shraw[p + 27] as int as u64 << 24 |
+            shraw[p + 28] as int as u64 << 32 |
+            shraw[p + 29] as int as u64 << 40 |
+            shraw[p + 30] as int as u64 << 48 |
+            shraw[p + 31] as int as u64 << 56
+        let size_u = shraw[p + 32] as int as u64 |
+            shraw[p + 33] as int as u64 << 8 |
+            shraw[p + 34] as int as u64 << 16 |
+            shraw[p + 35] as int as u64 << 24 |
+            shraw[p + 36] as int as u64 << 32 |
+            shraw[p + 37] as int as u64 << 40 |
+            shraw[p + 38] as int as u64 << 48 |
+            shraw[p + 39] as int as u64 << 56
+        let link = (
+            shraw[p + 40] as int as u64 |
+                shraw[p + 41] as int as u64 << 8 |
+                shraw[p + 42] as int as u64 << 16 |
+                shraw[p + 43] as int as u64 << 24
+        ) as int
+        let info = (
+            shraw[p + 44] as int as u64 |
+                shraw[p + 45] as int as u64 << 8 |
+                shraw[p + 46] as int as u64 << 16 |
+                shraw[p + 47] as int as u64 << 24
+        ) as int
+        let align = shraw[p + 48] as int as u64 |
+            shraw[p + 49] as int as u64 << 8 |
+            shraw[p + 50] as int as u64 << 16 |
+            shraw[p + 51] as int as u64 << 24 |
+            shraw[p + 52] as int as u64 << 32 |
+            shraw[p + 53] as int as u64 << 40 |
+            shraw[p + 54] as int as u64 << 48 |
+            shraw[p + 55] as int as u64 << 56
+        let entsize_u = shraw[p + 56] as int as u64 |
+            shraw[p + 57] as int as u64 << 8 |
+            shraw[p + 58] as int as u64 << 16 |
+            shraw[p + 59] as int as u64 << 24 |
+            shraw[p + 60] as int as u64 << 32 |
+            shraw[p + 61] as int as u64 << 40 |
+            shraw[p + 62] as int as u64 << 48 |
+            shraw[p + 63] as int as u64 << 56
+        p += 64
+        let off_lim = if st == 8 then 9223372036854775807 else f.size
+        if off_lim < 0 || off_u > off_lim as u64 { return Bad("offset exceeds input (gABI ch.4)") }
+        let off = off_u as int
         // NOBITS is bounded in memory, not by file bytes.
-        let size = binary.bounded(size_u, 9223372036854775807)?
+        if size_u > 9223372036854775807 { return Bad("offset exceeds input (gABI ch.4)") }
+        let size = size_u as int
         oracle.section(st, flags)?
         if st == 1879002115 && flags & 2147483648 == 0 {
             return Bad("nonexcluded SHT_LLVM_ADDRSIG refused (LLVM Extensions)")
         }
-        if st != 8 { binary.range(f, off, size)? }
+        if st != 8 && (off < 0 || size < 0 || off > f.size || size > f.size - off) {
+            return Bad("truncated range (gABI ch.4)")
+        }
         if st == 9 { return Bad("SHT_REL refused; SHT_RELA required (gABI ch.4 Relocation)") }
         if align != 0 && align & align - 1 != 0 {
             return Bad("sh_addralign is not a power of two")
         }
-        let entsize = binary.bounded(entsize_u, 9223372036854775807)?
+        if entsize_u > 9223372036854775807 { return Bad("offset exceeds input (gABI ch.4)") }
+        let entsize = entsize_u as int
         if entsize != 0 && size % entsize != 0 {
             return Bad("section size not divisible by sh_entsize")
         }
@@ -198,19 +293,19 @@ pub fn parse_from_into(
         return Bad("ELFDATA2MSB refused; little-endian required (gABI ch.4)")
     }
     if raw[6] != 1 as byte { return Bad("unsupported ELF identification version") }
-    let kind = binary.u16_at(raw, 16) as int
-    let machine = binary.u16_at(raw, 18) as int
-    let version = binary.u32_at(raw, 20)
-    let entry = binary.u64_at(raw, 24)
-    let phoff_u = binary.u64_at(raw, 32)
-    let shoff_u = binary.u64_at(raw, 40)
-    let flags = binary.u32_at(raw, 48)
-    let ehsize = binary.u16_at(raw, 52)
-    let phentsize = binary.u16_at(raw, 54)
-    let phnum = binary.u16_at(raw, 56) as int
-    let shentsize = binary.u16_at(raw, 58)
-    let shnum = binary.u16_at(raw, 60) as int
-    let names = binary.u16_at(raw, 62) as int
+    let kind = u16_le(raw, 16) as int
+    let machine = u16_le(raw, 18) as int
+    let version = u32_le(raw, 20)
+    let entry = u64_le(raw, 24)
+    let phoff_u = u64_le(raw, 32)
+    let shoff_u = u64_le(raw, 40)
+    let flags = u32_le(raw, 48)
+    let ehsize = u16_le(raw, 52)
+    let phentsize = u16_le(raw, 54)
+    let phnum = u16_le(raw, 56) as int
+    let shentsize = u16_le(raw, 58)
+    let shnum = u16_le(raw, 60) as int
+    let names = u16_le(raw, 62) as int
     if kind < 1 || kind > 3 { return Bad("unsupported ELF type {kind} (gABI ch.4)") }
     if machine != 62 && machine != 183 { return Bad("unsupported e_machine {machine} (gABI ch.4)") }
     if version != 1 || ehsize != 64 { return Bad("ELF header version/size inconsistent") }
