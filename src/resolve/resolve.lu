@@ -1989,6 +1989,18 @@ fn group_signature(symbol_base: List[int], image: elf.Image, link: int, info: in
     symbol_base[link] + info
 }
 
+fn find_member_offset(offs: List[int], target: int) -> int {
+    var lo: int = 0
+    var hi = offs.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let v = offs[mid]
+        if v == target { return mid }
+        if v < target { lo = mid + 1 } else { hi = mid }
+    }
+    -1
+}
+
 fn library_load(mut sc: ArchiveScratch, f: binary.Input, path: str, ar_reg: region) -> int ! {
     Bad(str),
 } {
@@ -2011,7 +2023,7 @@ fn library_load(mut sc: ArchiveScratch, f: binary.Input, path: str, ar_reg: regi
         }
         idx_size = index.index_size
         let lazy_empty = nameidx.count(sc.lazy) == 0
-        var member_offs = List[int]()
+        let nmem = index.member_offs.len
         if index.index_size <= 114688 {
             region tmp {
                 for _ in 0..1 {
@@ -2032,10 +2044,6 @@ fn library_load(mut sc: ArchiveScratch, f: binary.Input, path: str, ar_reg: regi
                     let str_start = 4 + n * 4
                     var local_members = List[int]()
                     (mut local_members).reserve(n)
-                    var cap: int = 16
-                    var slots = List[int]()
-                    (mut slots).reserve(cap)
-                    for _ in 0..cap { (mut slots).push(0) }
                     var last_off: int = -1
                     var last_member: int = -1
                     var bad_target = false
@@ -2045,40 +2053,17 @@ fn library_load(mut sc: ArchiveScratch, f: binary.Input, path: str, ar_reg: regi
                             raw[a + 1] as int << 16 |
                             raw[a + 2] as int << 8 |
                             raw[a + 3] as int
-                        if off < 8 || off + 60 > f.size {
-                            (mut failure).push("archive index target is not a member")
-                            bad_target = true
-                            break
-                        }
                         var member: int = last_member
                         if off != last_off {
-                            if member_offs.len * 2 >= cap {
-                                let ncap = cap * 2
-                                var nslots = List[int]()
-                                (mut nslots).reserve(ncap)
-                                for _ in 0..ncap { (mut nslots).push(0) }
-                                for m in 0..member_offs.len {
-                                    var q = member_offs[m] * 65599 & ncap - 1
-                                    while nslots[q] != 0 { q = q + 1 & ncap - 1 }
-                                    nslots[q] = m + 1
-                                }
-                                slots = nslots
-                                cap = ncap
-                            }
-                            var p = off * 65599 & cap - 1
-                            loop {
-                                let slot = slots[p]
-                                if slot == 0 {
-                                    member = member_offs.len
-                                    (mut member_offs).push(off)
-                                    slots[p] = member + 1
+                            if last_member + 1 < nmem && index.member_offs[last_member + 1] == off {
+                                member = last_member + 1
+                            } else {
+                                member = find_member_offset(index.member_offs, off)
+                                if member < 0 {
+                                    (mut failure).push("archive index target is not a member")
+                                    bad_target = true
                                     break
                                 }
-                                if member_offs[slot - 1] == off {
-                                    member = slot - 1
-                                    break
-                                }
-                                p = p + 1 & cap - 1
                             }
                             last_off = off
                             last_member = member
@@ -2185,152 +2170,98 @@ fn library_load(mut sc: ArchiveScratch, f: binary.Input, path: str, ar_reg: regi
             var n: int = 0
             region large_idx {
                 var local_members = List[int]()
-                region off_r {
+                let first_want = if index.index_size > 114688 {
+                    114688
+                } else {
+                    index.index_size
+                }
+                var last_off: int = -1
+                var last_member: int = -1
+                var done: int = 0
+                region first_off_chunk {
                     for _ in 0..1 {
-                        let first_want = if index.index_size > 114688 {
-                            114688
-                        } else {
-                            index.index_size
+                        let obuf = binary.read(f, index.index_off, first_want) else |e| match e {
+                            Bad(why) => { (mut failure).push(copy why); break },
                         }
-                        var cap: int = 64
-                        var slots = List[int]()
-                        var last_off: int = -1
-                        var last_member: int = -1
-                        var done: int = 0
-                        region first_off_chunk {
-                            for _ in 0..1 {
-                                let obuf = binary.read(
-                                    f,
-                                    index.index_off,
-                                    first_want,
-                                ) else |e| match e {
-                                    Bad(why) => { (mut failure).push(copy why); break },
-                                }
-                                n = obuf[0] as int << 24 |
-                                    obuf[1] as int << 16 |
-                                    obuf[2] as int << 8 |
-                                    obuf[3] as int
-                                if n > (index.index_size - 4) / 4 {
-                                    (mut failure).push("truncated archive index offsets")
-                                    break
-                                }
-                                (mut sc.pub_names).reserve(n)
-                                (mut sc.pub_members).reserve(n)
-                                (mut sc.pub_hashes).reserve(n)
-                                (mut local_members).reserve(n)
-                                (mut slots).reserve(cap)
-                                for _ in 0..cap { (mut slots).push(0) }
-                                let avail_n = (obuf.len - 4) / 4
-                                let take_n = if n < avail_n then n else avail_n
-                                for i in 0..take_n {
-                                    let a = 4 + i * 4
-                                    let off = obuf[a] as int << 24 |
-                                        obuf[a + 1] as int << 16 |
-                                        obuf[a + 2] as int << 8 |
-                                        obuf[a + 3] as int
-                                    if off < 8 || off + 60 > f.size {
+                        n = obuf[0] as int << 24 |
+                            obuf[1] as int << 16 |
+                            obuf[2] as int << 8 |
+                            obuf[3] as int
+                        if n > (index.index_size - 4) / 4 {
+                            (mut failure).push("truncated archive index offsets")
+                            break
+                        }
+                        (mut sc.pub_names).reserve(n)
+                        (mut sc.pub_members).reserve(n)
+                        (mut sc.pub_hashes).reserve(n)
+                        (mut local_members).reserve(n)
+                        let avail_n = (obuf.len - 4) / 4
+                        let take_n = if n < avail_n then n else avail_n
+                        for i in 0..take_n {
+                            let a = 4 + i * 4
+                            let off = obuf[a] as int << 24 |
+                                obuf[a + 1] as int << 16 |
+                                obuf[a + 2] as int << 8 |
+                                obuf[a + 3] as int
+                            var member: int = last_member
+                            if off != last_off {
+                                if last_member + 1 < nmem &&
+                                    index.member_offs[last_member + 1] == off {
+                                    member = last_member + 1
+                                } else {
+                                    member = find_member_offset(index.member_offs, off)
+                                    if member < 0 {
                                         (mut failure).push("archive index target is not a member")
                                         break
                                     }
-                                    var member: int = last_member
-                                    if off != last_off {
-                                        if member_offs.len * 2 >= cap {
-                                            let ncap = cap * 2
-                                            (mut slots).reset()
-                                            (mut slots).reserve(ncap)
-                                            for _ in 0..ncap { (mut slots).push(0) }
-                                            for m in 0..member_offs.len {
-                                                var q = member_offs[m] * 65599 & ncap - 1
-                                                while slots[q] != 0 { q = q + 1 & ncap - 1 }
-                                                slots[q] = m + 1
-                                            }
-                                            cap = ncap
-                                        }
-                                        var p = off * 65599 & cap - 1
-                                        loop {
-                                            let slot = slots[p]
-                                            if slot == 0 {
-                                                member = member_offs.len
-                                                (mut member_offs).push(off)
-                                                slots[p] = member + 1
-                                                break
-                                            }
-                                            if member_offs[slot - 1] == off {
-                                                member = slot - 1
-                                                break
-                                            }
-                                            p = p + 1 & cap - 1
-                                        }
-                                        last_off = off
-                                        last_member = member
-                                    }
-                                    (mut local_members).push(member)
                                 }
-                                done = take_n
+                                last_off = off
+                                last_member = member
                             }
+                            (mut local_members).push(member)
                         }
-                        while done < n && failure.len == 0 {
-                            let take_n = if n - done > 28672 then 28672 else n - done
-                            region off_chunk {
-                                for _ in 0..1 {
-                                    let obuf = binary.read(
-                                        f,
-                                        index.index_off + 4 + done * 4,
-                                        take_n * 4,
-                                    ) else |e| match e {
-                                        Bad(why) => { (mut failure).push(copy why); break },
-                                    }
-                                    for i in 0..take_n {
-                                        let a = i * 4
-                                        let off = obuf[a] as int << 24 |
-                                            obuf[a + 1] as int << 16 |
-                                            obuf[a + 2] as int << 8 |
-                                            obuf[a + 3] as int
-                                        if off < 8 || off + 60 > f.size {
+                        done = take_n
+                    }
+                }
+                while done < n && failure.len == 0 {
+                    let take_n = if n - done > 28672 then 28672 else n - done
+                    region off_chunk {
+                        for _ in 0..1 {
+                            let obuf = binary.read(
+                                f,
+                                index.index_off + 4 + done * 4,
+                                take_n * 4,
+                            ) else |e| match e {
+                                Bad(why) => { (mut failure).push(copy why); break },
+                            }
+                            for i in 0..take_n {
+                                let a = i * 4
+                                let off = obuf[a] as int << 24 |
+                                    obuf[a + 1] as int << 16 |
+                                    obuf[a + 2] as int << 8 |
+                                    obuf[a + 3] as int
+                                var member: int = last_member
+                                if off != last_off {
+                                    if last_member + 1 < nmem &&
+                                        index.member_offs[last_member + 1] == off {
+                                        member = last_member + 1
+                                    } else {
+                                        member = find_member_offset(index.member_offs, off)
+                                        if member < 0 {
                                             (mut failure).push(
                                                 "archive index target is not a member",
                                             )
                                             break
                                         }
-                                        var member: int = last_member
-                                        if off != last_off {
-                                            if member_offs.len * 2 >= cap {
-                                                let ncap = cap * 2
-                                                (mut slots).reset()
-                                                (mut slots).reserve(ncap)
-                                                for _ in 0..ncap { (mut slots).push(0) }
-                                                for m in 0..member_offs.len {
-                                                    var q = member_offs[m] * 65599 & ncap - 1
-                                                    while slots[q] != 0 { q = q + 1 & ncap - 1 }
-                                                    slots[q] = m + 1
-                                                }
-                                                cap = ncap
-                                            }
-                                            var p = off * 65599 & cap - 1
-                                            loop {
-                                                let slot = slots[p]
-                                                if slot == 0 {
-                                                    member = member_offs.len
-                                                    (mut member_offs).push(off)
-                                                    slots[p] = member + 1
-                                                    break
-                                                }
-                                                if member_offs[slot - 1] == off {
-                                                    member = slot - 1
-                                                    break
-                                                }
-                                                p = p + 1 & cap - 1
-                                            }
-                                            last_off = off
-                                            last_member = member
-                                        }
-                                        (mut local_members).push(member)
                                     }
+                                    last_off = off
+                                    last_member = member
                                 }
+                                (mut local_members).push(member)
                             }
-                            done += take_n
                         }
                     }
+                    done += take_n
                 }
                 if failure.len == 0 {
                     let str_start = 4 + n * 4
@@ -2457,15 +2388,15 @@ fn library_load(mut sc: ArchiveScratch, f: binary.Input, path: str, ar_reg: regi
         }
         if failure.len > 0 { break }
         var selected = List[bool]()
-        (mut selected).reserve(member_offs.len)
-        for _ in 0..member_offs.len { (mut selected).push(false) }
+        (mut selected).reserve(nmem)
+        for _ in 0..nmem { (mut selected).push(false) }
         let lib_val = Library {
             path: copy path,
             file: copy f,
             index: index,
             names: List[str](),
             members: List[int](),
-            member_offs: member_offs,
+            member_offs: List[int](),
             selected: selected,
             scanned: true,
         }
@@ -2716,15 +2647,11 @@ fn run_inner_in(mut s: State, p: front.Plan, out_reg: region) -> () ! {Bad(str)}
                             let pe = pending_entry
                             let p_lib = sc.lazy_entries[pe].library
                             let p_mem = sc.lazy_entries[pe].member
-                            let p_hdr = sc.libraries[p_lib].member_offs[p_mem]
+                            let p_hdr = sc.libraries[p_lib].index.member_offs[p_mem]
+                            let p_msz = sc.libraries[p_lib].index.member_sizes[p_mem]
                             let p_file = copy sc.libraries[p_lib].file
-                            let p_nmem = sc.libraries[p_lib].member_offs.len
-                            let p_next = if p_mem + 1 < p_nmem {
-                                sc.libraries[p_lib].member_offs[p_mem + 1]
-                            } else {
-                                p_file.size
-                            }
-                            let p_span = p_next - p_hdr
+                            let p_nmem = sc.libraries[p_lib].index.member_offs.len
+                            let p_span = 60 + p_msz
                             let can_win = p_nmem > 0 &&
                                 p_file.size / p_nmem < 32768 &&
                                 p_span >= 60 &&
@@ -2753,7 +2680,7 @@ fn run_inner_in(mut s: State, p: front.Plan, out_reg: region) -> () ! {Bad(str)}
                                 use_win = true
                             }
                             prev_lib = p_lib
-                            prev_end = p_hdr + p_span
+                            prev_end = p_hdr + p_span + p_msz % 2
                             pending_entry = -1
                             let p_path = in out_reg { "{sc.libraries[p_lib].path}" }
                             let first = if use_win {
@@ -2947,15 +2874,11 @@ fn run_inner(mut s: State, p: front.Plan) -> () ! {Bad(str)} {
                 pending_entry = -1
                 let p_lib = sc.lazy_entries[pe].library
                 let p_mem = sc.lazy_entries[pe].member
-                let p_hdr = sc.libraries[p_lib].member_offs[p_mem]
+                let p_hdr = sc.libraries[p_lib].index.member_offs[p_mem]
+                let p_msz = sc.libraries[p_lib].index.member_sizes[p_mem]
                 let p_file = copy sc.libraries[p_lib].file
-                let p_nmem = sc.libraries[p_lib].member_offs.len
-                let p_next = if p_mem + 1 < p_nmem {
-                    sc.libraries[p_lib].member_offs[p_mem + 1]
-                } else {
-                    p_file.size
-                }
-                let p_span = p_next - p_hdr
+                let p_nmem = sc.libraries[p_lib].index.member_offs.len
+                let p_span = 60 + p_msz
                 let p_path = "{sc.libraries[p_lib].path}"
                 let first = parse_object_entry(
                     mut s,
