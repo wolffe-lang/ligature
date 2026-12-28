@@ -1,0 +1,319 @@
+//! member: false
+
+use binary
+use elf
+use front
+use layout
+use relocate
+use resolve
+use writer
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn read_u64_le(data: List[byte], at: int) -> u64 {
+    data[at] as int as u64 |
+        data[at + 1] as int as u64 << 8 |
+        data[at + 2] as int as u64 << 16 |
+        data[at + 3] as int as u64 << 24 |
+        data[at + 4] as int as u64 << 32 |
+        data[at + 5] as int as u64 << 40 |
+        data[at + 6] as int as u64 << 48 |
+        data[at + 7] as int as u64 << 56
+}
+
+fn read_u32_le(data: List[byte], at: int) -> u64 {
+    data[at] as int as u64 |
+        data[at + 1] as int as u64 << 8 |
+        data[at + 2] as int as u64 << 16 |
+        data[at + 3] as int as u64 << 24
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+fn build_parallel_writer_object() -> List[byte] {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let text_name = shstr.len
+    push_bytes(mut shstr, ".text")
+    (mut shstr).push(0 as byte)
+    let data_name = shstr.len
+    push_bytes(mut shstr, ".data")
+    (mut shstr).push(0 as byte)
+    let dbg_name = shstr.len
+    push_bytes(mut shstr, ".debug_info")
+    (mut shstr).push(0 as byte)
+    let rela_text_name = shstr.len
+    push_bytes(mut shstr, ".rela.text")
+    (mut shstr).push(0 as byte)
+    let rela_dbg_name = shstr.len
+    push_bytes(mut shstr, ".rela.debug_info")
+    (mut shstr).push(0 as byte)
+    let shstr_name = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let symtab_name = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let strtab_name = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    // 32 KiB .text with two REX_GOTPCRELX sites:
+    //   0..7:  48 8b 05 00 00 00 00  mov rax, [rip+disp32] (relaxes to lea)
+    //   7..14: 48 3b 05 00 00 00 00  cmp rax, [rip+disp32] (stays GOT load)
+    //  14:     c3                    ret
+    var text_code = List[byte]()
+    (mut text_code).reserve(32768)
+    (mut text_code).push(72 as byte)
+    (mut text_code).push(139 as byte)
+    (mut text_code).push(5 as byte)
+    for _ in 0..4 { (mut text_code).push(0 as byte) }
+    (mut text_code).push(72 as byte)
+    (mut text_code).push(59 as byte)
+    (mut text_code).push(5 as byte)
+    for _ in 0..4 { (mut text_code).push(0 as byte) }
+    (mut text_code).push(195 as byte)
+    while text_code.len < 32768 { (mut text_code).push(144 as byte) }
+
+    var data_bytes = List[byte]()
+    for i in 0..16 { (mut data_bytes).push((i + 1) as byte) }
+
+    // Four 65536-byte .debug_info sections (total_def_work >= 262144 -> spawns deferred worker).
+    var dbg_bytes = List[byte]()
+    (mut dbg_bytes).reserve(65536)
+    for i in 0..65536 { (mut dbg_bytes).push((i & 255) as byte) }
+
+    // Sections:
+    //  1=.text, 2=.data, 3..6=.debug_info (4 sections), 7=.rela.text,
+    //  8..11=.rela.debug_info (for secs 3..6), 12=.shstrtab, 13=.symtab, 14=.strtab
+    let shnum: int = 15
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    var symtab = List[byte]()
+    for _ in 0..24 { (mut symtab).push(0 as byte) }
+
+    // sym 1: _start (sec 1)
+    let s1 = strtab.len
+    push_bytes(mut strtab, "_start")
+    (mut strtab).push(0 as byte)
+    push_le(mut symtab, s1 as u64, 4)
+    push_le(mut symtab, 18, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, 1, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, 32768, 8)
+
+    // sym 2: target_a (sec 2, +0)
+    let s2 = strtab.len
+    push_bytes(mut strtab, "target_a")
+    (mut strtab).push(0 as byte)
+    push_le(mut symtab, s2 as u64, 4)
+    push_le(mut symtab, 17, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, 2, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, 8, 8)
+
+    // sym 3: target_b (sec 2, +8)
+    let s3 = strtab.len
+    push_bytes(mut strtab, "target_b")
+    (mut strtab).push(0 as byte)
+    push_le(mut symtab, s3 as u64, 4)
+    push_le(mut symtab, 17, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, 2, 2)
+    push_le(mut symtab, 8, 8)
+    push_le(mut symtab, 8, 8)
+
+    // .rela.text: two R_X86_64_REX_GOTPCRELX (42) sites
+    var rela_text = List[byte]()
+    push_le(mut rela_text, 3, 8)
+    push_le(mut rela_text, 2 << 32 | 42, 8)
+    push_le(mut rela_text, 18446744073709551612, 8)
+    push_le(mut rela_text, 10, 8)
+    push_le(mut rela_text, 3 << 32 | 42, 8)
+    push_le(mut rela_text, 18446744073709551612, 8)
+
+    // Each .rela.debug_info has 16 R_X86_64_64 (1) and 16 R_X86_64_32 (10) entries.
+    var rela_dbg = List[byte]()
+    for i in 0..16 {
+        push_le(mut rela_dbg, (i * 16) as u64, 8)
+        push_le(mut rela_dbg, 1 << 32 | 1, 8)
+        push_le(mut rela_dbg, (i * 4) as u64, 8)
+        push_le(mut rela_dbg, (i * 16 + 8) as u64, 8)
+        push_le(mut rela_dbg, 2 << 32 | 10, 8)
+        push_le(mut rela_dbg, i as u64, 8)
+    }
+
+    let text_off: int = 64
+    let data_off = text_off + text_code.len
+    let dbg_off = data_off + data_bytes.len
+    let rela_text_off = dbg_off + dbg_bytes.len
+    let rela_dbg_off = rela_text_off + rela_text.len
+    let shstr_off = rela_dbg_off + rela_dbg.len
+    let symtab_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let strtab_off = symtab_off + symtab.len
+    let shoff = (strtab_off + strtab.len + 7) / 8 * 8
+
+    var out = List[byte]()
+    (mut out).reserve(shoff + shnum * 64)
+    (mut out).push(127 as byte)
+    (mut out).push(69 as byte)
+    (mut out).push(76 as byte)
+    (mut out).push(70 as byte)
+    (mut out).push(2 as byte)
+    (mut out).push(1 as byte)
+    (mut out).push(1 as byte)
+    for _ in 0..9 { (mut out).push(0 as byte) }
+    push_le(mut out, 1, 2)
+    push_le(mut out, 62, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, 0, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, shoff as u64, 8)
+    push_le(mut out, 0, 4)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 64, 2)
+    push_le(mut out, shnum as u64, 2)
+    push_le(mut out, 12, 2)
+
+    for b in text_code { (mut out).push(b) }
+    for b in data_bytes { (mut out).push(b) }
+    for b in dbg_bytes { (mut out).push(b) }
+    for b in rela_text { (mut out).push(b) }
+    for b in rela_dbg { (mut out).push(b) }
+    for b in shstr { (mut out).push(b) }
+    while out.len < symtab_off { (mut out).push(0 as byte) }
+    for b in symtab { (mut out).push(b) }
+    for b in strtab { (mut out).push(b) }
+    while out.len < shoff { (mut out).push(0 as byte) }
+
+    push_shdr(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut out, text_name, 1, 6, text_off, text_code.len, 0, 0, 16, 0)
+    push_shdr(mut out, data_name, 1, 3, data_off, data_bytes.len, 0, 0, 8, 0)
+    for _ in 0..4 { push_shdr(mut out, dbg_name, 1, 0, dbg_off, dbg_bytes.len, 0, 0, 1, 0) }
+    push_shdr(mut out, rela_text_name, 4, 0, rela_text_off, rela_text.len, 13, 1, 8, 24)
+    for k in 0..4 {
+        push_shdr(mut out, rela_dbg_name, 4, 0, rela_dbg_off, rela_dbg.len, 13, 3 + k, 8, 24)
+    }
+    push_shdr(mut out, shstr_name, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut out, symtab_name, 2, 0, symtab_off, symtab.len, 14, 1, 8, 24)
+    push_shdr(mut out, strtab_name, 3, 0, strtab_off, strtab.len, 0, 0, 1, 0)
+    out
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let path = "target/writer-parallel-work.o"
+    let out_path = "target/writer-parallel-work.elf"
+    fs_write_bytes(path, build_parallel_writer_object()) else |_| {
+        return Bad("cannot write writer-parallel-work fixture")
+    }
+    defer fs_remove(path) else |_| {}
+    defer fs_remove(out_path) else |_| {}
+
+    let plan = front.parse(["-nostdlib", "--gc-sections", "-o", out_path, path])?
+    var state = resolve.empty()
+    defer resolve.finish(state)
+    resolve.run_link(mut state, plan)?
+    resolve.settle(mut state)
+
+    var l = layout.read_plan(state, false, false, true)?
+    layout.collect(mut l, state, plan)?
+    layout.load_plan(mut l, state, true)?
+    layout.place(mut l, state)?
+    relocate.prepare(l, state)?
+    let cache = layout.sym_cache(l, state)
+
+    var rel_bytes: int = 0
+    var failure = List[str]()
+    region rel_r {
+        for _ in 0..1 {
+            relocate.object_fast(mut l, state, 0, cache) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            rel_bytes = region_bytes(rel_r)
+        }
+    }
+    if failure.len > 0 { return Bad(failure[0]) }
+    assert(l.atoms[1].data[1] == 141 as byte) // mov -> lea
+    assert(l.atoms[1].data[8] == 59 as byte) // cmp preserved
+
+    // Full link exercises parallel build_symbols + deferred worker + verify_output.
+    writer.link(state, plan, "ligature test")?
+    writer.verify_output(out_path)?
+
+    // Re-read the written ELF and verify .debug_info patches and .symtab contents.
+    let fd = fs_open(out_path) else |_| { return Bad("cannot open output") }
+    defer fs_close(fd) else |_| {}
+    let size = fs_size(out_path) else |_| { return Bad("cannot stat output") }
+    let f = binary.Input { fd: fd, base: 0, size: size }
+    let img = elf.parse(f)?
+    let shstr = elf.shstrtab(f, img)?
+    var dbg_sec: int = 0
+    var sym_sec: int = 0
+    var text_addr: u64 = 0
+    var data_addr: u64 = 0
+    for i in 1..img.sections.len {
+        let nm = str_from_utf8(elf.name_from(img, shstr, img.sections[i])?) else ""
+        if nm == ".debug_info" { dbg_sec = i }
+        if nm == ".symtab" { sym_sec = i }
+        if nm == ".text" { text_addr = img.sections[i].addr }
+        if nm == ".data" { data_addr = img.sections[i].addr }
+    }
+    assert(dbg_sec > 0 && sym_sec > 0)
+    assert(img.sections[dbg_sec].size == 262144)
+    assert(img.sections[sym_sec].size == 96) // null + _start + target_a + target_b
+    for k in 0..4 {
+        let chunk = binary.read(f, img.sections[dbg_sec].off + k * 65536, 256)?
+        for i in 0..16 {
+            assert(read_u64_le(chunk, i * 16) == text_addr + (i * 4) as u64)
+            assert(read_u32_le(chunk, i * 16 + 8) == data_addr + i as u64)
+        }
+    }
+
+    // A 32 KiB .text atom with REX_GOTPCRELX sites must not copy its full bytes into a pristine
+    // relax buffer inside object_fast (only the 3-byte instruction prefixes are needed).
+    assert(rel_bytes < 4096)
+    print(
+        "writer-parallel-work: 256 KiB deferred debug + symtab verified; relax scratch {rel_bytes} bytes; 0 SKIP",
+    )
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
