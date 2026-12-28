@@ -589,6 +589,7 @@ fn rela_records_zero(
     } else {
         0
     }
+    let x86_mask: u64 = 4398062898710
     var p: int = 0
     for _ in 0..count {
         if p < 0 || p > raw.len - 24 { return Bad("truncated range (gABI ch.4)") }
@@ -618,7 +619,8 @@ fn rela_records_zero(
             raw[p + 23] as int as u64 << 56
         p += 24
         let kind = (info & 4294967295) as int
-        if !supported(l.machine, kind) {
+        if !(l.machine == 62 && kind >= 0 && kind <= 42 && x86_mask >> kind as u64 & 1 != 0) &&
+            !supported(l.machine, kind) {
             if l.machine == 183 {
                 return Bad("unsupported AArch64 relocation {kind} (AAELF64 2025Q1 section 6)")
             }
@@ -672,6 +674,7 @@ fn rela_records_slice(
     } else {
         0
     }
+    let x86_mask: u64 = 4398062898710
     var p: int = base
     for _ in 0..count {
         if p < 0 || p > raw.len - 24 { return Bad("truncated range (gABI ch.4)") }
@@ -684,7 +687,8 @@ fn rela_records_slice(
             raw[p + 14] as int as u64 << 48 |
             raw[p + 15] as int as u64 << 56
         let kind = (info & 4294967295) as int
-        if !supported(l.machine, kind) {
+        if !(l.machine == 62 && kind >= 0 && kind <= 42 && x86_mask >> kind as u64 & 1 != 0) &&
+            !supported(l.machine, kind) {
             if l.machine == 183 {
                 return Bad("unsupported AArch64 relocation {kind} (AAELF64 2025Q1 section 6)")
             }
