@@ -29,6 +29,84 @@ fn main() -> int {
     assert(nameidx.value_at(n, s42) == 1)
     nameidx.set_at(mut n, sph, 777)
     assert(nameidx.value_at(n, sph) == 777 && nameidx.lookup(n, "placeholder_sym") == 777)
-    print("nameidx: 9002 keys stored, found, replaced and slot-indexed, 0 SKIP")
+
+    // Packed-to-wide switch parity: drive the switch at 16 distinct keys via the test seam
+    // (never lowered in the shipped linker) and verify identical answers on both sides across
+    // inserts, updates, stable slots, misses, reserve_for, and multiple doublings.
+    var packed = nameidx.names()
+    var wide = nameidx.names_with_packed_limit(16)
+    assert(!nameidx.is_wide(packed) && !nameidx.is_wide(wide))
+    for i in 0..16 {
+        let k = "sym_edge_{i}"
+        let h = nameidx.hash_key(k)
+        if i % 2 == 0 {
+            nameidx.set_hashed(mut packed, k, h, i * 3 + 1)
+            nameidx.set_hashed(mut wide, k, h, i * 3 + 1)
+        } else {
+            assert(nameidx.insert_if_absent_hashed(mut packed, k, h, i * 3 + 1))
+            assert(nameidx.insert_if_absent_hashed(mut wide, k, h, i * 3 + 1))
+        }
+    }
+    assert(!nameidx.is_wide(wide) && nameidx.count(wide) == 16)
+    // Updating existing keys at the exact limit stays packed and matches.
+    let h5 = nameidx.hash_key("sym_edge_5")
+    assert(!nameidx.insert_if_absent_hashed(mut wide, "sym_edge_5", h5, 999))
+    assert(!nameidx.insert_if_absent_hashed(mut packed, "sym_edge_5", h5, 999))
+    nameidx.set_hashed(mut wide, "sym_edge_5", h5, 555)
+    nameidx.set_hashed(mut packed, "sym_edge_5", h5, 555)
+    let p_s5 = nameidx.slot_or_insert_hashed(mut packed, "sym_edge_5", h5, 0)
+    let w_s5 = nameidx.slot_or_insert_hashed(mut wide, "sym_edge_5", h5, 0)
+    assert(p_s5 == w_s5 && !nameidx.is_wide(wide))
+    // Crossing the threshold widens cleanly and preserves all prior entries and slots.
+    let h16 = nameidx.hash_key("sym_edge_16")
+    let p_s16 = nameidx.slot_or_insert_hashed(mut packed, "sym_edge_16", h16, 160)
+    let w_s16 = nameidx.slot_or_insert_hashed(mut wide, "sym_edge_16", h16, 160)
+    assert(nameidx.is_wide(wide) && !nameidx.is_wide(packed))
+    assert(p_s16 == w_s16 && nameidx.value_at(wide, w_s5) == 555)
+    for i in 17..400 {
+        let k = "sym_edge_{i}"
+        let h = nameidx.hash_key(k)
+        if i % 3 == 0 {
+            nameidx.set_hashed(mut packed, k, h, i * 5)
+            nameidx.set_hashed(mut wide, k, h, i * 5)
+        } else if i % 3 == 1 {
+            assert(nameidx.insert_if_absent_hashed(mut packed, k, h, i * 5))
+            assert(nameidx.insert_if_absent_hashed(mut wide, k, h, i * 5))
+        } else {
+            let ps = nameidx.slot_or_insert_hashed(mut packed, k, h, -1)
+            let ws = nameidx.slot_or_insert_hashed(mut wide, k, h, -1)
+            assert(ps == ws)
+            nameidx.set_at(mut packed, ps, i * 5)
+            nameidx.set_at(mut wide, ws, i * 5)
+        }
+    }
+    assert(nameidx.count(packed) == 400 && nameidx.count(wide) == 400)
+    for i in 0..400 {
+        let k = "sym_edge_{i}"
+        let h = nameidx.hash_key(k)
+        assert(nameidx.lookup(packed, k) == nameidx.lookup(wide, k))
+        assert(nameidx.lookup_hashed(packed, k, h) == nameidx.lookup_hashed(wide, k, h))
+        let ps = nameidx.lookup_slot_hashed(packed, k, h)
+        let ws = nameidx.lookup_slot_hashed(wide, k, h)
+        assert(ps == ws && ps >= 0)
+        assert(nameidx.value_at(packed, ps) == nameidx.value_at(wide, ws))
+    }
+    for i in 400..440 {
+        let k = "sym_edge_{i}"
+        let h = nameidx.hash_key(k)
+        assert(nameidx.lookup_hashed(wide, k, h) == -1 && !nameidx.has(wide, k))
+        assert(nameidx.lookup_slot_hashed(wide, k, h) == -1)
+    }
+    // reserve_for crossing packed_limit and packed_limit == 0 widen immediately.
+    var rwide = nameidx.names_with_packed_limit(16)
+    nameidx.reserve_for(mut rwide, 64)
+    assert(nameidx.is_wide(rwide))
+    for i in 0..64 { nameidx.set(mut rwide, "res_{i}", i + 10) }
+    for i in 0..64 { assert(nameidx.lookup(rwide, "res_{i}") == i + 10) }
+    var zwide = nameidx.names_with_packed_limit(0)
+    nameidx.set(mut zwide, "first", 42)
+    assert(nameidx.is_wide(zwide) && nameidx.lookup(zwide, "first") == 42)
+
+    print("nameidx: 9002 keys stored, found, replaced, slot-indexed and wide-switched, 0 SKIP")
     0
 }
