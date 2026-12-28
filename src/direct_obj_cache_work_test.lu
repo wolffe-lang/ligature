@@ -1,0 +1,169 @@
+//! member: false
+
+use front
+use resolve
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+// Build an ~84 KiB direct ET_REL object (like medium compiler-emitted `.o` inputs) whose
+// non-debug payload (`.text` + `.rela.text`, ~40 KiB) precedes `.symtab`/`.strtab`/`.shstrtab`.
+// One positional read in `parse_object_entry` should parse it and retain its non-debug prefix
+// in `state.object_raw[0]` so layout and load do not re-read the file from disk.
+fn build_medium_direct_object() -> (List[byte], int) {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let text_name = shstr.len
+    push_bytes(mut shstr, ".text")
+    (mut shstr).push(0 as byte)
+    let rela_name = shstr.len
+    push_bytes(mut shstr, ".rela.text")
+    (mut shstr).push(0 as byte)
+    let symtab_name = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let strtab_name = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+    let shstr_name = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    let start_ni = strtab.len
+    push_bytes(mut strtab, "_start")
+    (mut strtab).push(0 as byte)
+    for i in 0..800 {
+        push_bytes(mut strtab, "sym_padding_name_for_medium_direct_object_{i}")
+        (mut strtab).push(0 as byte)
+    }
+
+    var symtab = List[byte]()
+    for _ in 0..24 { (mut symtab).push(0 as byte) }
+    push_le(mut symtab, start_ni as u64, 4)
+    push_le(mut symtab, 18, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, 1, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, 16, 8)
+
+    let text_off: int = 64
+    let text_len: int = 36864
+    let rela_off = text_off + text_len
+    let rela_len: int = 24
+    let payload_end = rela_off + rela_len
+    let symtab_off = (payload_end + 7) / 8 * 8
+    let strtab_off = symtab_off + symtab.len
+    let shstr_off = strtab_off + strtab.len
+    let shoff = (shstr_off + shstr.len + 7) / 8 * 8
+    let shnum: int = 6
+
+    var out = List[byte]()
+    (mut out).reserve(shoff + shnum * 64)
+    (mut out).push(127 as byte)
+    (mut out).push(69 as byte)
+    (mut out).push(76 as byte)
+    (mut out).push(70 as byte)
+    (mut out).push(2 as byte)
+    (mut out).push(1 as byte)
+    (mut out).push(1 as byte)
+    for _ in 0..9 { (mut out).push(0 as byte) }
+    push_le(mut out, 1, 2)
+    push_le(mut out, 62, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, 0, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, shoff as u64, 8)
+    push_le(mut out, 0, 4)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 64, 2)
+    push_le(mut out, shnum as u64, 2)
+    push_le(mut out, 5, 2)
+
+    for _ in 0..text_len { (mut out).push(144 as byte) }
+    push_le(mut out, 0, 8)
+    push_le(mut out, 1 << 32 | 2, 8)
+    push_le(mut out, 0, 8)
+    while out.len < symtab_off { (mut out).push(0 as byte) }
+    for b in symtab { (mut out).push(b) }
+    for b in strtab { (mut out).push(b) }
+    for b in shstr { (mut out).push(b) }
+    while out.len < shoff { (mut out).push(0 as byte) }
+
+    push_shdr(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut out, text_name, 1, 6, text_off, text_len, 0, 0, 16, 0)
+    push_shdr(mut out, rela_name, 4, 0, rela_off, rela_len, 3, 1, 8, 24)
+    push_shdr(mut out, symtab_name, 2, 0, symtab_off, symtab.len, 4, 1, 8, 24)
+    push_shdr(mut out, strtab_name, 3, 0, strtab_off, strtab.len, 0, 0, 1, 0)
+    push_shdr(mut out, shstr_name, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    (out, payload_end)
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let path = "target/direct-obj-cache-work.o"
+    let (raw, payload_end) = build_medium_direct_object()
+    assert(raw.len > 65536 && raw.len <= 114688)
+    fs_write_bytes(path, raw) else |_| { return Bad("cannot write medium object fixture") }
+    defer fs_remove(path) else |_| {}
+
+    let plan = front.parse(["-nostdlib", "--gc-sections", "--strip-all", path])?
+    var cached_len: int = 0
+    var failure = List[str]()
+    region work_r {
+        var state = resolve.empty()
+        defer resolve.finish(state)
+        for _ in 0..1 {
+            resolve.run_link_in(mut state, plan, work_r) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            assert(state.objects.len == 1)
+            assert(state.object_raw.len == 1)
+            cached_len = state.object_raw[0].len
+        }
+    }
+    if failure.len > 0 { return Bad(failure[0]) }
+    assert(cached_len >= payload_end)
+    assert(cached_len < raw.len)
+    print("direct-obj-cache-work: cached={cached_len} payload_end={payload_end} file={raw.len}")
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
