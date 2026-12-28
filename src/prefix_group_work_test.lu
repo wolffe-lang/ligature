@@ -1,0 +1,253 @@
+//! member: false
+
+use front
+use layout
+use resolve
+use writer
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+// Small object whose live .text/.rodata/.rela.text live in the first ~256 bytes while 18 KiB of
+// .debug_info sits after them, plus a COMDAT SHT_GROUP tying .text.grp and .rodata.grp together.
+fn build_prefix_group_object(define_start: bool, dbg_size: int) -> List[byte] {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let text_name = shstr.len
+    push_bytes(mut shstr, ".text.grp")
+    (mut shstr).push(0 as byte)
+    let ro_name = shstr.len
+    push_bytes(mut shstr, ".rodata.grp")
+    (mut shstr).push(0 as byte)
+    let rela_name = shstr.len
+    push_bytes(mut shstr, ".rela.text.grp")
+    (mut shstr).push(0 as byte)
+    let grp_name = shstr.len
+    push_bytes(mut shstr, ".group")
+    (mut shstr).push(0 as byte)
+    let dbg_name = shstr.len
+    push_bytes(mut shstr, ".debug_info")
+    (mut shstr).push(0 as byte)
+    let shstr_name = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let symtab_name = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let strtab_name = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    // .text.grp: lea rax, [rip+disp32] (48 8d 05 00 00 00 00) + ret (c3)
+    var code: List[byte] = [
+        72 as byte,
+        141 as byte,
+        5 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        195 as byte,
+    ]
+    var rodata: List[byte] = [
+        42 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+    ]
+
+    // .rela.text.grp: R_X86_64_PC32 (2) at offset 3 -> sym 2 (grp_ro), addend -4
+    var rela = List[byte]()
+    push_le(mut rela, 3, 8)
+    push_le(mut rela, 2 << 32 | 2, 8)
+    push_le(mut rela, 18446744073709551612, 8)
+
+    // .group (SHT_GROUP=17): COMDAT (1), members = sec 1 (.text.grp), sec 2 (.rodata.grp)
+    var grp = List[byte]()
+    push_le(mut grp, 1, 4)
+    push_le(mut grp, 1, 4)
+    push_le(mut grp, 2, 4)
+
+    var dbg = List[byte]()
+    (mut dbg).reserve(dbg_size)
+    for i in 0..dbg_size { (mut dbg).push((i & 255) as byte) }
+
+    // Sections:
+    //  1=.text.grp, 2=.rodata.grp, 3=.rela.text.grp, 4=.group, 5=.debug_info,
+    //  6=.shstrtab, 7=.symtab, 8=.strtab
+    let shnum: int = 9
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    var symtab = List[byte]()
+    for _ in 0..24 { (mut symtab).push(0 as byte) }
+
+    // sym 1: _start (or grp_alt) in sec 1 (also group signature)
+    let s1 = strtab.len
+    push_bytes(mut strtab, if define_start then "_start" else "grp_alt")
+    (mut strtab).push(0 as byte)
+    push_le(mut symtab, s1 as u64, 4)
+    push_le(mut symtab, 18, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, 1, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, 8, 8)
+
+    // sym 2: grp_ro in sec 2
+    let s2 = strtab.len
+    push_bytes(mut strtab, if define_start then "grp_ro" else "grp_ro_dup")
+    (mut strtab).push(0 as byte)
+    push_le(mut symtab, s2 as u64, 4)
+    push_le(mut symtab, 17, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, 2, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, 8, 8)
+
+    // sym 3: comdat_sig (group signature shared by both objects)
+    let s3 = strtab.len
+    push_bytes(mut strtab, "comdat_sig")
+    (mut strtab).push(0 as byte)
+    push_le(mut symtab, s3 as u64, 4)
+    push_le(mut symtab, 18, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, 1, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, 8, 8)
+
+    let code_off: int = 64
+    let ro_off = code_off + code.len
+    let rela_off = ro_off + rodata.len
+    let grp_off = rela_off + rela.len
+    let dbg_off = grp_off + grp.len
+    let shstr_off = dbg_off + dbg.len
+    let symtab_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let strtab_off = symtab_off + symtab.len
+    let shoff = (strtab_off + strtab.len + 7) / 8 * 8
+
+    var out = List[byte]()
+    (mut out).reserve(shoff + shnum * 64)
+    (mut out).push(127 as byte)
+    (mut out).push(69 as byte)
+    (mut out).push(76 as byte)
+    (mut out).push(70 as byte)
+    (mut out).push(2 as byte)
+    (mut out).push(1 as byte)
+    (mut out).push(1 as byte)
+    for _ in 0..9 { (mut out).push(0 as byte) }
+    push_le(mut out, 1, 2)
+    push_le(mut out, 62, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, 0, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, shoff as u64, 8)
+    push_le(mut out, 0, 4)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 64, 2)
+    push_le(mut out, shnum as u64, 2)
+    push_le(mut out, 6, 2)
+
+    for b in code { (mut out).push(b) }
+    for b in rodata { (mut out).push(b) }
+    for b in rela { (mut out).push(b) }
+    for b in grp { (mut out).push(b) }
+    for b in dbg { (mut out).push(b) }
+    for b in shstr { (mut out).push(b) }
+    while out.len < symtab_off { (mut out).push(0 as byte) }
+    for b in symtab { (mut out).push(b) }
+    for b in strtab { (mut out).push(b) }
+    while out.len < shoff { (mut out).push(0 as byte) }
+
+    push_shdr(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut out, text_name, 1, 518, code_off, code.len, 0, 0, 16, 0)
+    push_shdr(mut out, ro_name, 1, 514, ro_off, rodata.len, 0, 0, 8, 0)
+    push_shdr(mut out, rela_name, 4, 0, rela_off, rela.len, 7, 1, 8, 24)
+    push_shdr(mut out, grp_name, 17, 0, grp_off, grp.len, 7, 3, 4, 4)
+    push_shdr(mut out, dbg_name, 1, 0, dbg_off, dbg.len, 0, 0, 1, 0)
+    push_shdr(mut out, shstr_name, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut out, symtab_name, 2, 0, symtab_off, symtab.len, 8, 1, 8, 24)
+    push_shdr(mut out, strtab_name, 3, 0, strtab_off, strtab.len, 0, 0, 1, 0)
+    out
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let p1 = "target/prefix-group-work-1.o"
+    let p2 = "target/prefix-group-work-2.o"
+    let out_path = "target/prefix-group-work.elf"
+    fs_write_bytes(p1, build_prefix_group_object(true, 18432)) else |_| {
+        return Bad("cannot write prefix-group fixture 1")
+    }
+    fs_write_bytes(p2, build_prefix_group_object(false, 18432)) else |_| {
+        return Bad("cannot write prefix-group fixture 2")
+    }
+    defer fs_remove(p1) else |_| {}
+    defer fs_remove(p2) else |_| {}
+    defer fs_remove(out_path) else |_| {}
+
+    let plan = front.parse(["-nostdlib", "--gc-sections", "--strip-all", "-o", out_path, p1, p2])?
+    var state = resolve.empty()
+    defer resolve.finish(state)
+    resolve.run_link(mut state, plan)?
+    resolve.settle(mut state)
+
+    // Stripped links must retain only the small non-debug prefix (not the 18 KiB .debug_info)
+    // so read_plan and load_plan avoid re-reading small objects from disk without RSS bloat.
+    assert(state.object_raw.len == 2)
+    assert(state.object_raw[0].len >= 104 && state.object_raw[0].len < 2048)
+
+    // Verify duplicate COMDAT group discarded object 2's members while object 1's stayed live.
+    assert(!state.objects[0].discarded[1] && !state.objects[0].discarded[2])
+    assert(state.objects[1].discarded[1] && state.objects[1].discarded[2])
+
+    var l = layout.read_plan(state, false, true, false)?
+    layout.collect(mut l, state, plan)?
+    assert(l.atoms[1].live && l.atoms[2].live)
+    writer.link(state, plan, "ligature test")?
+    writer.verify_output(out_path)?
+    print(
+        "prefix-group-work: cached non-debug prefix {state.object_raw[0].len} bytes (omitting 18 KiB debug) + COMDAT group verified; 0 SKIP",
+    )
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
