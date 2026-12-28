@@ -1371,7 +1371,19 @@ fn emit_text(mut out: List[byte], text: str) { for b in text.bytes() { (mut out)
 /// Build and write a static ET_EXEC, naming `linker` in .comment; `verify_output` re-reads it
 /// before success is reported.
 pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
-    let _ = link_body(s, p, linker, "")?
+    var failure = List[str]()
+    region link_r {
+        let _ = link_body_in(s, p, linker, "", link_r) else |e| match e {
+            Bad(why) => { (mut failure).push(copy why); false },
+        }
+    }
+    if failure.len > 0 { return Bad(failure[0]) }
+}
+
+/// Build and write a static ET_EXEC inside `out_reg`, avoiding redundant section copies when
+/// loading coalesced input spans.
+pub fn link_in(s: resolve.State, p: front.Plan, linker: str, out_reg: region) -> () ! {Bad(str)} {
+    let _ = link_body_in(s, p, linker, "", out_reg)?
 }
 
 /// Build and write a static ET_EXEC; when `old_path` is non-empty and an existing output is
@@ -1381,10 +1393,35 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
 pub fn link_keep_old(s: resolve.State, p: front.Plan, linker: str, old_path: str) -> bool ! {
     Bad(str),
 } {
-    link_body(s, p, linker, old_path)?
+    var failure = List[str]()
+    var has_old = false
+    region link_r {
+        has_old = link_body_in(s, p, linker, old_path, link_r) else |e| match e {
+            Bad(why) => { (mut failure).push(copy why); false },
+        }
+    }
+    if failure.len > 0 { return Bad(failure[0]) }
+    has_old
 }
 
-fn link_body(s: resolve.State, p: front.Plan, linker: str, old_path: str) -> bool ! {Bad(str)} {
+/// Build and write a static ET_EXEC inside `out_reg`, renaming any displaced output to `old_path`.
+pub fn link_keep_old_in(
+    s: resolve.State,
+    p: front.Plan,
+    linker: str,
+    old_path: str,
+    out_reg: region,
+) -> bool ! {Bad(str)} {
+    link_body_in(s, p, linker, old_path, out_reg)?
+}
+
+fn link_body_in(
+    s: resolve.State,
+    p: front.Plan,
+    linker: str,
+    old_path: str,
+    out_reg: region,
+) -> bool ! {Bad(str)} {
     // Provenance is recorded only when asked for (sidecar or embed). With none, the link makes no
     // patch rows, retained relocations, input digests, manifest, note, sidecar or seal.
     let recording = p.provenance != "none"
@@ -1399,7 +1436,7 @@ fn link_body(s: resolve.State, p: front.Plan, linker: str, old_path: str) -> boo
     if !l.kernel { l.comment = "Linker: {linker}\0".bytes() }
     if l.kernel && l.machine != 62 { return Bad("PAX kernel profile requires EM_X86_64") }
     layout.collect(mut l, s, p)?
-    layout.load_plan(mut l, s, !recording)?
+    layout.load_plan_in(mut l, s, !recording, out_reg)?
     if l.kernel {
         layout.kernel_place(mut l, s)?
     } else {

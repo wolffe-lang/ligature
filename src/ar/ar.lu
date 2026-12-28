@@ -38,6 +38,17 @@ fn decimal(s: str) -> int ! {Bad(str)} {
     n
 }
 
+fn find_long_name_end(names_raw: List[byte], offset: int) -> int {
+    var pos = offset
+    while pos < names_raw.len {
+        let slash = bytes_find(names_raw, 47 as byte, pos) else |_| -1
+        if slash < 0 || slash + 1 >= names_raw.len { return names_raw.len }
+        if names_raw[slash + 1] == 10 as byte { return slash }
+        pos = slash + 1
+    }
+    names_raw.len
+}
+
 fn decimal_raw_slice(buf: List[byte], start: int, end: int) -> int ! {Bad(str)} {
     if start >= end { return Bad("empty ar decimal field") }
     var n: int = 0
@@ -45,7 +56,9 @@ fn decimal_raw_slice(buf: List[byte], start: int, end: int) -> int ! {Bad(str)} 
         let b = buf[i]
         if b < 48 as byte || b > 57 as byte { return Bad("invalid ar decimal field") }
         let d = b as int - 48
-        if n > (9223372036854775807 - d) / 10 { return Bad("ar decimal overflow") }
+        if n >= 922337203685477580 && n > (9223372036854775807 - d) / 10 {
+            return Bad("ar decimal overflow")
+        }
         n = n * 10 + d
     }
     n
@@ -153,8 +166,9 @@ pub fn parse(f: binary.Input) -> Archive ! {Bad(str)} {
                         let size = decimal_slice(buf, p + 48, p + 58) else |e| match e {
                             Bad(why) => { (mut failure).push(copy why); break },
                         }
-                        binary.range(f, at + 60, size) else |e| match e {
-                            Bad(why) => { (mut failure).push(copy why); break },
+                        if size < 0 || at + 60 > f.size || size > f.size - (at + 60) {
+                            (mut failure).push("truncated range (gABI ch.4)")
+                            break
                         }
                         if raw.starts_with("#1/") || raw.starts_with("__.SYMDEF") {
                             (mut failure).push("BSD archives refused (ar format)")
@@ -289,32 +303,48 @@ pub fn parse_index(f: binary.Input) -> Index ! {Bad(str)} {
     var checked_magic = false
     var need_pad = false
     while at < f.size && failure.len == 0 {
-        let avail = f.size - at
-        let min_need = if !checked_magic {
-            8
-        } else if need_pad {
-            1
-        } else {
-            60
-        }
-        if avail < min_need {
-            (mut failure).push("truncated range (gABI ch.4)")
-            break
-        }
-        let hint = if !checked_magic {
-            if f.size <= 1048576 then 114688 else 68
-        } else if f.size <= 1048576 && last_size < 32768 {
-            114688
-        } else {
-            64
-        }
-        let want = if hint > min_need then (if avail < hint then avail else hint) else min_need
+        let large_hdr = checked_magic && f.size > 1048576
+        let batch_limit = if large_hdr then 128 else 1
         var need_names_off: int = -1
         var need_names_size: int = 0
         region chunk {
-            for _ in 0..1 {
-                let buf = binary.read(f, at, want) else |e| match e {
-                    Bad(why) => { (mut failure).push(copy why); break },
+            var batch: int = 0
+            while at < f.size && failure.len == 0 && batch < batch_limit && need_names_off < 0 {
+                let avail = f.size - at
+                let min_need = if !checked_magic {
+                    8
+                } else if need_pad {
+                    1
+                } else {
+                    60
+                }
+                if avail < min_need {
+                    (mut failure).push("truncated range (gABI ch.4)")
+                    break
+                }
+                let hint = if !checked_magic {
+                    if f.size <= 1048576 then 114688 else 68
+                } else if f.size <= 1048576 && last_size < 32768 {
+                    114688
+                } else {
+                    64
+                }
+                let want = if hint > min_need {
+                    if avail < hint then avail else hint
+                } else {
+                    min_need
+                }
+                let direct = if large_hdr {
+                    fs_read_at(f.fd, f.base + at, want) else |_| List[byte]()
+                } else {
+                    List[byte]()
+                }
+                let buf = if direct.len == want {
+                    direct
+                } else {
+                    binary.read(f, at, want) else |e| match e {
+                        Bad(why) => { (mut failure).push(copy why); break },
+                    }
                 }
                 let buf_off = at
                 let buf_end = buf_off + buf.len
@@ -422,7 +452,8 @@ pub fn parse_index(f: binary.Input) -> Index ! {Bad(str)} {
                                     break
                                 }
                                 let sd = sb as int - 48
-                                if sn > (9223372036854775807 - sd) / 10 {
+                                if sn >= 922337203685477580 &&
+                                    sn > (9223372036854775807 - sd) / 10 {
                                     (mut failure).push("ar decimal overflow")
                                     sbad = true
                                     break
@@ -436,8 +467,9 @@ pub fn parse_index(f: binary.Input) -> Index ! {Bad(str)} {
                                 Bad(why) => { (mut failure).push(copy why); break },
                             }
                         }
-                        binary.range(f, at + 60, size) else |e| match e {
-                            Bad(why) => { (mut failure).push(copy why); break },
+                        if size < 0 || at + 60 > f.size || size > f.size - (at + 60) {
+                            (mut failure).push("truncated range (gABI ch.4)")
+                            break
                         }
                         var hi = p + 16
                         while hi > p {
@@ -488,13 +520,7 @@ pub fn parse_index(f: binary.Input) -> Index ! {Bad(str)} {
                                 (mut failure).push("ar long-name offset outside // table")
                                 break
                             }
-                            var end = offset
-                            while end + 1 < names_raw.len &&
-                                !(
-                                    names_raw[end] == 47 as byte && names_raw[end + 1] == 10 as byte
-                                ) {
-                                end += 1
-                            }
+                            let end = find_long_name_end(names_raw, offset)
                             if end + 1 >= names_raw.len {
                                 (mut failure).push("unterminated ar long name")
                                 break
@@ -532,8 +558,9 @@ pub fn parse_index(f: binary.Input) -> Index ! {Bad(str)} {
                         size = decimal_slice(buf, p + 48, p + 58) else |e| match e {
                             Bad(why) => { (mut failure).push(copy why); break },
                         }
-                        binary.range(f, at + 60, size) else |e| match e {
-                            Bad(why) => { (mut failure).push(copy why); break },
+                        if size < 0 || at + 60 > f.size || size > f.size - (at + 60) {
+                            (mut failure).push("truncated range (gABI ch.4)")
+                            break
                         }
                         if raw.starts_with("#1/") || raw.starts_with("__.SYMDEF") {
                             (mut failure).push("BSD archives refused (ar format)")
@@ -557,14 +584,7 @@ pub fn parse_index(f: binary.Input) -> Index ! {Bad(str)} {
                                     (mut failure).push("ar long-name offset outside // table")
                                     break
                                 }
-                                var end = offset
-                                while end + 1 < names_raw.len &&
-                                    !(
-                                        names_raw[end] == 47 as byte &&
-                                            names_raw[end + 1] == 10 as byte
-                                    ) {
-                                    end += 1
-                                }
+                                let end = find_long_name_end(names_raw, offset)
                                 if end + 1 >= names_raw.len {
                                     (mut failure).push("unterminated ar long name")
                                     break
@@ -635,6 +655,7 @@ pub fn parse_index(f: binary.Input) -> Index ! {Bad(str)} {
                     }
                     if need_names_off >= 0 { break }
                 }
+                batch += 1
             }
         }
         if failure.len > 0 { break }

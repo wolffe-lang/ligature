@@ -141,7 +141,7 @@ fn linked(plan: front.Plan, out_reg: region) -> () ! {Bad(str)} {
     resolve.run_link_in(mut state, plan, out_reg)?
     resolve.settle(mut state)
     if plan.strip != "all" { resolve.visibility(mut state) }
-    writer.link(state, plan, "ligature {VERSION}")?
+    writer.link_in(state, plan, "ligature {VERSION}", out_reg)?
 }
 
 fn linked_keep_old(plan: front.Plan, out_reg: region, old_path: str) -> bool ! {Bad(str)} {
@@ -150,7 +150,7 @@ fn linked_keep_old(plan: front.Plan, out_reg: region, old_path: str) -> bool ! {
     resolve.run_link_in(mut state, plan, out_reg)?
     resolve.settle(mut state)
     resolve.visibility(mut state)
-    writer.link_keep_old(state, plan, "ligature {VERSION}", old_path)?
+    writer.link_keep_old_in(state, plan, "ligature {VERSION}", old_path, out_reg)?
 }
 
 // The link's refusal as a value, or "" when it wrote its output.

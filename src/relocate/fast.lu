@@ -265,9 +265,32 @@ fn reloc_atom_fast(
     FastRun { next_i: hi, pre_pos: pp }
 }
 
+fn tls_site_slot(atom: int, offset: int, capacity: int) -> int {
+    atom * 65599 + offset & capacity - 1
+}
+
+fn tls_site_lookup(
+    relocs: List[layout.Reloc],
+    tls_ris: List[int],
+    table: List[int],
+    atom: int,
+    offset: int,
+) -> int {
+    if table.len == 0 || atom < 0 || offset < 0 { return -1 }
+    var at = tls_site_slot(atom, offset, table.len)
+    for _ in 0..table.len {
+        let idx = table[at] - 1
+        if idx < 0 { return -1 }
+        let ri = tls_ris[idx]
+        if relocs[ri].atom == atom && relocs[ri].offset == offset { return idx }
+        at = at + 1 & table.len - 1
+    }
+    -1
+}
+
 /// Fast non-provenance relocation of object oi using a precomputed symbol-address cache.
 /// Only copies pristine bytes for atoms with relaxable TLS/GOT relocations and only indexes
-/// sites when TLSGD/TLSLD call pairs are present.
+/// sites for atoms that contain TLSGD/TLSLD call pairs.
 pub fn object_fast(
     mut l: layout.Layout,
     s: resolve.State,
@@ -325,12 +348,37 @@ pub fn object_fast(
             }
         }
     }
-    var relocation_at = List[int]()
-    var skipped = List[bool]()
+    var tls_ris = List[int]()
+    var tls_sites = List[int]()
+    var tls_skipped = List[bool]()
     if has_tls_pair {
-        relocation_at = layout.site_index_range(l.relocs, lo, hi)
-        (mut skipped).reserve(hi - lo)
-        for _ in lo..hi { (mut skipped).push(false) }
+        for ri in lo..hi {
+            let a = l.relocs[ri].atom
+            if a >= first && a < first + count && orig_idx[a - first] >= 0 {
+                (mut tls_ris).push(ri)
+            }
+        }
+        var cap: int = 8
+        while cap < tls_ris.len * 2 { cap *= 2 }
+        (mut tls_sites).reserve(cap)
+        for _ in 0..cap { (mut tls_sites).push(0) }
+        for t in 0..tls_ris.len {
+            let ri = tls_ris[t]
+            let a = l.relocs[ri].atom
+            let off = l.relocs[ri].offset
+            var at = tls_site_slot(a, off, cap)
+            loop {
+                let prev = tls_sites[at] - 1
+                if prev < 0 ||
+                    l.relocs[tls_ris[prev]].atom == a && l.relocs[tls_ris[prev]].offset == off {
+                    tls_sites[at] = t + 1
+                    break
+                }
+                at = at + 1 & cap - 1
+            }
+        }
+        (mut tls_skipped).reserve(tls_ris.len)
+        for _ in 0..tls_ris.len { (mut tls_skipped).push(false) }
     }
     let tls_end = layout.align(l.tls_size, l.tls_align)
     let nsyms = s.symbols.len
@@ -356,7 +404,11 @@ pub fn object_fast(
     while cur_i < hi {
         let cur_atom = l.relocs[cur_i].atom
         if !l.atoms[cur_atom].live { cur_i += 1; continue }
-        if !has_tls_pair && has_cache {
+        let atom_is_tls = has_tls_pair &&
+            cur_atom >= first &&
+            cur_atom < first + count &&
+            orig_idx[cur_atom - first] >= 0
+        if !atom_is_tls && has_cache {
             if cur_atom != last_atom || cur_i >= last_run_end {
                 last_atom = cur_atom
                 let out = l.atoms[cur_atom].output
@@ -404,9 +456,9 @@ pub fn object_fast(
                 pre_pos += 3
             }
             let roff = l.relocs[ri].offset
-            if has_tls_pair {
-                let here = layout.site_lookup_range(l.relocs, lo, relocation_at, atom, roff)
-                if here >= 0 && skipped[here - lo] { continue }
+            if atom_is_tls {
+                let here = tls_site_lookup(l.relocs, tls_ris, tls_sites, atom, roff)
+                if here >= 0 && tls_skipped[here] { continue }
             }
             if atom != last_atom {
                 last_atom = atom
@@ -546,14 +598,15 @@ pub fn object_fast(
                         indirect = true
                     }
                 }
-                let pair = layout.site_lookup_range(l.relocs, lo, relocation_at, atom, calloff)
-                if pair < 0 { return Bad("missing TLS call relocation at {site(l, s, ri)}") }
+                let pair_t = tls_site_lookup(l.relocs, tls_ris, tls_sites, atom, calloff)
+                if pair_t < 0 { return Bad("missing TLS call relocation at {site(l, s, ri)}") }
+                let pair = tls_ris[pair_t]
                 if s.symbols[l.relocs[pair].symbol].name != "__tls_get_addr" ||
                     l.relocs[pair].kind != (if indirect then 9 else 4) ||
                     l.relocs[pair].addend != -4 {
                     return Bad("invalid TLS call pair at {site(l, s, ri)}")
                 }
-                skipped[pair - lo] = true
+                tls_skipped[pair_t] = true
                 if gd {
                     if s.symbols[symbol].kind != 6 {
                         return Bad("TLSGD target is not STT_TLS at {site(l, s, ri)}")

@@ -573,6 +573,41 @@ fn is_group_sig(links: List[int], infos: List[int], table: int, index: int) -> b
     false
 }
 
+struct Sym24 { ni: int, info: int, other: int, sh: int, val: u64, sz: u64 }
+
+// Pure leaf decoder on an immutable `raw: List[byte]` parameter so rangeopt eliminates all 24
+// per-byte bounds checks before LLVM inlines the fused little-endian loads into the callers.
+fn read_sym24(raw: List[byte], p: int) -> Sym24 {
+    if p < 0 { return Sym24 { ni: 0, info: 0, other: 0, sh: 0, val: 0, sz: 0 } }
+    if p > raw.len - 24 { return Sym24 { ni: 0, info: 0, other: 0, sh: 0, val: 0, sz: 0 } }
+    let ni = (
+        raw[p] as int as u64 |
+            raw[p + 1] as int as u64 << 8 |
+            raw[p + 2] as int as u64 << 16 |
+            raw[p + 3] as int as u64 << 24
+    ) as int
+    let info = raw[p + 4] as int
+    let other = raw[p + 5] as int
+    let sh = raw[p + 6] as int | raw[p + 7] as int << 8
+    let val = raw[p + 8] as int as u64 |
+        raw[p + 9] as int as u64 << 8 |
+        raw[p + 10] as int as u64 << 16 |
+        raw[p + 11] as int as u64 << 24 |
+        raw[p + 12] as int as u64 << 32 |
+        raw[p + 13] as int as u64 << 40 |
+        raw[p + 14] as int as u64 << 48 |
+        raw[p + 15] as int as u64 << 56
+    let sz = raw[p + 16] as int as u64 |
+        raw[p + 17] as int as u64 << 8 |
+        raw[p + 18] as int as u64 << 16 |
+        raw[p + 19] as int as u64 << 24 |
+        raw[p + 20] as int as u64 << 32 |
+        raw[p + 21] as int as u64 << 40 |
+        raw[p + 22] as int as u64 << 48 |
+        raw[p + 23] as int as u64 << 56
+    Sym24 { ni: ni, info: info, other: other, sh: sh, val: val, sz: sz }
+}
+
 fn parse_object_large(
     mut s: State,
     f: binary.Input,
@@ -953,89 +988,61 @@ fn parse_object_large(
                 if in_meta {
                     var p = s_off - meta_lo
                     for sym_idx in 0..count {
-                        if p < 0 {
+                        if p < 0 || p > meta_buf.len - 24 {
                             (mut parse_fail).push("truncated range (gABI ch.4)")
                             break
                         }
-                        if p > meta_buf.len - 24 {
-                            (mut parse_fail).push("truncated range (gABI ch.4)")
-                            break
-                        }
-                        let ni = (
-                            meta_buf[p] as int as u64 |
-                                meta_buf[p + 1] as int as u64 << 8 |
-                                meta_buf[p + 2] as int as u64 << 16 |
-                                meta_buf[p + 3] as int as u64 << 24
-                        ) as int
-                        let info = meta_buf[p + 4] as int
-                        let other = meta_buf[p + 5] as int
-                        let sh = meta_buf[p + 6] as int | meta_buf[p + 7] as int << 8
-                        let val = meta_buf[p + 8] as int as u64 |
-                            meta_buf[p + 9] as int as u64 << 8 |
-                            meta_buf[p + 10] as int as u64 << 16 |
-                            meta_buf[p + 11] as int as u64 << 24 |
-                            meta_buf[p + 12] as int as u64 << 32 |
-                            meta_buf[p + 13] as int as u64 << 40 |
-                            meta_buf[p + 14] as int as u64 << 48 |
-                            meta_buf[p + 15] as int as u64 << 56
-                        let sz = meta_buf[p + 16] as int as u64 |
-                            meta_buf[p + 17] as int as u64 << 8 |
-                            meta_buf[p + 18] as int as u64 << 16 |
-                            meta_buf[p + 19] as int as u64 << 24 |
-                            meta_buf[p + 20] as int as u64 << 32 |
-                            meta_buf[p + 21] as int as u64 << 40 |
-                            meta_buf[p + 22] as int as u64 << 48 |
-                            meta_buf[p + 23] as int as u64 << 56
+                        let e = read_sym24(meta_buf, p)
                         p += 24
-                        if sh >= nsec && sh != 65521 && sh != 65522 {
+                        if e.sh >= nsec && e.sh != 65521 && e.sh != 65522 {
                             (mut parse_fail).push(
-                                copy "{label}: unsupported symbol section {sh} (gABI Symbol Table)",
+                                copy "{label}: unsupported symbol section {e.sh} (gABI Symbol Table)",
                             )
                             break
                         }
-                        if ni < 0 || ni >= slen {
+                        if e.ni < 0 || e.ni >= slen {
                             (mut parse_fail).push("string offset outside ELF table")
                             break
                         }
-                        let binding = info >> 4
+                        let binding = e.info >> 4
                         var sym_name = ""
                         let sym_id = s.symbols.len
-                        if str_raw[ni] != 0 as byte &&
+                        if str_raw[e.ni] != 0 as byte &&
                             !(
                                 skip_locals &&
                                     binding == 0 &&
-                                    sh != 0 &&
-                                    sh != 65522 &&
+                                    e.sh != 0 &&
+                                    e.sh != 65522 &&
                                     (
                                         !has_sig ||
                                             !is_group_sig(grp_sig_links, grp_sig_infos, t, sym_idx)
                                     )
                             ) {
-                            let end = bytes_find(str_raw, 0 as byte, ni) else |_| {
+                            let end = bytes_find(str_raw, 0 as byte, e.ni) else |_| {
                                 (mut parse_fail).push("unterminated ELF string")
                                 -1
                             }
                             if end < 0 { break }
                             if compact_locals {
-                                let nlen = end - ni
-                                copy_span(mut gbuf, glen, str_raw, ni, nlen)
+                                let nlen = end - e.ni
+                                copy_span(mut gbuf, glen, str_raw, e.ni, nlen)
                                 (mut g_ids).push(sym_id)
                                 (mut g_lo).push(glen)
                                 glen += nlen
                                 (mut g_hi).push(glen)
                             } else {
-                                sym_name = text_str[ni..end]
+                                sym_name = text_str[e.ni..end]
                             }
                         }
                         sym.name = sym_name
                         sym.table = t
                         sym.index = sym_idx
-                        sym.section = sh
+                        sym.section = e.sh
                         sym.binding = binding
-                        sym.kind = info & 15
-                        sym.other = other
-                        sym.value = val
-                        sym.size = sz
+                        sym.kind = e.info & 15
+                        sym.other = e.other
+                        sym.value = e.val
+                        sym.size = e.sz
                         (mut s.symbols).push(sym)
                     }
                 }
@@ -1059,60 +1066,32 @@ fn parse_object_large(
                             if ascii {
                                 var p: int = 0
                                 for k in 0..n {
-                                    if p < 0 {
+                                    if p < 0 || p > sym_raw.len - 24 {
                                         (mut parse_fail).push("truncated range (gABI ch.4)")
                                         break
                                     }
-                                    if p > sym_raw.len - 24 {
-                                        (mut parse_fail).push("truncated range (gABI ch.4)")
-                                        break
-                                    }
-                                    let ni = (
-                                        sym_raw[p] as int as u64 |
-                                            sym_raw[p + 1] as int as u64 << 8 |
-                                            sym_raw[p + 2] as int as u64 << 16 |
-                                            sym_raw[p + 3] as int as u64 << 24
-                                    ) as int
-                                    let info = sym_raw[p + 4] as int
-                                    let other = sym_raw[p + 5] as int
-                                    let sh = sym_raw[p + 6] as int | sym_raw[p + 7] as int << 8
-                                    let val = sym_raw[p + 8] as int as u64 |
-                                        sym_raw[p + 9] as int as u64 << 8 |
-                                        sym_raw[p + 10] as int as u64 << 16 |
-                                        sym_raw[p + 11] as int as u64 << 24 |
-                                        sym_raw[p + 12] as int as u64 << 32 |
-                                        sym_raw[p + 13] as int as u64 << 40 |
-                                        sym_raw[p + 14] as int as u64 << 48 |
-                                        sym_raw[p + 15] as int as u64 << 56
-                                    let sz = sym_raw[p + 16] as int as u64 |
-                                        sym_raw[p + 17] as int as u64 << 8 |
-                                        sym_raw[p + 18] as int as u64 << 16 |
-                                        sym_raw[p + 19] as int as u64 << 24 |
-                                        sym_raw[p + 20] as int as u64 << 32 |
-                                        sym_raw[p + 21] as int as u64 << 40 |
-                                        sym_raw[p + 22] as int as u64 << 48 |
-                                        sym_raw[p + 23] as int as u64 << 56
+                                    let e = read_sym24(sym_raw, p)
                                     p += 24
-                                    if sh >= nsec && sh != 65521 && sh != 65522 {
+                                    if e.sh >= nsec && e.sh != 65521 && e.sh != 65522 {
                                         (mut parse_fail).push(
-                                            copy "{label}: unsupported symbol section {sh} (gABI Symbol Table)",
+                                            copy "{label}: unsupported symbol section {e.sh} (gABI Symbol Table)",
                                         )
                                         break
                                     }
-                                    if ni < 0 || ni >= slen {
+                                    if e.ni < 0 || e.ni >= slen {
                                         (mut parse_fail).push("string offset outside ELF table")
                                         break
                                     }
-                                    let binding = info >> 4
+                                    let binding = e.info >> 4
                                     let sym_idx = chunk_first + k
                                     var sym_name = ""
                                     let sym_id = s.symbols.len
-                                    if str_raw[ni] != 0 as byte &&
+                                    if str_raw[e.ni] != 0 as byte &&
                                         !(
                                             skip_locals &&
                                                 binding == 0 &&
-                                                sh != 0 &&
-                                                sh != 65522 &&
+                                                e.sh != 0 &&
+                                                e.sh != 65522 &&
                                                 (
                                                     !has_sig ||
                                                         !is_group_sig(
@@ -1123,31 +1102,31 @@ fn parse_object_large(
                                                         )
                                                 )
                                         ) {
-                                        let end = bytes_find(str_raw, 0 as byte, ni) else |_| {
+                                        let end = bytes_find(str_raw, 0 as byte, e.ni) else |_| {
                                             (mut parse_fail).push("unterminated ELF string")
                                             -1
                                         }
                                         if end < 0 { break }
                                         if compact_locals {
-                                            let nlen = end - ni
-                                            copy_span(mut gbuf, glen, str_raw, ni, nlen)
+                                            let nlen = end - e.ni
+                                            copy_span(mut gbuf, glen, str_raw, e.ni, nlen)
                                             (mut g_ids).push(sym_id)
                                             (mut g_lo).push(glen)
                                             glen += nlen
                                             (mut g_hi).push(glen)
                                         } else {
-                                            sym_name = text_str[ni..end]
+                                            sym_name = text_str[e.ni..end]
                                         }
                                     }
                                     sym.name = sym_name
                                     sym.table = t
                                     sym.index = sym_idx
-                                    sym.section = sh
+                                    sym.section = e.sh
                                     sym.binding = binding
-                                    sym.kind = info & 15
-                                    sym.other = other
-                                    sym.value = val
-                                    sym.size = sz
+                                    sym.kind = e.info & 15
+                                    sym.other = e.other
+                                    sym.value = e.val
+                                    sym.size = e.sz
                                     (mut s.symbols).push(sym)
                                 }
                             } else {
@@ -1725,59 +1704,30 @@ fn parse_object_entry(
                         whole[st_end - 1] == 0 as byte
                     var p = obj_base + sec.off
                     for i in 0..count {
-                        if p < 0 {
+                        if p < 0 || p > whole.len - 24 {
                             (mut failure).push("truncated range (gABI ch.4)")
                             sym_failed = true
                             break
                         }
-                        if p > whole.len - 24 {
-                            (mut failure).push("truncated range (gABI ch.4)")
-                            sym_failed = true
-                            break
-                        }
-                        let ni = (
-                            whole[p] as int as u64 |
-                                whole[p + 1] as int as u64 << 8 |
-                                whole[p + 2] as int as u64 << 16 |
-                                whole[p + 3] as int as u64 << 24
-                        ) as int
-                        let info = whole[p + 4] as int
-                        let other = whole[p + 5] as int
-                        let sh = whole[p + 6] as int | whole[p + 7] as int << 8
-                        let val = whole[p + 8] as int as u64 |
-                            whole[p + 9] as int as u64 << 8 |
-                            whole[p + 10] as int as u64 << 16 |
-                            whole[p + 11] as int as u64 << 24 |
-                            whole[p + 12] as int as u64 << 32 |
-                            whole[p + 13] as int as u64 << 40 |
-                            whole[p + 14] as int as u64 << 48 |
-                            whole[p + 15] as int as u64 << 56
-                        let sz = whole[p + 16] as int as u64 |
-                            whole[p + 17] as int as u64 << 8 |
-                            whole[p + 18] as int as u64 << 16 |
-                            whole[p + 19] as int as u64 << 24 |
-                            whole[p + 20] as int as u64 << 32 |
-                            whole[p + 21] as int as u64 << 40 |
-                            whole[p + 22] as int as u64 << 48 |
-                            whole[p + 23] as int as u64 << 56
+                        let e = read_sym24(whole, p)
                         p += 24
-                        if sh >= nsec && sh != 65521 && sh != 65522 {
+                        if e.sh >= nsec && e.sh != 65521 && e.sh != 65522 {
                             (mut failure).push(
-                                copy "{obj_label}: unsupported symbol section {sh} (gABI Symbol Table)",
+                                copy "{obj_label}: unsupported symbol section {e.sh} (gABI Symbol Table)",
                             )
                             sym_failed = true
                             break
                         }
-                        if ni < 0 || ni >= slen {
+                        if e.ni < 0 || e.ni >= slen {
                             (mut failure).push("string offset outside ELF table")
                             sym_failed = true
                             break
                         }
-                        let binding = info >> 4
+                        let binding = e.info >> 4
                         var sym_name = ""
-                        if whole[st_base + ni] != 0 as byte &&
-                            !(skip_locals && binding == 0 && sh != 0 && sh != 65522) {
-                            let end = bytes_find(whole, 0 as byte, st_base + ni) else |_| {
+                        if whole[st_base + e.ni] != 0 as byte &&
+                            !(skip_locals && binding == 0 && e.sh != 0 && e.sh != 65522) {
+                            let end = bytes_find(whole, 0 as byte, st_base + e.ni) else |_| {
                                 (mut failure).push("unterminated ELF string")
                                 sym_failed = true
                                 0
@@ -1788,17 +1738,17 @@ fn parse_object_entry(
                                 sym_failed = true
                                 break
                             }
-                            sym_name = text_str[ni..end - st_base]
+                            sym_name = text_str[e.ni..end - st_base]
                         }
                         sym.name = sym_name
                         sym.table = t
                         sym.index = i
-                        sym.section = sh
+                        sym.section = e.sh
                         sym.binding = binding
-                        sym.kind = info & 15
-                        sym.other = other
-                        sym.value = val
-                        sym.size = sz
+                        sym.kind = e.info & 15
+                        sym.other = e.other
+                        sym.value = e.val
+                        sym.size = e.sz
                         (mut s.symbols).push(sym)
                     }
                     if sym_failed { break }

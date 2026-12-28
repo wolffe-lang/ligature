@@ -89,6 +89,9 @@ pub struct Layout {
     deferred_sec_of: List[int],
     has_reloc: List[bool],
     atom_rela_sec: List[int],
+    eager_obj: List[int],
+    eager_atom: List[int],
+    eager_sec: List[int],
 }
 
 /// Precomputed final symbol addresses for O(1) relocation lookup after placement.
@@ -325,6 +328,9 @@ pub fn read_plan_gc(
         deferred_sec_of: List[int](),
         has_reloc: List[bool](),
         atom_rela_sec: List[int](),
+        eager_obj: List[int](),
+        eager_atom: List[int](),
+        eager_sec: List[int](),
     }
     let atom0 = Atom {
         object: 0,
@@ -409,6 +415,7 @@ pub fn read_plan_gc(
     (mut l.locations).reserve(s.objects.len)
     (mut l.object_atoms).reserve(s.objects.len + 1)
     (mut l.object_relocs).reserve(s.objects.len + 1)
+    if lazy_gc { (mut l.eager_obj).reserve(s.objects.len + 1) }
     (mut l.atoms).reserve(atom_est)
     (mut l.relocs).reserve(entries)
     var rela_secs = List[int]()
@@ -419,6 +426,7 @@ pub fn read_plan_gc(
     for oi in 0..s.objects.len {
         (mut l.object_atoms).push(l.atoms.len)
         (mut l.object_relocs).push(l.relocs.len)
+        if lazy_gc { (mut l.eager_obj).push(l.eager_atom.len) }
         let nsec = s.objects[oi].image.sections.len
         var here = List[int]()
         (mut here).reserve(nsec)
@@ -547,6 +555,20 @@ pub fn read_plan_gc(
             (mut pending_sec).push(si)
             (mut pending_atom).push(atom)
         }
+        if lazy_gc && pending_atom.len > 0 {
+            let eo_lo = l.eager_atom.len
+            for pk in 0..pending_atom.len {
+                let pa = pending_atom[pk]
+                var seen = false
+                for ek in eo_lo..l.eager_atom.len {
+                    if l.eager_atom[ek] == pa { seen = true; break }
+                }
+                if !seen {
+                    (mut l.eager_atom).push(pa)
+                    (mut l.eager_sec).push(pending_sec[pk])
+                }
+            }
+        }
         // Decode RELA tables from cached object bytes when within the cached prefix, and coalesce
         // positional reads for any remaining RELA tables.
         (mut disk_sec).reset()
@@ -633,6 +655,7 @@ pub fn read_plan_gc(
     }
     (mut l.object_atoms).push(l.atoms.len)
     (mut l.object_relocs).push(l.relocs.len)
+    if lazy_gc { (mut l.eager_obj).push(l.eager_atom.len) }
     l
 }
 
@@ -781,6 +804,14 @@ fn rela_records_slice(
     for _ in 0..count {
         if p < 0 { return Bad("truncated range (gABI ch.4)") }
         if p > raw.len - 24 { return Bad("truncated range (gABI ch.4)") }
+        let off_u = raw[p] as int as u64 |
+            raw[p + 1] as int as u64 << 8 |
+            raw[p + 2] as int as u64 << 16 |
+            raw[p + 3] as int as u64 << 24 |
+            raw[p + 4] as int as u64 << 32 |
+            raw[p + 5] as int as u64 << 40 |
+            raw[p + 6] as int as u64 << 48 |
+            raw[p + 7] as int as u64 << 56
         let info = raw[p + 8] as int as u64 |
             raw[p + 9] as int as u64 << 8 |
             raw[p + 10] as int as u64 << 16 |
@@ -789,6 +820,15 @@ fn rela_records_slice(
             raw[p + 13] as int as u64 << 40 |
             raw[p + 14] as int as u64 << 48 |
             raw[p + 15] as int as u64 << 56
+        let add_u = raw[p + 16] as int as u64 |
+            raw[p + 17] as int as u64 << 8 |
+            raw[p + 18] as int as u64 << 16 |
+            raw[p + 19] as int as u64 << 24 |
+            raw[p + 20] as int as u64 << 32 |
+            raw[p + 21] as int as u64 << 40 |
+            raw[p + 22] as int as u64 << 48 |
+            raw[p + 23] as int as u64 << 56
+        p += 24
         let kind = (info & 4294967295) as int
         if !(machine == 62 && kind >= 0 && kind <= 42 && x86_mask >> kind as u64 & 1 != 0) &&
             !supported(machine, kind) {
@@ -803,25 +843,9 @@ fn rela_records_slice(
         }
         let symbol = sym_base + sidx as int
         let width = if kind == 1 || kind == 17 || kind == 257 then 8 else 4
-        let off_u = raw[p] as int as u64 |
-            raw[p + 1] as int as u64 << 8 |
-            raw[p + 2] as int as u64 << 16 |
-            raw[p + 3] as int as u64 << 24 |
-            raw[p + 4] as int as u64 << 32 |
-            raw[p + 5] as int as u64 << 40 |
-            raw[p + 6] as int as u64 << 48 |
-            raw[p + 7] as int as u64 << 56
         if off_u > atom_size as u64 { return Bad("offset exceeds input (gABI ch.4)") }
         let offset = off_u as int
         if width > atom_size - offset { return Bad("relocation extends past section") }
-        let add_u = raw[p + 16] as int as u64 |
-            raw[p + 17] as int as u64 << 8 |
-            raw[p + 18] as int as u64 << 16 |
-            raw[p + 19] as int as u64 << 24 |
-            raw[p + 20] as int as u64 << 32 |
-            raw[p + 21] as int as u64 << 40 |
-            raw[p + 22] as int as u64 << 48 |
-            raw[p + 23] as int as u64 << 56
         let addend = if add_u <= 9223372036854775807 {
             add_u as int
         } else {
@@ -834,7 +858,6 @@ fn rela_records_slice(
             kind: kind,
             addend: addend,
         })
-        p += 24
     }
 }
 
@@ -1335,16 +1358,21 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
                 cur_a = nxt
             }
             if obj_atoms.len == 0 { continue }
-            for idx in 1..obj_atoms.len {
-                let key_a = obj_atoms[idx]
-                let key_off = s.objects[oi].image.sections[l.atom_rela_sec[key_a]].off
-                var j = idx - 1
-                while j >= 0 &&
-                    s.objects[oi].image.sections[l.atom_rela_sec[obj_atoms[j]]].off > key_off {
-                    obj_atoms[j + 1] = obj_atoms[j]
-                    j -= 1
+            var ogap: int = 1
+            while ogap < obj_atoms.len / 3 { ogap = ogap * 3 + 1 }
+            while ogap >= 1 {
+                for idx in ogap..obj_atoms.len {
+                    let key_a = obj_atoms[idx]
+                    let key_off = s.objects[oi].image.sections[l.atom_rela_sec[key_a]].off
+                    var j = idx - ogap
+                    while j >= 0 &&
+                        s.objects[oi].image.sections[l.atom_rela_sec[obj_atoms[j]]].off > key_off {
+                        obj_atoms[j + ogap] = obj_atoms[j]
+                        j -= ogap
+                    }
+                    obj_atoms[j + ogap] = key_a
                 }
-                obj_atoms[j + 1] = key_a
+                ogap /= 3
             }
             let raw_len = if s.object_raw.len == s.objects.len then s.object_raw[oi].len else 0
             let tail_len = if s.object_tail.len == s.objects.len then s.object_tail[oi].len else 0
@@ -1512,12 +1540,16 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
     }
     if has_lazy {
         // Decode only live atoms' relocations once directly into exact-sized l.relocs in
-        // (oi, rela_si, entry) order, reusing cached raw RELA windows from region reaching.
+        // (oi, rela_si, entry) order, reusing cached raw RELA windows from region reaching and
+        // walking only live atoms from `queue` rather than every input section.
         var total_live: int = 0
-        for a in 1..natoms {
-            if l.atoms[a].live && l.atom_rela_sec[a] >= 0 {
+        for a in queue {
+            let rsi = l.atom_rela_sec[a]
+            if rsi >= 0 {
                 let oi = l.atoms[a].object
-                total_live += s.objects[oi].image.sections[l.atom_rela_sec[a]].size / 24
+                total_live += s.objects[oi].image.sections[rsi].size / 24
+                atom_next[a] = obj_head[oi]
+                obj_head[oi] = a
             }
         }
         for ri in 0..eager_relocs.len {
@@ -1526,11 +1558,49 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
         (mut l.relocs).reset()
         (mut l.relocs).reserve(total_live)
         (mut l.object_relocs).reset()
-        var emitted_eager = List[bool]()
-        (mut emitted_eager).reserve(natoms)
-        for _ in 0..natoms { (mut emitted_eager).push(false) }
+        let has_eager_idx = l.eager_obj.len == s.objects.len + 1
+        var work_si = List[int]()
+        var work_atom = List[int]()
         for oi in 0..s.objects.len {
             (mut l.object_relocs).push(l.relocs.len)
+            (mut work_si).reset()
+            (mut work_atom).reset()
+            var cur_a = obj_head[oi]
+            obj_head[oi] = -1
+            while cur_a >= 0 {
+                let nxt = atom_next[cur_a]
+                atom_next[cur_a] = -1
+                (mut work_si).push(l.atom_rela_sec[cur_a])
+                (mut work_atom).push(cur_a)
+                cur_a = nxt
+            }
+            if has_eager_idx {
+                for ek in l.eager_obj[oi]..l.eager_obj[oi + 1] {
+                    let ea = l.eager_atom[ek]
+                    if l.atoms[ea].live {
+                        (mut work_si).push(l.eager_sec[ek])
+                        (mut work_atom).push(ea)
+                    }
+                }
+            }
+            if work_si.len == 0 { continue }
+            var wgap: int = 1
+            while wgap < work_si.len / 3 { wgap = wgap * 3 + 1 }
+            while wgap >= 1 {
+                for idx in wgap..work_si.len {
+                    let key_si = work_si[idx]
+                    let key_a = work_atom[idx]
+                    var j = idx - wgap
+                    while j >= 0 && work_si[j] > key_si {
+                        work_si[j + wgap] = work_si[j]
+                        work_atom[j + wgap] = work_atom[j]
+                        j -= wgap
+                    }
+                    work_si[j + wgap] = key_si
+                    work_atom[j + wgap] = key_a
+                }
+                wgap /= 3
+            }
             let e_lo = eager_obj_relocs[oi]
             let e_hi = eager_obj_relocs[oi + 1]
             let raw_len = if s.object_raw.len == s.objects.len then s.object_raw[oi].len else 0
@@ -1539,12 +1609,9 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
             let wlo = win_lo[oi]
             let whi = win_hi[oi]
             var wi = if wlo >= 0 then wlo else 0
-            let nsec = s.objects[oi].image.sections.len
-            for si in 1..nsec {
-                if s.objects[oi].image.sections[si].kind != 4 { continue }
-                let sinfo = s.objects[oi].image.sections[si].info
-                let a = location(l, oi, sinfo)
-                if a == 0 || !l.atoms[a].live { continue }
+            for wk in 0..work_si.len {
+                let si = work_si[wk]
+                let a = work_atom[wk]
                 if l.atom_rela_sec[a] == si {
                     let roff = s.objects[oi].image.sections[si].off
                     let rsize = s.objects[oi].image.sections[si].size
@@ -1656,11 +1723,7 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
                             if wfail.len > 0 { return Bad(wfail[0]) }
                         }
                     }
-                } else if !emitted_eager[a] &&
-                    l.atom_rela_sec[a] < 0 &&
-                    l.deferred_sec_of[a] != si &&
-                    l.deferred_sec_of[a] != -2 {
-                    emitted_eager[a] = true
+                } else {
                     for ri in e_lo..e_hi {
                         if eager_relocs[ri].atom == a { (mut l.relocs).push(eager_relocs[ri]) }
                     }
@@ -1873,6 +1936,114 @@ pub fn load_plan(mut l: Layout, s: resolve.State, skip_unreloc: bool) -> () ! {B
                             let rel = s.objects[oi].image.sections[sk_idx].off - span_off
                             let sz = s.objects[oi].image.sections[sk_idx].size
                             l.atoms[ak].data = copy raw[rel..rel + sz]
+                        }
+                    }
+                }
+                if failure.len > 0 { return Bad(failure[0]) }
+            }
+            p = q
+        }
+    }
+}
+
+/// Read the bytes of every live input section, slicing coalesced spans directly into `out_reg`
+/// without an intermediate copy inside the transient read region.
+pub fn load_plan_in(mut l: Layout, s: resolve.State, skip_unreloc: bool, out_reg: region) -> () ! {
+    Bad(str),
+} {
+    let has_reloc_info = l.has_reloc.len == l.atoms.len
+    let has_def_info = l.deferred_sec_of.len == l.atoms.len
+    if l.object_atoms.len <= 1 {
+        load_plan(mut l, s, skip_unreloc)?
+        return
+    }
+    var todo = List[int]()
+    var disk_todo = List[int]()
+    for oi in 0..l.object_atoms.len - 1 {
+        let lo = l.object_atoms[oi]
+        let hi = l.object_atoms[oi + 1]
+        (mut todo).reset()
+        for a in lo..hi {
+            if !l.atoms[a].live ||
+                l.atoms[a].kind == 8 ||
+                l.atoms[a].size == 0 ||
+                l.atoms[a].name == ".eh_frame" {
+                continue
+            }
+            if skip_unreloc && has_reloc_info && l.atoms[a].size >= 4096 && !l.has_reloc[a] {
+                continue
+            }
+            if skip_unreloc && has_def_info && l.deferred_sec_of[a] >= 0 { continue }
+            (mut todo).push(a)
+        }
+        if todo.len == 0 { continue }
+        let raw_len = if s.object_raw.len == s.objects.len then s.object_raw[oi].len else 0
+        let tail_len = if s.object_tail.len == s.objects.len then s.object_tail[oi].len else 0
+        let tail_off = if tail_len > 0 then s.object_tail_off[oi] else 0
+        (mut disk_todo).reset()
+        if raw_len > 0 || tail_len > 0 {
+            for a in todo {
+                let si = l.atoms[a].index
+                let soff = s.objects[oi].image.sections[si].off
+                let ssz = s.objects[oi].image.sections[si].size
+                if soff + ssz <= raw_len {
+                    l.atoms[a].data = s.object_raw[oi][soff..soff + ssz]
+                } else if tail_len > 0 && soff >= tail_off && soff + ssz <= tail_off + tail_len {
+                    let rel = soff - tail_off
+                    l.atoms[a].data = s.object_tail[oi][rel..rel + ssz]
+                } else {
+                    (mut disk_todo).push(a)
+                }
+            }
+        } else {
+            for a in todo { (mut disk_todo).push(a) }
+        }
+        if disk_todo.len == 0 { continue }
+        let file = copy s.objects[oi].file
+        var p: int = 0
+        while p < disk_todo.len {
+            let a0 = disk_todo[p]
+            let s0_idx = l.atoms[a0].index
+            let span_off = s.objects[oi].image.sections[s0_idx].off
+            let s0_size = s.objects[oi].image.sections[s0_idx].size
+            var span_end = span_off + s0_size
+            var q = p + 1
+            if s0_size < 65536 {
+                while q < disk_todo.len {
+                    let aq = disk_todo[q]
+                    let sq_idx = l.atoms[aq].index
+                    let sq_off = s.objects[oi].image.sections[sq_idx].off
+                    let sq_size = s.objects[oi].image.sections[sq_idx].size
+                    if sq_size >= 65536 || sq_off < span_off || sq_off > span_end + 8192 { break }
+                    let cand_end = if sq_off + sq_size > span_end {
+                        sq_off + sq_size
+                    } else {
+                        span_end
+                    }
+                    if cand_end - span_off > 114688 { break }
+                    span_end = cand_end
+                    q += 1
+                }
+            }
+            if q == p + 1 {
+                l.atoms[a0].data = in out_reg { binary.read(file, span_off, s0_size)? }
+            } else {
+                var failure = List[str]()
+                region loading {
+                    for _ in 0..1 {
+                        let raw = binary.read(
+                            file,
+                            span_off,
+                            span_end - span_off,
+                        ) else |e| match e {
+                            Bad(why) => { (mut failure).push(copy why); break },
+                        }
+                        for k in p..q {
+                            let ak = disk_todo[k]
+                            let sk_idx = l.atoms[ak].index
+                            let rel = s.objects[oi].image.sections[sk_idx].off - span_off
+                            let sz = s.objects[oi].image.sections[sk_idx].size
+                            l.atoms[ak].data = in out_reg { raw[rel..rel + sz] }
                         }
                     }
                 }
