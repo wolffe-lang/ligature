@@ -37,26 +37,24 @@ fn put4(mut bytes: List[byte], at: int, bits: u64) -> () ! {Bad(str)} {
     if bytes.len < 4 || at < 0 || at > bytes.len - 4 {
         return Bad("patch outside output section")
     }
-    let o = at as wrapping[int]
-    bytes[o as int] = (bits & 255) as int as byte
-    bytes[(o + 1) as int] = (bits >> 8 & 255) as int as byte
-    bytes[(o + 2) as int] = (bits >> 16 & 255) as int as byte
-    bytes[(o + 3) as int] = (bits >> 24 & 255) as int as byte
+    bytes[at] = (bits & 255) as int as byte
+    bytes[at + 1] = (bits >> 8 & 255) as int as byte
+    bytes[at + 2] = (bits >> 16 & 255) as int as byte
+    bytes[at + 3] = (bits >> 24 & 255) as int as byte
 }
 
 fn put8(mut bytes: List[byte], at: int, bits: u64) -> () ! {Bad(str)} {
     if bytes.len < 8 || at < 0 || at > bytes.len - 8 {
         return Bad("patch outside output section")
     }
-    let o = at as wrapping[int]
-    bytes[o as int] = (bits & 255) as int as byte
-    bytes[(o + 1) as int] = (bits >> 8 & 255) as int as byte
-    bytes[(o + 2) as int] = (bits >> 16 & 255) as int as byte
-    bytes[(o + 3) as int] = (bits >> 24 & 255) as int as byte
-    bytes[(o + 4) as int] = (bits >> 32 & 255) as int as byte
-    bytes[(o + 5) as int] = (bits >> 40 & 255) as int as byte
-    bytes[(o + 6) as int] = (bits >> 48 & 255) as int as byte
-    bytes[(o + 7) as int] = (bits >> 56 & 255) as int as byte
+    bytes[at] = (bits & 255) as int as byte
+    bytes[at + 1] = (bits >> 8 & 255) as int as byte
+    bytes[at + 2] = (bits >> 16 & 255) as int as byte
+    bytes[at + 3] = (bits >> 24 & 255) as int as byte
+    bytes[at + 4] = (bits >> 32 & 255) as int as byte
+    bytes[at + 5] = (bits >> 40 & 255) as int as byte
+    bytes[at + 6] = (bits >> 48 & 255) as int as byte
+    bytes[at + 7] = (bits >> 56 & 255) as int as byte
 }
 
 /// Fast non-provenance relocation of object oi using a precomputed symbol-address cache.
@@ -84,7 +82,7 @@ pub fn object_fast(
         let k = l.relocs[ri].kind
         if k == 19 || k == 20 {
             if l.atoms[l.relocs[ri].atom].live { has_tls_pair = true; has_relax = true }
-        } else if k == 9 || k == 22 || k == 42 {
+        } else if k == 22 || k == 42 {
             if l.atoms[l.relocs[ri].atom].live { has_relax = true }
         }
     }
@@ -95,7 +93,7 @@ pub fn object_fast(
         for _ in 0..count { (mut orig_idx).push(-1) }
         for ri in lo..hi {
             let k = l.relocs[ri].kind
-            if k != 9 && k != 19 && k != 20 && k != 22 && k != 42 { continue }
+            if k != 19 && k != 20 && k != 22 && k != 42 { continue }
             let a = l.relocs[ri].atom
             if l.atoms[a].live && a >= first && a < first + count && orig_idx[a - first] < 0 {
                 orig_idx[a - first] = original.len
@@ -111,7 +109,12 @@ pub fn object_fast(
         for _ in lo..hi { (mut skipped).push(false) }
     }
     let tls_end = layout.align(l.tls_size, l.tls_align)
-    let has_cache = cache.addrs.len == s.symbols.len
+    let nsyms = s.symbols.len
+    let has_cache = cache.addrs.len == nsyms
+    let has_winners = s.winners.len == nsyms
+    let has_got_slot = l.got_slot.len == nsyms * 2
+    var got_base_ready = false
+    var got_base: u64 = 0
     for ri in lo..hi {
         let atom = l.relocs[ri].atom
         if !l.atoms[atom].live { continue }
@@ -125,7 +128,8 @@ pub fn object_fast(
         let radd = l.relocs[ri].addend
         let out = l.atoms[atom].output
         let place = vadd_fast(l.outputs[out].address, l.atoms[atom].offset + roff)?
-        let tombstone = l.atoms[atom].flags & 2 == 0 || l.atoms[atom].name == ".eh_frame"
+        let tombstone = l.atoms[atom].flags & 2 == 0 ||
+            l.atoms[atom].name.len == 9 && l.atoms[atom].name == ".eh_frame"
         let fullvalue = if has_cache &&
             (cache.flags[rsym] == 0 as byte || tombstone && cache.flags[rsym] == 1 as byte) {
             cache.addrs[rsym]
@@ -157,13 +161,43 @@ pub fn object_fast(
             put4(mut l.atoms[atom].data, roff, bits_i64(sa))?
             continue
         }
+        if rkind == 9 {
+            let symbol = if has_winners then s.winners[rsym] else layout.target(s, rsym)?
+            let off = if has_got_slot {
+                let g = l.got_slot[symbol * 2]
+                if g < 0 { return Bad("missing GOT slot at {site(l, s, ri)}") }
+                g
+            } else {
+                l.got["{symbol}:false"] else { return Bad("missing GOT slot at {site(l, s, ri)}") }
+            }
+            if !got_base_ready {
+                got_base = l.synthetics["_GLOBAL_OFFSET_TABLE_"] else {
+                    return Bad("missing GOT base")
+                }
+                got_base_ready = true
+            }
+            let v = relative64(vadd_fast(got_base, off)?, radd, place)?
+            if v < -2147483648 || v > 2147483647 {
+                return Bad(
+                    "relocation overflow at {site(l, s, ri)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
+                )
+            }
+            put4(mut l.atoms[atom].data, roff, bits_i64(v))?
+            continue
+        }
         if rkind == 21 || rkind == 23 {
             let sa = signed_u64(absolute64(fullvalue, radd)?)
             let tp = rkind == 23 || l.atoms[atom].flags & 4 != 0
-            number(mut l, atom, roff, 4, sa - (if tp then tls_end else 0), true, s, ri)?
+            let v = sa - (if tp then tls_end else 0)
+            if v < -2147483648 || v > 2147483647 {
+                return Bad(
+                    "relocation overflow at {site(l, s, ri)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
+                )
+            }
+            put4(mut l.atoms[atom].data, roff, bits_i64(v))?
             continue
         }
-        let symbol = layout.target(s, rsym)?
+        let symbol = if has_winners then s.winners[rsym] else layout.target(s, rsym)?
         let value = signed_u64(fullvalue)
         let k = orig_idx[atom - first]
         if rkind == 19 || rkind == 20 {
@@ -215,7 +249,7 @@ pub fn object_fast(
             } else {
                 bytes(mut l, atom, begin, [102, 102, 102, 100, 72, 139, 4, 37, 0, 0, 0, 0])?
             }
-        } else if rkind == 9 || rkind == 42 || rkind == 22 {
+        } else if rkind == 42 || rkind == 22 {
             let rex = if roff >= 3 then original[k][roff - 3] as int else 0
             let opcode = if roff >= 2 then original[k][roff - 2] as int else 0
             let modrm = if roff >= 1 then original[k][roff - 1] as int else 0
@@ -226,7 +260,13 @@ pub fn object_fast(
                 radd == -4 &&
                 reachable32(fullvalue, radd, place) {
                 l.atoms[atom].data[roff - 2] = 141 as byte
-                number(mut l, atom, roff, 4, relative64(fullvalue, radd, place)?, true, s, ri)?
+                let v = relative64(fullvalue, radd, place)?
+                if v < -2147483648 || v > 2147483647 {
+                    return Bad(
+                        "relocation overflow at {site(l, s, ri)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
+                    )
+                }
+                put4(mut l.atoms[atom].data, roff, bits_i64(v))?
             } else if rkind == 22 &&
                 (rex == 72 || rex == 76) &&
                 opcode == 139 &&
@@ -235,24 +275,36 @@ pub fn object_fast(
                 l.atoms[atom].data[roff - 3] = (72 | (rex & 4) >> 2) as byte
                 l.atoms[atom].data[roff - 2] = 199 as byte
                 l.atoms[atom].data[roff - 1] = (192 | modrm >> 3 & 7) as byte
-                number(mut l, atom, roff, 4, value - tls_end, true, s, ri)?
+                let v = value - tls_end
+                if v < -2147483648 || v > 2147483647 {
+                    return Bad(
+                        "relocation overflow at {site(l, s, ri)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
+                    )
+                }
+                put4(mut l.atoms[atom].data, roff, bits_i64(v))?
             } else {
-                let off = l.got["{symbol}:{rkind == 22}"] else {
-                    return Bad("missing GOT slot at {site(l, s, ri)}")
+                let off = if has_got_slot {
+                    let g = l.got_slot[symbol * 2 + (if rkind == 22 then 1 else 0)]
+                    if g < 0 { return Bad("missing GOT slot at {site(l, s, ri)}") }
+                    g
+                } else {
+                    l.got["{symbol}:{rkind == 22}"] else {
+                        return Bad("missing GOT slot at {site(l, s, ri)}")
+                    }
                 }
-                let base = l.synthetics["_GLOBAL_OFFSET_TABLE_"] else {
-                    return Bad("missing GOT base")
+                if !got_base_ready {
+                    got_base = l.synthetics["_GLOBAL_OFFSET_TABLE_"] else {
+                        return Bad("missing GOT base")
+                    }
+                    got_base_ready = true
                 }
-                number(
-                    mut l,
-                    atom,
-                    roff,
-                    4,
-                    relative64(layout.vadd(base, off)?, radd, place)?,
-                    true,
-                    s,
-                    ri,
-                )?
+                let v = relative64(vadd_fast(got_base, off)?, radd, place)?
+                if v < -2147483648 || v > 2147483647 {
+                    return Bad(
+                        "relocation overflow at {site(l, s, ri)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
+                    )
+                }
+                put4(mut l.atoms[atom].data, roff, bits_i64(v))?
             }
         }
     }

@@ -62,6 +62,7 @@ pub struct Layout {
     got_data: List[byte],
     outputs: List[Output],
     got: Map[str, int],
+    got_slot: List[int],
     got_symbols: List[int],
     got_tls: List[bool],
     common: Map[int, int],
@@ -284,6 +285,7 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
         got_data: List[byte](),
         outputs: List[Output](),
         got: Map[str, int](),
+        got_slot: List[int](),
         got_symbols: List[int](),
         got_tls: List[bool](),
         common: Map[int, int](),
@@ -888,36 +890,60 @@ fn filled(n: int, v: int) -> List[int] {
     out
 }
 
+fn fde_record_hint(a: Atom, at: int, hint: int) -> (int, int) ! {Bad(str)} {
+    let n = a.records.len
+    if hint >= 0 && hint < n && a.records[hint] <= at {
+        var rec = hint
+        while rec + 1 < n && a.records[rec + 1] <= at { rec += 1 }
+        let off = a.records[rec]
+        let length = u32_le(a.data, off) as int
+        if at >= off + length + 4 { return Bad(".eh_frame relocation outside record") }
+        if u32_le(a.data, off + 4) == 0 { return (rec, 0) }
+        return (rec, off + 8)
+    }
+    fde_record(a, at)
+}
+
 // The least set of live atoms collect's passes reach, by a worklist: every live atom is visited
 // once; its relocations (if allocated) mark their targets live, an .eh_frame relocation inside an
 // FDE waits until the FDE's function is live, and a live member of an ELF group makes the whole
 // group live. Each step only adds atoms, so the set is the passes' fixed point.
 fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
-    var fde_base = List[int]()
-    var fde_target = List[int]()
-    collect_fdes(l, s, mut fde_base, mut fde_target)?
-    // Each allocated atom's relocations, in order, as a compact chain (non-allocated relocs
-    // never mark targets live, so skip them here).
-    var head = filled(l.atoms.len, -1)
-    var tail = filled(l.atoms.len, -1)
-    var alloc_ri = List[int]()
-    var alloc_next = List[int]()
-    (mut alloc_ri).reserve(l.relocs.len)
-    (mut alloc_next).reserve(l.relocs.len)
+    let natoms = l.atoms.len
+    let nsyms = s.symbols.len
+    let has_winners = s.winners.len == nsyms
+    // Most atoms have one contiguous slice of relocations in `l.relocs`; only rare multi-RELA
+    // atoms spill into `extra_head`/`extra_ri`/`extra_next`.
+    var rel_lo = filled(natoms, -1)
+    var rel_hi = filled(natoms, 0)
+    var extra_head = List[int]()
+    var extra_ri = List[int]()
+    var extra_next = List[int]()
+    var has_extra = false
     for ri in 0..l.relocs.len {
         let a = l.relocs[ri].atom
-        if l.atoms[a].flags & 2 == 0 { continue }
-        let slot = alloc_ri.len
-        (mut alloc_ri).push(ri)
-        (mut alloc_next).push(-1)
-        if head[a] < 0 { head[a] = slot } else { alloc_next[tail[a]] = slot }
-        tail[a] = slot
+        if rel_lo[a] < 0 {
+            rel_lo[a] = ri
+            rel_hi[a] = ri + 1
+        } else if rel_hi[a] == ri {
+            rel_hi[a] = ri + 1
+        } else {
+            if !has_extra {
+                extra_head = filled(natoms, -1)
+                has_extra = true
+            }
+            let slot = extra_ri.len
+            (mut extra_ri).push(ri)
+            (mut extra_next).push(extra_head[a])
+            extra_head[a] = slot
+        }
     }
     // Each atom's groups: (group, next) pairs chained per atom; each group's member atoms.
     var group_members = List[List[int]]()
-    var member_head = filled(l.atoms.len, -1)
+    var member_head = List[int]()
     var member_group = List[int]()
     var member_next = List[int]()
+    var has_any_group = false
     let has_group_hint = s.has_group.len == s.objects.len
     for oi in 0..s.objects.len {
         if has_group_hint && !s.has_group[oi] { continue }
@@ -925,6 +951,10 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
             s.object_raw[oi].len == s.objects[oi].file.size
         for sec in s.objects[oi].image.sections {
             if sec.kind != 17 { continue }
+            if !has_any_group {
+                member_head = filled(natoms, -1)
+                has_any_group = true
+            }
             let raw = if has_raw {
                 s.object_raw[oi][sec.off..sec.off + sec.size]
             } else {
@@ -944,41 +974,96 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
         }
     }
     // Relocations waiting on an FDE's function atom, chained per atom.
-    var waiting_head = filled(l.atoms.len, -1)
+    var waiting_head = filled(natoms, -1)
     var waiting_ri = List[int]()
     var waiting_next = List[int]()
     var queue = List[int]()
-    (mut queue).reserve(l.atoms.len)
-    for a in 1..l.atoms.len { if l.atoms[a].live { (mut queue).push(a) } }
+    (mut queue).reserve(natoms)
+    for a in 1..natoms { if l.atoms[a].live { (mut queue).push(a) } }
     var q: int = 0
     while q < queue.len {
         let a = queue[q]
         q += 1
-        var m = member_head[a]
-        while m >= 0 {
-            for b in group_members[member_group[m]] {
-                if !l.atoms[b].live { l.atoms[b].live = true; (mut queue).push(b) }
+        if has_any_group {
+            var m = member_head[a]
+            while m >= 0 {
+                for b in group_members[member_group[m]] {
+                    if !l.atoms[b].live { l.atoms[b].live = true; (mut queue).push(b) }
+                }
+                m = member_next[m]
             }
-            m = member_next[m]
         }
         var w = waiting_head[a]
         while w >= 0 {
-            let t = atom_for(l, s, target(s, l.relocs[waiting_ri[w]].symbol)?)
-            if t != 0 && !l.atoms[t].live { l.atoms[t].live = true; (mut queue).push(t) }
+            let rsym = l.relocs[waiting_ri[w]].symbol
+            let wid = if has_winners then s.winners[rsym] else target(s, rsym)?
+            let wsec = s.symbols[wid].section
+            if wsec > 0 {
+                let wobj = s.symbols[wid].object
+                if wsec < l.locations[wobj].len {
+                    let t = l.locations[wobj][wsec]
+                    if t != 0 && !l.atoms[t].live { l.atoms[t].live = true; (mut queue).push(t) }
+                }
+            }
             w = waiting_next[w]
         }
-        if l.atoms[a].flags & 2 == 0 { continue }
-        let frames = p.gc && l.atoms[a].name.len == 9 && l.atoms[a].name == ".eh_frame"
-        var slot = head[a]
-        while slot >= 0 {
-            let current = alloc_ri[slot]
-            slot = alloc_next[slot]
-            if frames {
-                let (rec, start) = fde_record(l.atoms[a], l.relocs[current].offset)?
-                if start != 0 {
-                    let id = fde_target[fde_base[a] + rec]
+        let rlo = rel_lo[a]
+        if rlo < 0 { continue }
+        let rhi = rel_hi[a]
+        let is_eh = l.atoms[a].name.len == 9 && l.atoms[a].name == ".eh_frame"
+        if is_eh {
+            // Validate every .eh_frame relocation once and collect per-record FDE targets in a
+            // single linear-cursor pass before marking CIE/live-FDE targets.
+            let nrecs = l.atoms[a].records.len
+            var fde_target = filled(nrecs, -1)
+            var eh_ris = List[int]()
+            var eh_recs = List[int]()
+            var eh_fde = List[bool]()
+            (mut eh_ris).reserve(rhi - rlo)
+            (mut eh_recs).reserve(rhi - rlo)
+            (mut eh_fde).reserve(rhi - rlo)
+            var cur_rec: int = 0
+            for ri in rlo..rhi {
+                let off = l.relocs[ri].offset
+                let (rec, start) = fde_record_hint(l.atoms[a], off, cur_rec)?
+                cur_rec = rec
+                if start != 0 && start == off {
+                    let rsym = l.relocs[ri].symbol
+                    fde_target[rec] = if has_winners then s.winners[rsym] else target(s, rsym)?
+                }
+                (mut eh_ris).push(ri)
+                (mut eh_recs).push(rec)
+                (mut eh_fde).push(start != 0)
+            }
+            if has_extra {
+                var slot = extra_head[a]
+                while slot >= 0 {
+                    let ri = extra_ri[slot]
+                    slot = extra_next[slot]
+                    let off = l.relocs[ri].offset
+                    let (rec, start) = fde_record_hint(l.atoms[a], off, cur_rec)?
+                    cur_rec = rec
+                    if start != 0 && start == off {
+                        let rsym = l.relocs[ri].symbol
+                        fde_target[rec] = if has_winners then s.winners[rsym] else target(s, rsym)?
+                    }
+                    (mut eh_ris).push(ri)
+                    (mut eh_recs).push(rec)
+                    (mut eh_fde).push(start != 0)
+                }
+            }
+            if l.atoms[a].flags & 2 == 0 { continue }
+            for idx in 0..eh_ris.len {
+                let current = eh_ris[idx]
+                if p.gc && eh_fde[idx] {
+                    let id = fde_target[eh_recs[idx]]
                     if id < 0 { continue }
-                    let f = atom_for(l, s, id)
+                    let fsec = s.symbols[id].section
+                    let f = if fsec > 0 && fsec < l.locations[s.symbols[id].object].len {
+                        l.locations[s.symbols[id].object][fsec]
+                    } else {
+                        0
+                    }
                     if f == 0 { continue }
                     if !l.atoms[f].live {
                         (mut waiting_ri).push(current)
@@ -987,9 +1072,54 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
                         continue
                     }
                 }
+                let rsym = l.relocs[current].symbol
+                let wid = if has_winners then s.winners[rsym] else target(s, rsym)?
+                let wsec = s.symbols[wid].section
+                if wsec > 0 {
+                    let wobj = s.symbols[wid].object
+                    if wsec < l.locations[wobj].len {
+                        let t = l.locations[wobj][wsec]
+                        if t != 0 && !l.atoms[t].live {
+                            l.atoms[t].live = true
+                            (mut queue).push(t)
+                        }
+                    }
+                }
             }
-            let t = atom_for(l, s, target(s, l.relocs[current].symbol)?)
-            if t != 0 && !l.atoms[t].live { l.atoms[t].live = true; (mut queue).push(t) }
+            continue
+        }
+        if l.atoms[a].flags & 2 == 0 { continue }
+        for current in rlo..rhi {
+            let rsym = l.relocs[current].symbol
+            let wid = if has_winners then s.winners[rsym] else target(s, rsym)?
+            let wsec = s.symbols[wid].section
+            if wsec > 0 {
+                let wobj = s.symbols[wid].object
+                if wsec < l.locations[wobj].len {
+                    let t = l.locations[wobj][wsec]
+                    if t != 0 && !l.atoms[t].live { l.atoms[t].live = true; (mut queue).push(t) }
+                }
+            }
+        }
+        if has_extra {
+            var slot = extra_head[a]
+            while slot >= 0 {
+                let current = extra_ri[slot]
+                slot = extra_next[slot]
+                let rsym = l.relocs[current].symbol
+                let wid = if has_winners then s.winners[rsym] else target(s, rsym)?
+                let wsec = s.symbols[wid].section
+                if wsec > 0 {
+                    let wobj = s.symbols[wid].object
+                    if wsec < l.locations[wobj].len {
+                        let t = l.locations[wobj][wsec]
+                        if t != 0 && !l.atoms[t].live {
+                            l.atoms[t].live = true
+                            (mut queue).push(t)
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1063,41 +1193,6 @@ fn by_name(l: Layout, xs: List[int]) -> List[int] {
     src
 }
 
-// `.text.wolf` just before `.text` and `.wolf.cold` just after it, as wolf's scripts' INSERT
-// BEFORE and INSERT AFTER say; every other output keeps its place.
-fn insert_placed(mut l: Layout) -> () ! {Bad(str)} {
-    var rest = List[Output]()
-    var hot = List[Output]()
-    var cold = List[Output]()
-    for j in 0..l.outputs.len {
-        let o = copy l.outputs[j]
-        if j > 0 && l.hot && o.name == ".text.wolf" {
-            (mut hot).push(o)
-        } else if j > 0 && l.page != 0 && o.name == ".wolf.cold" {
-            (mut cold).push(o)
-        } else {
-            (mut rest).push(o)
-        }
-    }
-    if hot.len + cold.len == 0 { return }
-    var out = List[Output]()
-    var placed = false
-    for o in rest {
-        if !placed && o.name == ".text" && o.flags & 4 != 0 {
-            for h in hot { (mut out).push(copy h) }
-            (mut out).push(copy o)
-            for c in cold { (mut out).push(copy c) }
-            placed = true
-        } else {
-            (mut out).push(copy o)
-        }
-    }
-    if !placed {
-        return Bad("wolf's placement scripts insert beside .text, and this link has no .text")
-    }
-    l.outputs = out
-}
-
 fn find_output(
     l: Layout,
     by_name: nameidx.Names,
@@ -1113,18 +1208,6 @@ fn find_output(
         j = next[j]
     }
     -1
-}
-
-// Give live atom i its offset in its output section using the name-indexed output table.
-fn assign_indexed(mut l: Layout, i: int, name: str, by_name: nameidx.Names, next: List[int]) {
-    let flags = l.atoms[i].flags & 18446744071559970111
-    let j = find_output(l, by_name, next, name, nameidx.hash_key(name), flags, l.atoms[i].kind)
-    if j <= 0 { return }
-    let offset = align(l.outputs[j].size, l.atoms[i].align)
-    l.atoms[i].output = j
-    l.atoms[i].offset = offset
-    l.outputs[j].size = offset + l.atoms[i].size
-    if l.atoms[i].align > l.outputs[j].align { l.outputs[j].align = l.atoms[i].align }
 }
 
 /// Read the bytes of every live input section, coalescing nearby sections per object into
@@ -1269,29 +1352,75 @@ fn rank(o: Output) -> int {
 pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
     if l.page == 0 {
         for i in 1..l.atoms.len {
-            if l.atoms[i].name.starts_with(".wolf.cold.") {
-                return Bad(
-                    "{l.atoms[i].name}: a cold section needs wolf's cold placement script (-T cold.ld)",
-                )
+            let an = l.atoms[i].name
+            if an.len > 11 && an.bytes()[1] == 119 as byte && an.starts_with(".wolf.cold.") {
+                return Bad("{an}: a cold section needs wolf's cold placement script (-T cold.ld)")
             }
         }
     }
-    // Discover names, then a stable insertion sort keeps equal-rank input order.
+    // Discover output sections in one pass, stashing each live atom's discovery index in
+    // `l.atoms[i].output` so assignment after sorting needs no second merge/hash pass.
     var disc_by_name = nameidx.names()
     var disc_next: List[int] = [-1]
+    var idx_text: int = -1
+    var idx_rodata: int = -1
+    var idx_data: int = -1
+    var idx_bss: int = -1
+    var idx_eh: int = -1
     for i in 1..l.atoms.len {
         if !l.atoms[i].live { continue }
-        let name = merged_in(l, l.atoms[i].name)
+        let raw_name = l.atoms[i].name
         let flags = l.atoms[i].flags & 18446744071559970111 // strip GROUP, EXCLUDE, INFO_LINK, LINK_ORDER
         let kind = l.atoms[i].kind
+        if kind == 1 {
+            if flags == 6 && raw_name.len == 5 && raw_name == ".text" && idx_text > 0 {
+                l.atoms[i].output = idx_text
+                continue
+            }
+            if flags == 2 && raw_name.len == 7 && raw_name == ".rodata" && idx_rodata > 0 {
+                l.atoms[i].output = idx_rodata
+                continue
+            }
+            if flags == 3 && raw_name.len == 5 && raw_name == ".data" && idx_data > 0 {
+                l.atoms[i].output = idx_data
+                continue
+            }
+            if flags == 2 && raw_name.len == 9 && raw_name == ".eh_frame" && idx_eh > 0 {
+                l.atoms[i].output = idx_eh
+                continue
+            }
+        } else if kind == 8 &&
+            flags == 3 &&
+            raw_name.len == 4 &&
+            raw_name == ".bss" &&
+            idx_bss > 0 {
+            l.atoms[i].output = idx_bss
+            continue
+        }
+        let name = merged_in(l, raw_name)
         let h = nameidx.hash_key(name)
-        if find_output(l, disc_by_name, disc_next, name, h, flags, kind) < 0 {
-            let idx = l.outputs.len
+        var idx = find_output(l, disc_by_name, disc_next, name, h, flags, kind)
+        if idx < 0 {
+            idx = l.outputs.len
             (mut l.outputs).push(output(name, kind, flags, l.atoms[i].align))
             let prev = nameidx.lookup_hashed(disc_by_name, name, h)
             (mut disc_next).push(prev)
             nameidx.set_hashed(mut disc_by_name, name, h, idx)
         }
+        if kind == 1 {
+            if flags == 6 && name == ".text" {
+                idx_text = idx
+            } else if flags == 2 && name == ".rodata" {
+                idx_rodata = idx
+            } else if flags == 3 && name == ".data" {
+                idx_data = idx
+            } else if flags == 2 && name == ".eh_frame" {
+                idx_eh = idx
+            }
+        } else if kind == 8 && flags == 3 && name == ".bss" {
+            idx_bss = idx
+        }
+        l.atoms[i].output = idx
     }
     // The linker's own string opens .comment, as other linkers' do; input .comment sections
     // follow it. Without inputs of its own, .comment holds just that string.
@@ -1318,44 +1447,121 @@ pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
         for o in l.outputs { if o.name == ".bss" && o.kind == 8 && o.flags == 3 { found = true } }
         if !found { (mut l.outputs).push(output(".bss", 8, 3, 1)) }
     }
-    for i in 2..l.outputs.len {
+    // Sort output indices by rank without copying Output structs during swaps.
+    let nout = l.outputs.len
+    var ranks = List[int]()
+    var order = List[int]()
+    (mut ranks).reserve(nout)
+    (mut order).reserve(nout)
+    for j in 0..nout {
+        (mut ranks).push(rank(l.outputs[j]))
+        (mut order).push(j)
+    }
+    for i in 2..nout {
+        let key_idx = order[i]
+        let key_rank = ranks[key_idx]
         var j = i
-        while j > 1 && rank(l.outputs[j]) < rank(l.outputs[j - 1]) {
-            let tmp = copy l.outputs[j - 1]
-            l.outputs[j - 1] = copy l.outputs[j]
-            l.outputs[j] = tmp
+        while j > 1 && key_rank < ranks[order[j - 1]] {
+            order[j] = order[j - 1]
             j -= 1
+        }
+        order[j] = key_idx
+    }
+    if l.hot || l.page != 0 {
+        var rest = List[int]()
+        var hot_ord = List[int]()
+        var cold_ord = List[int]()
+        for pos in 0..nout {
+            let oj = order[pos]
+            if pos > 0 && l.hot && l.outputs[oj].name == ".text.wolf" {
+                (mut hot_ord).push(oj)
+            } else if pos > 0 && l.page != 0 && l.outputs[oj].name == ".wolf.cold" {
+                (mut cold_ord).push(oj)
+            } else {
+                (mut rest).push(oj)
+            }
+        }
+        if hot_ord.len + cold_ord.len > 0 {
+            var placed_ord = List[int]()
+            (mut placed_ord).reserve(nout)
+            var placed = false
+            for oj in rest {
+                if !placed && l.outputs[oj].name == ".text" && l.outputs[oj].flags & 4 != 0 {
+                    for h in hot_ord { (mut placed_ord).push(h) }
+                    (mut placed_ord).push(oj)
+                    for c in cold_ord { (mut placed_ord).push(c) }
+                    placed = true
+                } else {
+                    (mut placed_ord).push(oj)
+                }
+            }
+            if !placed {
+                return Bad(
+                    "wolf's placement scripts insert beside .text, and this link has no .text",
+                )
+            }
+            order = placed_ord
         }
     }
-    insert_placed(mut l)?
+    var old_to_new = filled(nout, 0)
+    var sorted_outputs = List[Output]()
+    (mut sorted_outputs).reserve(nout)
+    for nj in 0..nout {
+        let oj = order[nj]
+        old_to_new[oj] = nj
+        (mut sorted_outputs).push(copy l.outputs[oj])
+    }
+    l.outputs = sorted_outputs
     // Input order, except wolf's keyed sections, which follow in name order.
-    region assigning {
-        var out_by_name = nameidx.names()
-        nameidx.reserve_for(mut out_by_name, l.outputs.len)
-        var out_next = filled(l.outputs.len, -1)
-        var j = l.outputs.len - 1
-        while j >= 1 {
-            let oname = l.outputs[j].name
-            let h = nameidx.hash_key(oname)
-            out_next[j] = nameidx.lookup_hashed(out_by_name, oname, h)
-            nameidx.set_hashed(mut out_by_name, oname, h, j)
-            j -= 1
+    if !l.hot && l.page == 0 {
+        for i in 1..l.atoms.len {
+            if !l.atoms[i].live { continue }
+            let j = old_to_new[l.atoms[i].output]
+            let a_align = l.atoms[i].align
+            let offset = align(l.outputs[j].size, a_align)
+            l.atoms[i].output = j
+            l.atoms[i].offset = offset
+            l.outputs[j].size = offset + l.atoms[i].size
+            if a_align > l.outputs[j].align { l.outputs[j].align = a_align }
         }
+    } else {
         var hot = List[int]()
         var cold = List[int]()
         for i in 1..l.atoms.len {
             if !l.atoms[i].live { continue }
-            let name = merged_in(l, l.atoms[i].name)
-            if name == ".text.wolf" && l.atoms[i].name != ".text.wolf" {
+            let an = l.atoms[i].name
+            if l.hot && an.starts_with(".text.wolf.") {
                 (mut hot).push(i)
-            } else if name == ".wolf.cold" && l.atoms[i].name != ".wolf.cold" {
+            } else if l.page != 0 && an.starts_with(".wolf.cold.") {
                 (mut cold).push(i)
             } else {
-                assign_indexed(mut l, i, name, out_by_name, out_next)
+                let j = old_to_new[l.atoms[i].output]
+                let a_align = l.atoms[i].align
+                let offset = align(l.outputs[j].size, a_align)
+                l.atoms[i].output = j
+                l.atoms[i].offset = offset
+                l.outputs[j].size = offset + l.atoms[i].size
+                if a_align > l.outputs[j].align { l.outputs[j].align = a_align }
             }
         }
-        for i in by_name(l, hot) { assign_indexed(mut l, i, ".text.wolf", out_by_name, out_next) }
-        for i in by_name(l, cold) { assign_indexed(mut l, i, ".wolf.cold", out_by_name, out_next) }
+        for i in by_name(l, hot) {
+            let j = old_to_new[l.atoms[i].output]
+            let a_align = l.atoms[i].align
+            let offset = align(l.outputs[j].size, a_align)
+            l.atoms[i].output = j
+            l.atoms[i].offset = offset
+            l.outputs[j].size = offset + l.atoms[i].size
+            if a_align > l.outputs[j].align { l.outputs[j].align = a_align }
+        }
+        for i in by_name(l, cold) {
+            let j = old_to_new[l.atoms[i].output]
+            let a_align = l.atoms[i].align
+            let offset = align(l.outputs[j].size, a_align)
+            l.atoms[i].output = j
+            l.atoms[i].offset = offset
+            l.outputs[j].size = offset + l.atoms[i].size
+            if a_align > l.outputs[j].align { l.outputs[j].align = a_align }
+        }
     }
     if l.page != 0 {
         for j in 1..l.outputs.len {
@@ -1382,20 +1588,27 @@ pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
             }
         }
     }
+    let nsyms = s.symbols.len
+    let has_winners = s.winners.len == nsyms
+    var got_slot = List[int]()
     for ri in 0..l.relocs.len {
         let k = l.relocs[ri].kind
         if k != 9 && k != 42 && k != 22 && k != 311 && k != 312 { continue }
         if !l.atoms[l.relocs[ri].atom].live { continue }
-        let id = target(s, l.relocs[ri].symbol)?
+        let rsym = l.relocs[ri].symbol
+        let id = if has_winners then s.winners[rsym] else target(s, rsym)?
         let tls = k == 22
-        let key = "{id}:{tls}"
-        let _old = l.got[key] else {
-            l.got[key] = l.got_symbols.len * 8
+        if got_slot.len == 0 { got_slot = filled(nsyms * 2, -1) }
+        let gidx = id * 2 + (if tls then 1 else 0)
+        if got_slot[gidx] < 0 {
+            let off = l.got_symbols.len * 8
+            got_slot[gidx] = off
+            l.got["{id}:{tls}"] = off
             (mut l.got_symbols).push(id)
             (mut l.got_tls).push(tls)
-            continue
         }
     }
+    l.got_slot = got_slot
     for j in 1..l.outputs.len {
         if l.outputs[j].name == ".got" {
             l.outputs[j].size = l.got_symbols.len * 8
