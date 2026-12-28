@@ -138,12 +138,13 @@ fn push_ar_hdr(mut out: List[byte], name: str, size: int) {
 // carry valid member header offsets while entry 20 reads ASCII string bytes as an invalid offset,
 // and the shifted string table runs out at i = 1 < 20 -> must report
 // "string offset outside ELF table" rather than "archive index target is not a member".
-fn build_count_corrupt_archive(
+fn write_count_corrupt_archive(
+    path: str,
     claimed_n: int,
     last_name_len: int,
     drop_last_nul: bool,
     corrupt_first_off: bool,
-) -> List[byte] {
+) -> () ! {Bad(str)} {
     let member_obj = build_ret_obj("used_fn")
     let real_n: int = 20
     let short_bytes: int = (real_n - 1) * 4
@@ -152,34 +153,37 @@ fn build_count_corrupt_archive(
     let idx_padded = idx_size + idx_size % 2
     let m0_off = 8 + 60 + idx_padded
 
-    var idx = List[byte]()
-    (mut idx).reserve(idx_size)
-    push_be32(mut idx, claimed_n)
+    var head = List[byte]()
+    push_bytes(mut head, "!<arch>\n")
+    push_ar_hdr(mut head, "/", idx_size)
+    push_be32(mut head, claimed_n)
     for i in 0..real_n {
         let off = if corrupt_first_off && i == real_n - 1 then m0_off + 1 else m0_off
-        push_be32(mut idx, off)
+        push_be32(mut head, off)
     }
     for i in 0..real_n - 1 {
         let d0 = (48 + i / 10) as byte
         let d1 = (48 + i % 10) as byte
-        (mut idx).push(115 as byte)
-        (mut idx).push(d0)
-        (mut idx).push(d1)
-        (mut idx).push(0 as byte)
+        (mut head).push(115 as byte)
+        (mut head).push(d0)
+        (mut head).push(d1)
+        (mut head).push(0 as byte)
     }
-    for _ in 0..last_name_len { (mut idx).push(120 as byte) }
-    if !drop_last_nul { (mut idx).push(0 as byte) }
 
-    var out = List[byte]()
-    (mut out).reserve(m0_off + 60 + member_obj.len + 2)
-    push_bytes(mut out, "!<arch>\n")
-    push_ar_hdr(mut out, "/", idx.len)
-    for b in idx { (mut out).push(b) }
-    if idx.len % 2 != 0 { (mut out).push(10 as byte) }
-    push_ar_hdr(mut out, "used.o/", member_obj.len)
-    for b in member_obj { (mut out).push(b) }
-    if member_obj.len % 2 != 0 { (mut out).push(10 as byte) }
-    out
+    var tail = List[byte]()
+    if !drop_last_nul { (mut tail).push(0 as byte) }
+    if idx_size % 2 != 0 { (mut tail).push(10 as byte) }
+    push_ar_hdr(mut tail, "used.o/", member_obj.len)
+    for b in member_obj { (mut tail).push(b) }
+    if member_obj.len % 2 != 0 { (mut tail).push(10 as byte) }
+
+    let fd = fs_create(path) else |_| { return Bad("cannot create archive fixture") }
+    defer fs_close(fd) else |_| {}
+    fs_write_chunk(fd, head) else |_| { return Bad("cannot write archive head") }
+    fs_write_chunk(fd, "x".repeat(last_name_len).bytes()) else |_| {
+        return Bad("cannot write archive long name")
+    }
+    fs_write_chunk(fd, tail) else |_| { return Bad("cannot write archive tail") }
 }
 
 fn check_refusal(obj_path: str, ar_path: str, out_path: str, want: str) -> () ! {Bad(str)} {
@@ -231,35 +235,25 @@ fn witness() -> () ! {Bad(str)} {
 
     // 1. Small index (<= 112 KiB) with count corrupted upwards (20 -> 40): strings exhaust at
     //    i = 1 before the first invalid offset at i = 20 -> must say "string offset outside ELF table".
-    fs_write_bytes(small_ar, build_count_corrupt_archive(40, 200, false, false)) else |_| {
-        return Bad("cannot write small archive")
-    }
+    write_count_corrupt_archive(small_ar, 40, 200, false, false)?
     check_refusal(entry_path, small_ar, out_path, "string offset outside ELF table")?
 
     // 2. Large index (> 112 KiB) with count corrupted upwards (20 -> 40): strings exhaust at
     //    i = 1 before the first invalid offset at i = 20 -> must say "string offset outside ELF table".
-    fs_write_bytes(large_ar, build_count_corrupt_archive(40, 120000, false, false)) else |_| {
-        return Bad("cannot write large archive")
-    }
+    write_count_corrupt_archive(large_ar, 40, 120000, false, false)?
     check_refusal(entry_path, large_ar, out_path, "string offset outside ELF table")?
 
     // 3. Small and large indexes where strings 0..18 are valid and entry 19 has an interior
     //    offset -> must still say "archive index target is not a member".
-    fs_write_bytes(bad_off_small, build_count_corrupt_archive(20, 200, false, true)) else |_| {
-        return Bad("cannot write bad-off small archive")
-    }
+    write_count_corrupt_archive(bad_off_small, 20, 200, false, true)?
     check_refusal(entry_path, bad_off_small, out_path, "archive index target is not a member")?
 
-    fs_write_bytes(bad_off_large, build_count_corrupt_archive(20, 120000, false, true)) else |_| {
-        return Bad("cannot write bad-off large archive")
-    }
+    write_count_corrupt_archive(bad_off_large, 20, 120000, false, true)?
     check_refusal(entry_path, bad_off_large, out_path, "archive index target is not a member")?
 
     // 4. Large index (> 112 KiB) with an unterminated long symbol name (> 112 KiB without NUL)
     //    and valid offsets -> must say "unterminated ELF string" (matching base key()).
-    fs_write_bytes(unterm_large, build_count_corrupt_archive(20, 120000, true, false)) else |_| {
-        return Bad("cannot write unterminated large archive")
-    }
+    write_count_corrupt_archive(unterm_large, 20, 120000, true, false)?
     check_refusal(entry_path, unterm_large, out_path, "unterminated ELF string")?
 
     print("archive-index-error-order: all 5 small/large refusal-order rows passed, 0 SKIP")
