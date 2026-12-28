@@ -1,0 +1,338 @@
+//! member: false
+
+use front
+use resolve
+use writer
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+fn push_sym(
+    mut out: List[byte],
+    name: int,
+    info: int,
+    other: int,
+    shndx: int,
+    value: u64,
+    size: u64,
+) {
+    push_le(mut out, name as u64, 4)
+    (mut out).push(info as byte)
+    (mut out).push(other as byte)
+    push_le(mut out, shndx as u64, 2)
+    push_le(mut out, value, 8)
+    push_le(mut out, size, 8)
+}
+
+fn push_rela(mut out: List[byte], off: u64, sym: u64, kind: u64, addend: u64) {
+    push_le(mut out, off, 8)
+    push_le(mut out, sym << 32 | kind, 8)
+    push_le(mut out, addend, 8)
+}
+
+// Write an ET_REL object whose live `_start` calls/references a named section `bad_sec_name`
+// (e.g. `.text.f_two`, `.rodata.big_table`, `.text.tls_bad`, `.text.nonconf`, `.text.arm_bad`).
+fn write_section_refusal_obj(
+    path: str,
+    machine: int,
+    bad_sec_name: str,
+    bad_sec_flags: u64,
+    bad_rela_off: u64,
+    bad_rela_kind: u64,
+    bad_rela_addend: u64,
+    with_bad_rela: bool,
+    pad_bytes: int,
+) -> () ! {Bad(str)} {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let nm_text = shstr.len
+    push_bytes(mut shstr, ".text")
+    (mut shstr).push(0 as byte)
+    let nm_rtext = shstr.len
+    push_bytes(mut shstr, ".rela.text")
+    (mut shstr).push(0 as byte)
+    let nm_bad = shstr.len
+    push_bytes(mut shstr, bad_sec_name)
+    (mut shstr).push(0 as byte)
+    let nm_rbad = shstr.len
+    push_bytes(mut shstr, ".rela{bad_sec_name}")
+    (mut shstr).push(0 as byte)
+    let nm_pad = shstr.len
+    push_bytes(mut shstr, ".rodata.pad")
+    (mut shstr).push(0 as byte)
+    let nm_shstr = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let nm_sym = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let nm_str = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    // Sections:
+    // 0: NULL, 1: .text, 2: .rela.text, 3: bad_sec_name, 4: .rela<bad>, 5: .rodata.pad,
+    // 6: .shstrtab, 7: .symtab, 8: .strtab
+    let shstr_idx: int = 6
+    let sym_idx: int = 7
+    let str_idx: int = 8
+    let shnum: int = 9
+
+    let text_bytes: List[byte] = if machine == 183 {
+        // AArch64: bl 0 (0x94000000) + ret (0xd65f03c0)
+        [
+            0 as byte,
+            0 as byte,
+            0 as byte,
+            148 as byte,
+            192 as byte,
+            3 as byte,
+            95 as byte,
+            214 as byte,
+        ]
+    } else {
+        // x86-64: call rel32 + ret + nop + nop
+        [
+            232 as byte,
+            0 as byte,
+            0 as byte,
+            0 as byte,
+            0 as byte,
+            195 as byte,
+            144 as byte,
+            144 as byte,
+        ]
+    }
+    // 16 bytes in bad_sec_name (enough for mov $far, %eax or TLS prefix or AArch64 insn).
+    let bad_bytes: List[byte] = [
+        184 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        195 as byte,
+        144 as byte,
+        144 as byte,
+        144 as byte,
+        144 as byte,
+        144 as byte,
+        144 as byte,
+        144 as byte,
+        144 as byte,
+        144 as byte,
+        144 as byte,
+    ]
+
+    var rtext = List[byte]()
+    if machine == 183 {
+        // R_AARCH64_CALL26 (283) at offset 0 -> sym 2 (bad_target)
+        push_rela(mut rtext, 0, 2, 283, 0)
+    } else {
+        // R_X86_64_PLT32 (4) at offset 1 -> sym 2 (bad_target), addend -4
+        push_rela(mut rtext, 1, 2, 4, 18446744073709551612)
+    }
+    var rbad = List[byte]()
+    if with_bad_rela {
+        // Target sym 3 (`far` = SHN_ABS 0x1234567890 = 78187493520)
+        push_rela(mut rbad, bad_rela_off, 3, bad_rela_kind, bad_rela_addend)
+    }
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    let s_start = strtab.len
+    push_bytes(mut strtab, "_start")
+    (mut strtab).push(0 as byte)
+    let s_target = strtab.len
+    push_bytes(mut strtab, "bad_target")
+    (mut strtab).push(0 as byte)
+    let s_far = strtab.len
+    push_bytes(mut strtab, "far")
+    (mut strtab).push(0 as byte)
+
+    var symtab = List[byte]()
+    push_sym(mut symtab, 0, 0, 0, 0, 0, 0)
+    push_sym(mut symtab, s_start, 18, 0, 1, 0, text_bytes.len as u64)
+    push_sym(mut symtab, s_target, 18, 0, 3, 0, bad_bytes.len as u64)
+    // SHN_ABS = 65521, value = 0x1234567890 = 78187493520
+    push_sym(mut symtab, s_far, 16, 0, 65521, 78187493520, 0)
+
+    let text_off: int = 64
+    let bad_off: int = text_off + text_bytes.len
+    let rtext_off = (bad_off + bad_bytes.len + 7) / 8 * 8
+    let rbad_off = rtext_off + rtext.len
+    let pad_off = rbad_off + rbad.len
+    let shstr_off = pad_off + pad_bytes
+    let sym_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let str_off = sym_off + symtab.len
+    let shoff = (str_off + strtab.len + 7) / 8 * 8
+
+    var head = List[byte]()
+    (mut head).push(127 as byte)
+    push_bytes(mut head, "ELF")
+    (mut head).push(2 as byte)
+    (mut head).push(1 as byte)
+    (mut head).push(1 as byte)
+    for _ in 0..9 { (mut head).push(0 as byte) }
+    push_le(mut head, 1, 2)
+    push_le(mut head, machine as u64, 2)
+    push_le(mut head, 1, 4)
+    push_le(mut head, 0, 8)
+    push_le(mut head, 0, 8)
+    push_le(mut head, shoff as u64, 8)
+    push_le(mut head, 0, 4)
+    push_le(mut head, 64, 2)
+    push_le(mut head, 0, 2)
+    push_le(mut head, 0, 2)
+    push_le(mut head, 64, 2)
+    push_le(mut head, shnum as u64, 2)
+    push_le(mut head, shstr_idx as u64, 2)
+    for b in text_bytes { (mut head).push(b) }
+    for b in bad_bytes { (mut head).push(b) }
+    while head.len < rtext_off { (mut head).push(0 as byte) }
+    for b in rtext { (mut head).push(b) }
+    for b in rbad { (mut head).push(b) }
+
+    var tail = List[byte]()
+    for b in shstr { (mut tail).push(b) }
+    while shstr_off + tail.len < sym_off { (mut tail).push(0 as byte) }
+    for b in symtab { (mut tail).push(b) }
+    for b in strtab { (mut tail).push(b) }
+    while shstr_off + tail.len < shoff { (mut tail).push(0 as byte) }
+
+    push_shdr(mut tail, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut tail, nm_text, 1, 6, text_off, text_bytes.len, 0, 0, 16, 0)
+    push_shdr(mut tail, nm_rtext, 4, 0, rtext_off, rtext.len, sym_idx, 1, 8, 24)
+    push_shdr(mut tail, nm_bad, 1, bad_sec_flags, bad_off, bad_bytes.len, 0, 0, 16, 0)
+    push_shdr(mut tail, nm_rbad, 4, 0, rbad_off, rbad.len, sym_idx, 3, 8, 24)
+    push_shdr(mut tail, nm_pad, 1, 2, pad_off, pad_bytes, 0, 0, 16, 0)
+    push_shdr(mut tail, nm_shstr, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut tail, nm_sym, 2, 0, sym_off, symtab.len, str_idx, 1, 8, 24)
+    push_shdr(mut tail, nm_str, 3, 0, str_off, strtab.len, 0, 0, 1, 0)
+
+    let fd = fs_create(path) else |_| { return Bad("cannot create fixture") }
+    defer fs_close(fd) else |_| {}
+    fs_write_chunk(fd, head) else |_| { return Bad("cannot write head") }
+    if pad_bytes > 0 {
+        let zeros = "\0".repeat(pad_bytes).bytes()
+        fs_write_chunk(fd, zeros) else |_| { return Bad("cannot write pad") }
+    }
+    fs_write_chunk(fd, tail) else |_| { return Bad("cannot write tail") }
+}
+
+fn attempt_link(args: List[str]) -> str {
+    let plan = front.parse(args) else |e| match e {
+        Bad(why) => { return why },
+    }
+    copy region linking {
+        var msg = ""
+        for _ in 0..1 {
+            var state = resolve.empty()
+            defer resolve.finish(state)
+            resolve.run_link_in(mut state, plan, linking) else |e| match e {
+                Bad(why) => { msg = why; break },
+            }
+            resolve.settle(mut state)
+            if plan.strip != "all" { resolve.visibility(mut state) }
+            writer.link_in(state, plan, "ligature test", linking) else |e| match e {
+                Bad(why) => { msg = why; break },
+            }
+        }
+        msg
+    }
+}
+
+fn expect_exact(obj: str, out: str, want: str) -> () ! {Bad(str)} {
+    let g1 = attempt_link(["-nostdlib", "-o", out, obj])
+    if g1 != want { eprint("default got: {g1}; want: {want}") }
+    assert(g1 == want)
+    let g2 = attempt_link(["-nostdlib", "--gc-sections", "--strip-all", "-o", out, obj])
+    if g2 != want { eprint("gc+strip got: {g2}; want: {want}") }
+    assert(g2 == want)
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let obj = "target/sec-name-refusal.o"
+    let out = "target/sec-name-refusal.elf"
+    defer fs_remove(obj) else |_| {}
+    defer fs_remove(out) else |_| {}
+
+    // 1. x86-64 R_X86_64_32 overflow in `.text.f_two` must name `.text.f_two`, not `.text`.
+    write_section_refusal_obj(obj, 62, ".text.f_two", 6, 1, 10, 0, true, 0)?
+    expect_exact(
+        obj,
+        out,
+        "relocation overflow at {obj}:.text.f_two+1 type 10: 78187493520 does not fit 32 bits (AMD64 psABI table 4.9)",
+    )?
+
+    // 2. x86-64 TLS refusal in `.text.tls_bad` must preserve `.text.tls_bad`.
+    write_section_refusal_obj(obj, 62, ".text.tls_bad", 6, 4, 19, 0, true, 0)?
+    expect_exact(obj, out, "unsupported TLS addend at {obj}:.text.tls_bad+4 type 19 (psABI 4.5)")?
+
+    // 3. Overflow in `.rodata.big_table` must preserve `.rodata.big_table`, not `.rodata`.
+    write_section_refusal_obj(obj, 62, ".rodata.big_table", 2, 0, 10, 0, true, 0)?
+    expect_exact(
+        obj,
+        out,
+        "relocation overflow at {obj}:.rodata.big_table+0 type 10: 78187493520 does not fit 32 bits (AMD64 psABI table 4.9)",
+    )?
+
+    // 4. Layout section-flag refusal in `.text.nonconf` (SHF_OS_NONCONFORMING) must preserve name.
+    write_section_refusal_obj(obj, 62, ".text.nonconf", 262, 0, 10, 0, false, 0)?
+    expect_exact(obj, out, ".text.nonconf: SHF_OS_NONCONFORMING refused (gABI Sections)")?
+
+    // 5. Large object (> 128 KiB, parse_object_large) overflow in `.text.f_large`.
+    write_section_refusal_obj(obj, 62, ".text.f_large", 6, 1, 10, 0, true, 131072)?
+    expect_exact(
+        obj,
+        out,
+        "relocation overflow at {obj}:.text.f_large+1 type 10: 78187493520 does not fit 32 bits (AMD64 psABI table 4.9)",
+    )?
+
+    // 6. AArch64 relocation alignment refusal in `.text.arm_bad` must preserve `.text.arm_bad`.
+    write_section_refusal_obj(obj, 183, ".text.arm_bad", 6, 1, 283, 0, true, 0)?
+    expect_exact(
+        obj,
+        out,
+        "AArch64 instruction relocation alignment at {obj}:.text.arm_bad+1 type 283",
+    )?
+
+    print("section-name-refusal: all 6 section-name refusal rows passed; 0 SKIP")
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
