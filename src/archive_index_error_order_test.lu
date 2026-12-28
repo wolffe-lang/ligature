@@ -1,0 +1,273 @@
+//! member: false
+
+use front
+use resolve
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_be32(mut out: List[byte], value: int) {
+    (mut out).push((value >> 24 & 255) as byte)
+    (mut out).push((value >> 16 & 255) as byte)
+    (mut out).push((value >> 8 & 255) as byte)
+    (mut out).push((value & 255) as byte)
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+fn build_ret_obj(sym: str) -> List[byte] {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let text_nm = shstr.len
+    push_bytes(mut shstr, ".text")
+    (mut shstr).push(0 as byte)
+    let shstr_nm = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let symtab_nm = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let strtab_nm = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    let sym_ni = strtab.len
+    push_bytes(mut strtab, sym)
+    (mut strtab).push(0 as byte)
+
+    var symtab = List[byte]()
+    for _ in 0..24 { (mut symtab).push(0 as byte) }
+    push_le(mut symtab, sym_ni as u64, 4)
+    push_le(mut symtab, 18, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, 1, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, 1, 8)
+
+    let text_off: int = 64
+    let shstr_off: int = 65
+    let symtab_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let strtab_off = symtab_off + symtab.len
+    let shoff = (strtab_off + strtab.len + 7) / 8 * 8
+
+    var out = List[byte]()
+    (mut out).push(127 as byte)
+    (mut out).push(69 as byte)
+    (mut out).push(76 as byte)
+    (mut out).push(70 as byte)
+    (mut out).push(2 as byte)
+    (mut out).push(1 as byte)
+    (mut out).push(1 as byte)
+    for _ in 0..9 { (mut out).push(0 as byte) }
+    push_le(mut out, 1, 2)
+    push_le(mut out, 62, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, 0, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, shoff as u64, 8)
+    push_le(mut out, 0, 4)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 5, 2)
+    push_le(mut out, 2, 2)
+    (mut out).push(195 as byte)
+    for b in shstr { (mut out).push(b) }
+    while out.len < symtab_off { (mut out).push(0 as byte) }
+    for b in symtab { (mut out).push(b) }
+    for b in strtab { (mut out).push(b) }
+    while out.len < shoff { (mut out).push(0 as byte) }
+
+    push_shdr(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut out, text_nm, 1, 6, text_off, 1, 0, 0, 16, 0)
+    push_shdr(mut out, shstr_nm, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut out, symtab_nm, 2, 0, symtab_off, symtab.len, 4, 1, 8, 24)
+    push_shdr(mut out, strtab_nm, 3, 0, strtab_off, strtab.len, 0, 0, 1, 0)
+    out
+}
+
+fn push_ar_hdr(mut out: List[byte], name: str, size: int) {
+    var hdr = List[byte]()
+    push_bytes(mut hdr, name)
+    while hdr.len < 16 { (mut hdr).push(32 as byte) }
+    push_bytes(mut hdr, "0           ")
+    push_bytes(mut hdr, "0     ")
+    push_bytes(mut hdr, "0     ")
+    push_bytes(mut hdr, "100644  ")
+    push_bytes(mut hdr, "{size}")
+    while hdr.len < 58 { (mut hdr).push(32 as byte) }
+    (mut hdr).push(96 as byte)
+    (mut hdr).push(10 as byte)
+    for b in hdr { (mut out).push(b) }
+}
+
+// Build an archive with `real_n` valid offsets (20 symbols: 19 short names + 1 name of length
+// `last_name_len`) whose big-endian symbol count header is written as `claimed_n` (while keeping
+// the index byte length unchanged). When `claimed_n = 40` (> real_n = 20), entries 0..19 still
+// carry valid member header offsets while entry 20 reads ASCII string bytes as an invalid offset,
+// and the shifted string table runs out at i = 1 < 20 -> must report
+// "string offset outside ELF table" rather than "archive index target is not a member".
+fn build_count_corrupt_archive(
+    claimed_n: int,
+    last_name_len: int,
+    drop_last_nul: bool,
+    corrupt_first_off: bool,
+) -> List[byte] {
+    let member_obj = build_ret_obj("used_fn")
+    let real_n: int = 20
+    let short_bytes: int = (real_n - 1) * 4
+    let str_bytes = short_bytes + last_name_len + (if drop_last_nul then 0 else 1)
+    let idx_size = 4 + real_n * 4 + str_bytes
+    let idx_padded = idx_size + idx_size % 2
+    let m0_off = 8 + 60 + idx_padded
+
+    var idx = List[byte]()
+    (mut idx).reserve(idx_size)
+    push_be32(mut idx, claimed_n)
+    for i in 0..real_n {
+        let off = if corrupt_first_off && i == real_n - 1 then m0_off + 1 else m0_off
+        push_be32(mut idx, off)
+    }
+    for i in 0..real_n - 1 {
+        let d0 = (48 + i / 10) as byte
+        let d1 = (48 + i % 10) as byte
+        (mut idx).push(115 as byte)
+        (mut idx).push(d0)
+        (mut idx).push(d1)
+        (mut idx).push(0 as byte)
+    }
+    for _ in 0..last_name_len { (mut idx).push(120 as byte) }
+    if !drop_last_nul { (mut idx).push(0 as byte) }
+
+    var out = List[byte]()
+    (mut out).reserve(m0_off + 60 + member_obj.len + 2)
+    push_bytes(mut out, "!<arch>\n")
+    push_ar_hdr(mut out, "/", idx.len)
+    for b in idx { (mut out).push(b) }
+    if idx.len % 2 != 0 { (mut out).push(10 as byte) }
+    push_ar_hdr(mut out, "used.o/", member_obj.len)
+    for b in member_obj { (mut out).push(b) }
+    if member_obj.len % 2 != 0 { (mut out).push(10 as byte) }
+    out
+}
+
+fn check_refusal(obj_path: str, ar_path: str, out_path: str, want: str) -> () ! {Bad(str)} {
+    let sentinel = "existing output sentinel\n".bytes()
+    fs_write_bytes(out_path, sentinel) else |_| { return Bad("cannot write sentinel") }
+    let plan = front.parse(["-nostdlib", "--gc-sections", "-o", out_path, obj_path, ar_path])?
+
+    var s1 = resolve.empty()
+    defer resolve.finish(s1)
+    var err1 = ""
+    resolve.run_link(mut s1, plan) else |e| match e {
+        Bad(msg) => { err1 = msg },
+    }
+    assert(err1 == want)
+
+    var s2 = resolve.empty()
+    defer resolve.finish(s2)
+    var err2 = ""
+    resolve.run(mut s2, plan) else |e| match e {
+        Bad(msg) => { err2 = msg },
+    }
+    assert(err2 == want)
+
+    let after = fs_read_bytes(out_path) else |_| { return Bad("cannot read sentinel") }
+    assert(after.len == sentinel.len)
+    for i in 0..sentinel.len { assert(after[i] == sentinel[i]) }
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let entry_path = "target/ar-idx-err-entry.o"
+    let small_ar = "target/ar-idx-err-small.a"
+    let large_ar = "target/ar-idx-err-large.a"
+    let bad_off_small = "target/ar-idx-err-badoff-s.a"
+    let bad_off_large = "target/ar-idx-err-badoff-l.a"
+    let unterm_large = "target/ar-idx-err-unterm-l.a"
+    let out_path = "target/ar-idx-err-out"
+
+    fs_write_bytes(entry_path, build_ret_obj("_start")) else |_| {
+        return Bad("cannot write entry object")
+    }
+    defer fs_remove(entry_path) else |_| {}
+    defer fs_remove(small_ar) else |_| {}
+    defer fs_remove(large_ar) else |_| {}
+    defer fs_remove(bad_off_small) else |_| {}
+    defer fs_remove(bad_off_large) else |_| {}
+    defer fs_remove(unterm_large) else |_| {}
+    defer fs_remove(out_path) else |_| {}
+
+    // 1. Small index (<= 112 KiB) with count corrupted upwards (20 -> 40): strings exhaust at
+    //    i = 1 before the first invalid offset at i = 20 -> must say "string offset outside ELF table".
+    fs_write_bytes(small_ar, build_count_corrupt_archive(40, 200, false, false)) else |_| {
+        return Bad("cannot write small archive")
+    }
+    check_refusal(entry_path, small_ar, out_path, "string offset outside ELF table")?
+
+    // 2. Large index (> 112 KiB) with count corrupted upwards (20 -> 40): strings exhaust at
+    //    i = 1 before the first invalid offset at i = 20 -> must say "string offset outside ELF table".
+    fs_write_bytes(large_ar, build_count_corrupt_archive(40, 120000, false, false)) else |_| {
+        return Bad("cannot write large archive")
+    }
+    check_refusal(entry_path, large_ar, out_path, "string offset outside ELF table")?
+
+    // 3. Small and large indexes where strings 0..18 are valid and entry 19 has an interior
+    //    offset -> must still say "archive index target is not a member".
+    fs_write_bytes(bad_off_small, build_count_corrupt_archive(20, 200, false, true)) else |_| {
+        return Bad("cannot write bad-off small archive")
+    }
+    check_refusal(entry_path, bad_off_small, out_path, "archive index target is not a member")?
+
+    fs_write_bytes(bad_off_large, build_count_corrupt_archive(20, 120000, false, true)) else |_| {
+        return Bad("cannot write bad-off large archive")
+    }
+    check_refusal(entry_path, bad_off_large, out_path, "archive index target is not a member")?
+
+    // 4. Large index (> 112 KiB) with an unterminated long symbol name (> 112 KiB without NUL)
+    //    and valid offsets -> must say "unterminated ELF string" (matching base key()).
+    fs_write_bytes(unterm_large, build_count_corrupt_archive(20, 120000, true, false)) else |_| {
+        return Bad("cannot write unterminated large archive")
+    }
+    check_refusal(entry_path, unterm_large, out_path, "unterminated ELF string")?
+
+    print("archive-index-error-order: all 5 small/large refusal-order rows passed, 0 SKIP")
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
