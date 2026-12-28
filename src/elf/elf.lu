@@ -154,7 +154,7 @@ fn decode_sections_from(
         // NOBITS is bounded in memory, not by file bytes.
         if size_u > 9223372036854775807 { return Bad("offset exceeds input (gABI ch.4)") }
         let size = size_u as int
-        if !(st >= 0 && st <= 18 && flags & 18446744071559970824 == 0) {
+        if !(st >= 0 && st <= 18 && flags & 18446744071559968776 == 0) {
             oracle.section(st, flags)?
         }
         if st == 1879002115 && flags & 2147483648 == 0 {
