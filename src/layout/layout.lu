@@ -85,6 +85,7 @@ pub struct Layout {
     deferred_obj: List[int],
     deferred_atom: List[int],
     deferred_sec: List[int],
+    deferred_sec_of: List[int],
     has_reloc: List[bool],
 }
 
@@ -306,6 +307,7 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
         deferred_obj: List[int](),
         deferred_atom: List[int](),
         deferred_sec: List[int](),
+        deferred_sec_of: List[int](),
         has_reloc: List[bool](),
     }
     (mut l.atoms).push(Atom {
@@ -322,6 +324,7 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
         output: 0,
         offset: 0,
     })
+    (mut l.deferred_sec_of).push(-1)
     (mut l.has_reloc).push(false)
     (mut l.outputs).push(output("", 0, 0, 0))
     var atom_est: int = 1
@@ -361,6 +364,7 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
         }
     }
     (mut l.atoms).reserve(atom_est)
+    (mut l.deferred_sec_of).reserve(atom_est)
     (mut l.has_reloc).reserve(atom_est)
     (mut l.relocs).reserve(entries)
     (mut l.locations).reserve(s.objects.len)
@@ -440,6 +444,7 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
                 output: 0,
                 offset: 0,
             })
+            (mut l.deferred_sec_of).push(-1)
             (mut l.has_reloc).push(false)
         }
         var pending_sec = List[int]()
@@ -457,6 +462,11 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
                 machine == 62 &&
                 l.atoms[atom].flags & 2 == 0 &&
                 debug_section(l.atoms[atom].name) {
+                if l.deferred_sec_of[atom] == -1 {
+                    l.deferred_sec_of[atom] = si
+                } else {
+                    l.deferred_sec_of[atom] = -2
+                }
                 (mut l.deferred_obj).push(oi)
                 (mut l.deferred_atom).push(atom)
                 (mut l.deferred_sec).push(si)
@@ -1005,10 +1015,11 @@ fn assign_indexed(mut l: Layout, i: int, name: str, by_name: nameidx.Names, next
 
 /// Read the bytes of every live input section, coalescing nearby sections per object into
 /// bounded positional reads, after collect has decided liveness. When `skip_unreloc` is true,
-/// large unrelocated sections (allocated or non-allocated, other than `.eh_frame`) are left
-/// unloaded for direct file-to-file streaming during output emission.
+/// large unrelocated sections (other than `.eh_frame`) and single-RELA deferred `.debug_*`
+/// sections are left unloaded for direct streaming during output emission.
 pub fn load_plan(mut l: Layout, s: resolve.State, skip_unreloc: bool) -> () ! {Bad(str)} {
     let has_reloc_info = l.has_reloc.len == l.atoms.len
+    let has_def_info = l.deferred_sec_of.len == l.atoms.len
     if l.object_atoms.len <= 1 {
         for i in 1..l.atoms.len {
             if !l.atoms[i].live ||
@@ -1020,6 +1031,7 @@ pub fn load_plan(mut l: Layout, s: resolve.State, skip_unreloc: bool) -> () ! {B
             if skip_unreloc && has_reloc_info && l.atoms[i].size >= 4096 && !l.has_reloc[i] {
                 continue
             }
+            if skip_unreloc && has_def_info && l.deferred_sec_of[i] >= 0 { continue }
             let o = l.atoms[i].object
             let si = l.atoms[i].index
             l.atoms[i].data = binary.read(
@@ -1044,6 +1056,7 @@ pub fn load_plan(mut l: Layout, s: resolve.State, skip_unreloc: bool) -> () ! {B
             if skip_unreloc && has_reloc_info && l.atoms[a].size >= 4096 && !l.has_reloc[a] {
                 continue
             }
+            if skip_unreloc && has_def_info && l.deferred_sec_of[a] >= 0 { continue }
             (mut todo).push(a)
         }
         let file = copy s.objects[oi].file

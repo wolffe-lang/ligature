@@ -511,6 +511,90 @@ fn copy_from(mut k: Sink, src_fd: int, src_off: int, size: int) -> () ! {Bad(str
     k.at += size
 }
 
+// Advance `k.fd` past a byte span that a concurrent worker writes directly via its own handle.
+fn skip_written(mut k: Sink, size: int) -> () ! {Bad(str)} {
+    if k.fd >= 0 {
+        flush(mut k)
+        let _pos = fs_seek(k.fd, k.at + size, 0) else |_| {
+            k.failed = true
+            return Bad("cannot seek output past streamed section")
+        }
+    }
+    k.at += size
+}
+
+// Stream one deferred `.debug_*` atom: read, apply its `.rela.debug_*`, emit to `k`, and free.
+fn stream_deferred_atom(
+    mut k: Sink,
+    l: layout.Layout,
+    s: resolve.State,
+    cache: layout.SymCache,
+    atom: int,
+    rela_sec: int,
+    tls_end: int,
+) -> () ! {Bad(str)} {
+    var failure = List[str]()
+    region item {
+        for _ in 0..1 {
+            let patched = relocate.patch_deferred_atom(
+                l,
+                s,
+                cache,
+                atom,
+                rela_sec,
+                tls_end,
+            ) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            put(mut k, patched, false)
+        }
+    }
+    if failure.len > 0 { return Bad(failure[0]) }
+}
+
+// Worker pass on an independent output file descriptor: read, relocate, and write each assigned
+// deferred `.debug_*` atom directly to its final file offset, freeing each atom's region immediately.
+fn run_deferred_worker(
+    fd: int,
+    l: layout.Layout,
+    s: resolve.State,
+    cache: layout.SymCache,
+    atoms: List[int],
+    relas: List[int],
+    offs: List[int],
+    tls_end: int,
+    done: channel[str],
+) {
+    var err = ""
+    for i in 0..atoms.len {
+        var failure = List[str]()
+        region item {
+            for _ in 0..1 {
+                let patched = relocate.patch_deferred_atom(
+                    l,
+                    s,
+                    cache,
+                    atoms[i],
+                    relas[i],
+                    tls_end,
+                ) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+                let _pos = fs_seek(fd, offs[i], 0) else |_| {
+                    (mut failure).push("cannot seek output for deferred section")
+                    break
+                }
+                if !write_all(fd, patched) {
+                    (mut failure).push("cannot write deferred section")
+                    break
+                }
+            }
+        }
+        if failure.len > 0 { err = failure[0]; break }
+    }
+    let _ = done.send(err)
+}
+
 // What an output's file range holds, beyond its generated data: the manifest's pieces.
 struct Manifest { index: int, head: List[byte], metadata: List[byte] }
 
@@ -521,6 +605,9 @@ fn content(
     mut k: Sink,
     l: layout.Layout,
     s: resolve.State,
+    cache: layout.SymCache,
+    tls_end: int,
+    worker_owned: List[bool],
     j: int,
     members: List[List[int]],
     m: Manifest,
@@ -528,6 +615,8 @@ fn content(
 ) -> () ! {Bad(str)} {
     let base = k.at
     let size = l.outputs[j].size
+    let has_worker = worker_owned.len == l.atoms.len
+    let has_def = l.deferred_sec_of.len == l.atoms.len
     if j == m.index {
         put(mut k, m.head, true)
         put(mut k, m.metadata, true)
@@ -542,6 +631,10 @@ fn content(
             zeros(mut k, at - k.at, false)
             if l.atoms[ai].data.len != 0 {
                 put(mut k, l.atoms[ai].data, false)
+            } else if has_worker && worker_owned[ai] {
+                skip_written(mut k, l.atoms[ai].size)?
+            } else if has_def && l.deferred_sec_of[ai] >= 0 {
+                stream_deferred_atom(mut k, l, s, cache, ai, l.deferred_sec_of[ai], tls_end)?
             } else {
                 let obj = l.atoms[ai].object
                 let src_fd = s.objects[obj].file.fd
@@ -567,6 +660,9 @@ fn file(
     mut k: Sink,
     l: layout.Layout,
     s: resolve.State,
+    cache: layout.SymCache,
+    tls_end: int,
+    worker_owned: List[bool],
     header: List[byte],
     phdrs: List[byte],
     shdrs: List[byte],
@@ -589,7 +685,7 @@ fn file(
         done[next] = true
         if l.outputs[next].fileoff < k.at { return Bad("output file write outside reserved span") }
         zeros(mut k, l.outputs[next].fileoff - k.at, false)
-        content(mut k, l, s, next, members, m, table)?
+        content(mut k, l, s, cache, tls_end, worker_owned, next, members, m, table)?
     }
     if shoff < k.at { return Bad("output file write outside reserved span") }
     zeros(mut k, shoff - k.at, false)
@@ -695,7 +791,12 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
             }
         }
         if failure.len > 0 { return Bad(failure[0]) }
-        if l.deferred_obj.len > 0 { relocate.apply_deferred(mut l, s, cache)? }
+        // Only rare multi-RELA deferred atoms (deferred_sec_of < 0) were preloaded into l.atoms.
+        var has_preloaded_deferred = false
+        for ai in l.deferred_atom {
+            if l.deferred_sec_of[ai] < 0 { has_preloaded_deferred = true; break }
+        }
+        if has_preloaded_deferred { relocate.apply_deferred(mut l, s, cache)? }
     }
     relocate.got(mut l, s)?
     let symtab = l.outputs.len
@@ -919,9 +1020,25 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
     // The seal: the file as it will be written, hashed with both digest slots zero; then the
     // digests go into the note and the same walk writes the file. Without provenance there is
     // no note and no seal, and the walk only writes.
+    let tls_end = layout.align(l.tls_size, l.tls_align)
+    let no_worker = List[bool]()
     if recording {
         var hashed = sink(true, -1)
-        file(mut hashed, l, s, header, phdrs, shdrs, shoff, members, m, table)?
+        file(
+            mut hashed,
+            l,
+            s,
+            cache,
+            tls_end,
+            no_worker,
+            header,
+            phdrs,
+            shdrs,
+            shoff,
+            members,
+            m,
+            table,
+        )?
         if hashed.at != total { return Bad("output file write outside reserved span") }
         let content_digest = if embed then sha256.finish(mut hashed.content) else side_digest
         let whole_digest = sha256.finish(mut hashed.whole)
@@ -930,18 +1047,187 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
             l.outputs[note_index].data[76 + i] = whole_digest[i]
         }
     }
-    let fd = fs_create(p.output) else |_| { return Bad("cannot write {p.output}") }
-    var written = sink(false, fd)
-    file(mut written, l, s, header, phdrs, shdrs, shoff, members, m, table) else |e| match e {
-        Bad(message) => {
-            fs_close(fd) else |_| {}
-            return Bad(message)
-        },
+    let stream_deferred = !recording && l.deferred_obj.len > 0
+    if !stream_deferred {
+        let fd = fs_create(p.output) else |_| { return Bad("cannot write {p.output}") }
+        var written = sink(false, fd)
+        file(
+            mut written,
+            l,
+            s,
+            cache,
+            tls_end,
+            no_worker,
+            header,
+            phdrs,
+            shdrs,
+            shoff,
+            members,
+            m,
+            table,
+        ) else |e| match e {
+            Bad(message) => {
+                fs_close(fd) else |_| {}
+                return Bad(message)
+            },
+        }
+        fs_close(fd) else |_| { return Bad("cannot write {p.output}") }
+        if written.failed { return Bad("cannot write {p.output}") }
+        if written.at != total { return Bad("output file write outside reserved span") }
+        fs_set_mode(p.output, 493) else |_| { return Bad("cannot mark {p.output} executable") }
+        return
     }
-    fs_close(fd) else |_| { return Bad("cannot write {p.output}") }
-    if written.failed { return Bad("cannot write {p.output}") }
-    if written.at != total { return Bad("output file write outside reserved span") }
-    fs_set_mode(p.output, 493) else |_| { return Bad("cannot mark {p.output} executable") }
+    // Validate any zero-size or non-live deferred atoms that `content` will skip.
+    for k in 0..l.deferred_obj.len {
+        let ai = l.deferred_atom[k]
+        if l.deferred_sec_of[ai] >= 0 && (!l.atoms[ai].live || l.atoms[ai].size == 0) {
+            var vfail = List[str]()
+            region vchk {
+                let _ = relocate.patch_deferred_atom(
+                    l,
+                    s,
+                    cache,
+                    ai,
+                    l.deferred_sec[k],
+                    tls_end,
+                ) else |e| match e {
+                    Bad(why) => { (mut vfail).push(copy why); List[byte]() },
+                }
+            }
+            if vfail.len > 0 { return Bad(vfail[0]) }
+        }
+    }
+    var total_def_work: int = 0
+    for k in 0..l.deferred_obj.len {
+        let ai = l.deferred_atom[k]
+        if l.deferred_sec_of[ai] < 0 || !l.atoms[ai].live || l.atoms[ai].size == 0 { continue }
+        let oi = l.deferred_obj[k]
+        total_def_work += l.atoms[ai].size +
+            s.objects[oi].image.sections[l.deferred_sec[k]].size * 2
+    }
+    // Write to a sibling temp path so an invalid deferred debug relocation never touches an
+    // existing output sentinel, then rename atomically once both halves succeed.
+    let tmp_path = "{p.output}.ligature.tmp"
+    let fd = fs_create(tmp_path) else |_| { return Bad("cannot write {p.output}") }
+    var worker_owned = List[bool]()
+    var w_atoms = List[int]()
+    var w_relas = List[int]()
+    var w_offs = List[int]()
+    var fd2: int = -1
+    if l.deferred_obj.len >= 4 && total_def_work >= 262144 {
+        fd2 = fs_open_mode(tmp_path, 3) else |_| -1
+        if fd2 >= 0 {
+            (mut worker_owned).reserve(l.atoms.len)
+            for _ in 0..l.atoms.len { (mut worker_owned).push(false) }
+            let target_w = total_def_work * 88 / 100
+            var cur_w: int = 0
+            // Order output sections by file offset so the worker's writes advance monotonically.
+            var sec_done = List[bool]()
+            for _ in 0..l.outputs.len { (mut sec_done).push(false) }
+            loop {
+                var next: int = 0
+                for j in 1..l.outputs.len {
+                    if l.outputs[j].kind == 8 || l.outputs[j].size == 0 || sec_done[j] { continue }
+                    if next == 0 || l.outputs[j].fileoff < l.outputs[next].fileoff { next = j }
+                }
+                if next == 0 { break }
+                sec_done[next] = true
+                if l.outputs[next].flags & 2 != 0 { continue }
+                let base_off = l.outputs[next].fileoff
+                for ai in members[next] {
+                    if cur_w >= target_w { break }
+                    if l.atoms[ai].size < 4096 || l.deferred_sec_of[ai] < 0 { continue }
+                    let rsec = l.deferred_sec_of[ai]
+                    let oi = l.atoms[ai].object
+                    worker_owned[ai] = true
+                    (mut w_atoms).push(ai)
+                    (mut w_relas).push(rsec)
+                    (mut w_offs).push(base_off + l.atoms[ai].offset)
+                    cur_w += l.atoms[ai].size + s.objects[oi].image.sections[rsec].size * 2
+                }
+            }
+            if w_atoms.len == 0 {
+                fs_close(fd2) else |_| {}
+                fd2 = -1
+            }
+        }
+    }
+    var written = sink(false, fd)
+    var main_err = ""
+    var worker_err = ""
+    if fd2 >= 0 {
+        let done_ch = channel[str](1)
+        scope par {
+            par.spawn(fn() {
+                run_deferred_worker(fd2, l, s, cache, w_atoms, w_relas, w_offs, tls_end, done_ch)
+            })
+            file(
+                mut written,
+                l,
+                s,
+                cache,
+                tls_end,
+                worker_owned,
+                header,
+                phdrs,
+                shdrs,
+                shoff,
+                members,
+                m,
+                table,
+            ) else |e| match e {
+                Bad(message) => { main_err = message },
+            }
+        }
+        worker_err = done_ch.recv() else |_| ""
+        fs_close(fd2) else |_| {}
+    } else {
+        file(
+            mut written,
+            l,
+            s,
+            cache,
+            tls_end,
+            no_worker,
+            header,
+            phdrs,
+            shdrs,
+            shoff,
+            members,
+            m,
+            table,
+        ) else |e| match e {
+            Bad(message) => { main_err = message },
+        }
+    }
+    fs_close(fd) else |_| {
+        fs_remove(tmp_path) else |_| {}
+        return Bad("cannot write {p.output}")
+    }
+    if main_err.len != 0 {
+        fs_remove(tmp_path) else |_| {}
+        return Bad(main_err)
+    }
+    if worker_err.len != 0 {
+        fs_remove(tmp_path) else |_| {}
+        return Bad(worker_err)
+    }
+    if written.failed {
+        fs_remove(tmp_path) else |_| {}
+        return Bad("cannot write {p.output}")
+    }
+    if written.at != total {
+        fs_remove(tmp_path) else |_| {}
+        return Bad("output file write outside reserved span")
+    }
+    fs_set_mode(tmp_path, 493) else |_| {
+        fs_remove(tmp_path) else |_| {}
+        return Bad("cannot mark {p.output} executable")
+    }
+    fs_rename(tmp_path, p.output) else |_| {
+        fs_remove(tmp_path) else |_| {}
+        return Bad("cannot write {p.output}")
+    }
 }
 
 /// Re-read a written executable with ligature's own reader and verify it: headers, tables,

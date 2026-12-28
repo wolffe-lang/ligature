@@ -425,6 +425,162 @@ fn apply_deferred_entries(
     -1
 }
 
+fn apply_deferred_buf(
+    mut data: List[byte],
+    l: layout.Layout,
+    s: resolve.State,
+    cache: layout.SymCache,
+    oi: int,
+    atom: int,
+    rlink: int,
+    raw: List[byte],
+    base_off: int,
+    count: int,
+    tls_end: int,
+) -> () ! {Bad(str)} {
+    let atom_size = l.atoms[atom].size
+    let atom_live = l.atoms[atom].live
+    let atom_flags = l.atoms[atom].flags
+    let out_addr = l.outputs[l.atoms[atom].output].address
+    let atom_off = l.atoms[atom].offset
+    let obj_label = s.objects[l.atoms[atom].object].label
+    let atom_name = l.atoms[atom].name
+    let has_cache = cache.addrs.len == s.symbols.len
+    let sym_base = if rlink >= 0 && rlink < s.objects[oi].symbol_base.len {
+        s.objects[oi].symbol_base[rlink]
+    } else {
+        -1
+    }
+    let sym_limit = if sym_base >= 0 {
+        (s.objects[oi].image.sections[rlink].size / 24) as u64
+    } else {
+        0
+    }
+    var start: int = 0
+    while start < count {
+        let miss = apply_deferred_entries(
+            mut data,
+            atom_size,
+            atom_live,
+            atom_flags,
+            out_addr,
+            atom_off,
+            obj_label,
+            atom_name,
+            has_cache,
+            cache.addrs,
+            cache.flags,
+            sym_base,
+            sym_limit,
+            raw,
+            base_off + start * 24,
+            count - start,
+            tls_end,
+        )?
+        if miss < 0 { return }
+        let idx = start + miss
+        let pos = base_off + idx * 24
+        let off = u64_le(raw, pos) as int
+        let info = u64_le(raw, pos + 8)
+        let addend = signed_u64(u64_le(raw, pos + 16))
+        let kind = (info & 4294967295) as int
+        let sym = sym_base + (info >> 32) as int
+        let fullvalue = layout.address(l, s, sym, true)?
+        if kind == 1 || kind == 17 {
+            put8(mut data, off, absolute64(fullvalue, addend)?)?
+        } else if kind == 10 || kind == 11 {
+            let sa = layout.signed(absolute64(fullvalue, addend)?)
+            if kind == 11 && (sa < -2147483648 || sa > 2147483647) ||
+                kind == 10 && (sa < 0 || sa > 4294967295) {
+                return Bad(
+                    "relocation overflow at {deferred_site_names(obj_label, atom_name, off, kind)}: {sa} does not fit 32 bits (AMD64 psABI table 4.9)",
+                )
+            }
+            put4(mut data, off, layout.bits(sa))?
+        } else if kind == 2 || kind == 4 {
+            let place = layout.vadd(out_addr, atom_off + off)?
+            let v = relative64(fullvalue, addend, place)?
+            if v < -2147483648 || v > 2147483647 {
+                return Bad(
+                    "relocation overflow at {deferred_site_names(obj_label, atom_name, off, kind)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
+                )
+            }
+            put4(mut data, off, layout.bits(v))?
+        } else if kind == 21 || kind == 23 {
+            let sa = layout.signed(absolute64(fullvalue, addend)?)
+            let tp = kind == 23 || atom_flags & 4 != 0
+            let v = sa - (if tp then tls_end else 0)
+            if v < -2147483648 || v > 2147483647 {
+                return Bad(
+                    "relocation overflow at {deferred_site_names(obj_label, atom_name, off, kind)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
+                )
+            }
+            put4(mut data, off, layout.bits(v))?
+        } else {
+            return Bad("unsupported R_X86_64 relocation {kind} (AMD64 psABI table 4.9)")
+        }
+        start = idx + 1
+    }
+}
+
+/// Read one deferred `.debug_*` atom into the caller's current region and apply its `.rela.debug_*`
+/// table in bounded `<= 96 KiB` chunks freed immediately after each chunk.
+pub fn patch_deferred_atom(
+    l: layout.Layout,
+    s: resolve.State,
+    cache: layout.SymCache,
+    atom: int,
+    rela_sec: int,
+    tls_end: int,
+) -> List[byte] ! {Bad(str)} {
+    let oi = l.atoms[atom].object
+    let atom_size = l.atoms[atom].size
+    let sec_off = s.objects[oi].image.sections[l.atoms[atom].index].off
+    var data = if atom_size > 0 && l.atoms[atom].live {
+        binary.read(s.objects[oi].file, sec_off, atom_size)?
+    } else {
+        List[byte]()
+    }
+    let roff = s.objects[oi].image.sections[rela_sec].off
+    let rsize = s.objects[oi].image.sections[rela_sec].size
+    let rlink = s.objects[oi].image.sections[rela_sec].link
+    let total_entries = rsize / 24
+    var done: int = 0
+    var failure = List[str]()
+    while done < total_entries {
+        let chunk = if total_entries - done > 4096 then 4096 else total_entries - done
+        region dbg_chunk {
+            for _ in 0..1 {
+                let raw = binary.read(
+                    s.objects[oi].file,
+                    roff + done * 24,
+                    chunk * 24,
+                ) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+                apply_deferred_buf(
+                    mut data,
+                    l,
+                    s,
+                    cache,
+                    oi,
+                    atom,
+                    rlink,
+                    raw,
+                    0,
+                    chunk,
+                    tls_end,
+                ) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+            }
+        }
+        if failure.len > 0 { return Bad(failure[0]) }
+        done += chunk
+    }
+    data
+}
+
 fn apply_deferred_k(
     mut l: layout.Layout,
     s: resolve.State,
