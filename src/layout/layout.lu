@@ -92,6 +92,8 @@ pub struct Layout {
     eager_obj: List[int],
     eager_atom: List[int],
     eager_sec: List[int],
+    eager_lo: List[int],
+    eager_hi: List[int],
 }
 
 /// Precomputed final symbol addresses for O(1) relocation lookup after placement.
@@ -331,6 +333,8 @@ pub fn read_plan_gc(
         eager_obj: List[int](),
         eager_atom: List[int](),
         eager_sec: List[int](),
+        eager_lo: List[int](),
+        eager_hi: List[int](),
     }
     let atom0 = Atom {
         object: 0,
@@ -552,18 +556,17 @@ pub fn read_plan_gc(
             (mut all_atom).push(atom)
         }
         if lazy_gc && all_atom.len > 0 {
-            let eo_lo = l.eager_atom.len
+            var cur_rel = l.relocs.len
             for pk in 0..all_atom.len {
                 let pa = all_atom[pk]
                 if l.atom_rela_sec[pa] >= 0 { continue }
-                var seen = false
-                for ek in eo_lo..l.eager_atom.len {
-                    if l.eager_atom[ek] == pa { seen = true; break }
-                }
-                if !seen {
-                    (mut l.eager_atom).push(pa)
-                    (mut l.eager_sec).push(all_sec[pk])
-                }
+                let psi = all_sec[pk]
+                let cnt = s.objects[oi].image.sections[psi].size / 24
+                (mut l.eager_atom).push(pa)
+                (mut l.eager_sec).push(psi)
+                (mut l.eager_lo).push(cur_rel)
+                cur_rel += cnt
+                (mut l.eager_hi).push(cur_rel)
             }
         }
         // Decode eager RELA tables and validate lazy-GC RELA tables in strict section order so
@@ -1254,7 +1257,6 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
     let has_winners = s.winners.len == nsyms
     let has_lazy = l.atom_rela_sec.len == natoms
     let eager_relocs = if has_lazy then copy l.relocs else List[Reloc]()
-    let eager_obj_relocs = if has_lazy then copy l.object_relocs else List[int]()
     var obj_head = if has_lazy then filled(s.objects.len, -1) else List[int]()
     var atom_next = if has_lazy then filled(natoms, -1) else List[int]()
     var obj_touched = List[int]()
@@ -1730,10 +1732,12 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
         let has_eager_idx = l.eager_obj.len == s.objects.len + 1
         var work_si = List[int]()
         var work_atom = List[int]()
+        var work_ek = List[int]()
         for oi in 0..s.objects.len {
             (mut l.object_relocs).push(l.relocs.len)
             (mut work_si).reset()
             (mut work_atom).reset()
+            (mut work_ek).reset()
             var cur_a = obj_head[oi]
             obj_head[oi] = -1
             while cur_a >= 0 {
@@ -1741,6 +1745,7 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
                 atom_next[cur_a] = -1
                 (mut work_si).push(l.atom_rela_sec[cur_a])
                 (mut work_atom).push(cur_a)
+                (mut work_ek).push(-1)
                 cur_a = nxt
             }
             if has_eager_idx {
@@ -1749,6 +1754,7 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
                     if l.atoms[ea].live {
                         (mut work_si).push(l.eager_sec[ek])
                         (mut work_atom).push(ea)
+                        (mut work_ek).push(ek)
                     }
                 }
             }
@@ -1759,19 +1765,20 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
                 for idx in wgap..work_si.len {
                     let key_si = work_si[idx]
                     let key_a = work_atom[idx]
+                    let key_ek = work_ek[idx]
                     var j = idx - wgap
                     while j >= 0 && work_si[j] > key_si {
                         work_si[j + wgap] = work_si[j]
                         work_atom[j + wgap] = work_atom[j]
+                        work_ek[j + wgap] = work_ek[j]
                         j -= wgap
                     }
                     work_si[j + wgap] = key_si
                     work_atom[j + wgap] = key_a
+                    work_ek[j + wgap] = key_ek
                 }
                 wgap /= 3
             }
-            let e_lo = eager_obj_relocs[oi]
-            let e_hi = eager_obj_relocs[oi + 1]
             let raw_len = if s.object_raw.len == s.objects.len then s.object_raw[oi].len else 0
             let tail_len = if s.object_tail.len == s.objects.len then s.object_tail[oi].len else 0
             let tail_off = if tail_len > 0 then s.object_tail_off[oi] else 0
@@ -1781,7 +1788,8 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
             for wk in 0..work_si.len {
                 let si = work_si[wk]
                 let a = work_atom[wk]
-                if l.atom_rela_sec[a] == si {
+                let ek = work_ek[wk]
+                if ek < 0 {
                     let roff = s.objects[oi].image.sections[si].off
                     let rsize = s.objects[oi].image.sections[si].size
                     let link = s.objects[oi].image.sections[si].link
@@ -1893,8 +1901,8 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
                         }
                     }
                 } else {
-                    for ri in e_lo..e_hi {
-                        if eager_relocs[ri].atom == a { (mut l.relocs).push(eager_relocs[ri]) }
+                    for ri in l.eager_lo[ek]..l.eager_hi[ek] {
+                        (mut l.relocs).push(eager_relocs[ri])
                     }
                 }
             }
