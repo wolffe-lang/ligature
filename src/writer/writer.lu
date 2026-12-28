@@ -1177,8 +1177,8 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
         if failure.len > 0 { return Bad(failure[0]) }
     } else {
         cache = layout.sym_cache(l, s)
-        for oi in 0..l.object_relocs.len - 1 {
-            region relocating {
+        region relocating {
+            for oi in 0..l.object_relocs.len - 1 {
                 relocate.object_fast(mut l, s, oi, cache) else |e| match e {
                     Bad(why) => { (mut failure).push(copy why); break },
                 }

@@ -377,8 +377,8 @@ fn deferred_site_names(obj_label: str, atom_name: str, offset: int, kind: int) -
 }
 
 // Register-friendly zero-based hot loop for R_X86_64_32 (10) and R_X86_64_64 (1) deferred
-// relocations. Constant start `p = 0` lets LLVM fuse all 24 read bytes into 3 wide loads and
-// inline the 4/8-byte stores with zero bounds checks and zero helper calls.
+// relocations. Constant start `p = 0`, pre-clamped symbol/offset bounds, and kind == 10 first
+// let LLVM fuse 24 read bytes into 3 wide loads and inline stores with minimal bounds checks.
 fn apply_deferred_hot(
     mut data: List[byte],
     atom_size: int,
@@ -389,7 +389,21 @@ fn apply_deferred_hot(
     raw: List[byte],
     count: int,
 ) -> int {
-    if data.len < atom_size || count < 0 || count * 24 > raw.len || sym_base < 0 { return 0 }
+    if atom_size < 8 ||
+        data.len < atom_size ||
+        count < 0 ||
+        count * 24 > raw.len ||
+        sym_base < 0 ||
+        sym_base > flags.len ||
+        sym_base > addrs.len {
+        return 0
+    }
+    let lim = (atom_size - 8) as u64
+    let fl_rem = (flags.len - sym_base) as u64
+    let ad_rem = (addrs.len - sym_base) as u64
+    var max_sidx = sym_limit
+    if fl_rem < max_sidx { max_sidx = fl_rem }
+    if ad_rem < max_sidx { max_sidx = ad_rem }
     var p: int = 0
     for i in 0..count {
         if p < 0 || p > raw.len - 24 { return i }
@@ -418,28 +432,24 @@ fn apply_deferred_hot(
             raw[p + 22] as int as u64 << 48 |
             raw[p + 23] as int as u64 << 56
         p += 24
-        let kind = (info & 4294967295) as int
-        if kind != 10 && kind != 1 { return i }
+        if off_u > lim { return i }
         let sidx = info >> 32
-        if sidx >= sym_limit { return i }
-        let width = if kind == 1 then 8 else 4
-        if off_u > atom_size as u64 { return i }
-        let off = off_u as int
-        if width > atom_size - off || off > data.len - width { return i }
+        if sidx >= max_sidx { return i }
         let sym = sym_base + sidx as int
         if flags[sym] > 1 as byte { return i }
         let fv = addrs[sym]
         let uval = (fv as wrapping[u64] + add_u as wrapping[u64]) as u64
         let neg = add_u >= 9223372036854775808
         if neg != (uval < fv) { return i }
-        let o = off as wrapping[int]
+        let kind = (info & 4294967295) as int
+        let o = off_u as int as wrapping[int]
         if kind == 10 {
             if uval > 4294967295 { return i }
             data[(o + 3) as int] = (uval >> 24 & 255) as int as byte
             data[(o + 2) as int] = (uval >> 16 & 255) as int as byte
             data[(o + 1) as int] = (uval >> 8 & 255) as int as byte
             data[o as int] = (uval & 255) as int as byte
-        } else {
+        } else if kind == 1 {
             data[(o + 7) as int] = (uval >> 56 & 255) as int as byte
             data[(o + 6) as int] = (uval >> 48 & 255) as int as byte
             data[(o + 5) as int] = (uval >> 40 & 255) as int as byte
@@ -448,6 +458,8 @@ fn apply_deferred_hot(
             data[(o + 2) as int] = (uval >> 16 & 255) as int as byte
             data[(o + 1) as int] = (uval >> 8 & 255) as int as byte
             data[o as int] = (uval & 255) as int as byte
+        } else {
+            return i
         }
     }
     -1
@@ -807,7 +819,7 @@ pub fn patch_deferred_atom(
     var done: int = 0
     var failure = List[str]()
     while done < total_entries {
-        let chunk = if total_entries - done > 4096 then 4096 else total_entries - done
+        let chunk = if total_entries - done > 20480 then 20480 else total_entries - done
         region dbg_chunk {
             for _ in 0..1 {
                 let raw = binary.read(

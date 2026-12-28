@@ -1598,17 +1598,23 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
                                         rsize,
                                     )?
                                 } else if rsize >= 96 {
-                                    rela_records_zero(
-                                        mut l.relocs,
-                                        l.machine,
-                                        l.atoms[a].size,
-                                        s,
-                                        oi,
-                                        a,
-                                        link,
-                                        win_raw[wi][base..base + rsize],
-                                        rsize,
-                                    )?
+                                    var dfail = List[str]()
+                                    region dec_tmp {
+                                        rela_records_zero(
+                                            mut l.relocs,
+                                            l.machine,
+                                            l.atoms[a].size,
+                                            s,
+                                            oi,
+                                            a,
+                                            link,
+                                            win_raw[wi][base..base + rsize],
+                                            rsize,
+                                        ) else |e| match e {
+                                            Bad(why) => { (mut dfail).push(copy why) },
+                                        }
+                                    }
+                                    if dfail.len > 0 { return Bad(dfail[0]) }
                                 } else {
                                     rela_records_slice(
                                         mut l.relocs,
@@ -1785,10 +1791,12 @@ pub fn load_plan(mut l: Layout, s: resolve.State, skip_unreloc: bool) -> () ! {B
         }
         return
     }
+    var todo = List[int]()
+    var disk_todo = List[int]()
     for oi in 0..l.object_atoms.len - 1 {
         let lo = l.object_atoms[oi]
         let hi = l.object_atoms[oi + 1]
-        var todo = List[int]()
+        (mut todo).reset()
         for a in lo..hi {
             if !l.atoms[a].live ||
                 l.atoms[a].kind == 8 ||
@@ -1806,7 +1814,7 @@ pub fn load_plan(mut l: Layout, s: resolve.State, skip_unreloc: bool) -> () ! {B
         let raw_len = if s.object_raw.len == s.objects.len then s.object_raw[oi].len else 0
         let tail_len = if s.object_tail.len == s.objects.len then s.object_tail[oi].len else 0
         let tail_off = if tail_len > 0 then s.object_tail_off[oi] else 0
-        var disk_todo = List[int]()
+        (mut disk_todo).reset()
         if raw_len > 0 || tail_len > 0 {
             for a in todo {
                 let si = l.atoms[a].index
@@ -1822,7 +1830,7 @@ pub fn load_plan(mut l: Layout, s: resolve.State, skip_unreloc: bool) -> () ! {B
                 }
             }
         } else {
-            disk_todo = todo
+            for a in todo { (mut disk_todo).push(a) }
         }
         if disk_todo.len == 0 { continue }
         let file = copy s.objects[oi].file
@@ -1855,29 +1863,25 @@ pub fn load_plan(mut l: Layout, s: resolve.State, skip_unreloc: bool) -> () ! {B
                 l.atoms[a0].data = binary.read(file, span_off, s0_size)?
             } else {
                 var failure = List[str]()
-                var parts = copy region loading {
-                    var out = List[List[byte]]()
-                    (mut out).reserve(q - p)
-                    let raw = binary.read(file, span_off, span_end - span_off) else |e| match e {
-                        Bad(why) => { (mut failure).push(copy why); List[byte]() },
-                    }
-                    if failure.len == 0 {
+                region loading {
+                    for _ in 0..1 {
+                        let raw = binary.read(
+                            file,
+                            span_off,
+                            span_end - span_off,
+                        ) else |e| match e {
+                            Bad(why) => { (mut failure).push(copy why); break },
+                        }
                         for k in p..q {
                             let ak = disk_todo[k]
                             let sk_idx = l.atoms[ak].index
                             let rel = s.objects[oi].image.sections[sk_idx].off - span_off
                             let sz = s.objects[oi].image.sections[sk_idx].size
-                            (mut out).push(raw[rel..rel + sz])
+                            l.atoms[ak].data = copy raw[rel..rel + sz]
                         }
                     }
-                    out
                 }
                 if failure.len > 0 { return Bad(failure[0]) }
-                var k = q
-                while k > p {
-                    k -= 1
-                    l.atoms[disk_todo[k]].data = (mut parts).pop() else List[byte]()
-                }
             }
             p = q
         }

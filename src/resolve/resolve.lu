@@ -570,16 +570,36 @@ fn parse_object_large(mut s: State, f: binary.Input, label: str, pre_head: List[
     var grp_sig_links = List[int]()
     var grp_sig_infos = List[int]()
     var shared_symtab: int = -1
+    var meta_lo = f.size
+    var meta_hi: int = 0
+    if image.names > 0 && image.names < nsec {
+        let off = image.sections[image.names].off
+        let end = off + image.sections[image.names].size
+        if off < meta_lo { meta_lo = off }
+        if end > meta_hi { meta_hi = end }
+    }
     for si in 0..nsec {
         let sk = image.sections[si].kind
         if sk == 17 {
             has_grp = true
             (mut grp_sig_links).push(image.sections[si].link)
             (mut grp_sig_infos).push(image.sections[si].info)
-        } else if sk == 2 && image.names > 0 && image.sections[si].link == image.names {
-            shared_symtab = si
+        } else if sk == 2 {
+            if image.names > 0 && image.sections[si].link == image.names { shared_symtab = si }
+            let soff = image.sections[si].off
+            let send = soff + image.sections[si].size
+            if soff < meta_lo { meta_lo = soff }
+            if send > meta_hi { meta_hi = send }
+            let sl = image.sections[si].link
+            if sl > 0 && sl < nsec && image.sections[sl].kind == 3 {
+                let toff = image.sections[sl].off
+                let tend = toff + image.sections[sl].size
+                if toff < meta_lo { meta_lo = toff }
+                if tend > meta_hi { meta_hi = tend }
+            }
         }
     }
+    let use_meta_buf = meta_hi > meta_lo && meta_hi - meta_lo <= 114688
     var sym = Symbol {
         name: "",
         object: obj,
@@ -595,6 +615,12 @@ fn parse_object_large(mut s: State, f: binary.Input, label: str, pre_head: List[
     var parse_fail = List[str]()
     region shstr_r {
         for _ in 0..1 {
+            var meta_buf = List[byte]()
+            if use_meta_buf {
+                meta_buf = binary.read(f, meta_lo, meta_hi - meta_lo) else |e| match e {
+                    Bad(why) => { (mut parse_fail).push(copy why); break },
+                }
+            }
             var shraw = List[byte]()
             var sh_ascii = false
             var shared_text = ""
@@ -614,8 +640,13 @@ fn parse_object_large(mut s: State, f: binary.Input, label: str, pre_head: List[
             } else {
                 let ns_off = image.sections[image.names].off
                 let ns_size = image.sections[image.names].size
-                shraw = binary.read(f, ns_off, ns_size) else |e| match e {
-                    Bad(why) => { (mut parse_fail).push(copy why); break },
+                shraw = if use_meta_buf && ns_off >= meta_lo && ns_off + ns_size <= meta_hi {
+                    let rel = ns_off - meta_lo
+                    meta_buf[rel..rel + ns_size]
+                } else {
+                    binary.read(f, ns_off, ns_size) else |e| match e {
+                        Bad(why) => { (mut parse_fail).push(copy why); break },
+                    }
                 }
                 let slen = shraw.len
                 sh_ascii = binary.is_ascii(shraw)
@@ -769,8 +800,13 @@ fn parse_object_large(mut s: State, f: binary.Input, label: str, pre_head: List[
                 if s_link != cur_str_sec {
                     let st_off = image.sections[s_link].off
                     let st_size = image.sections[s_link].size
-                    str_raw = binary.read(f, st_off, st_size) else |e| match e {
-                        Bad(why) => { (mut parse_fail).push(copy why); break },
+                    str_raw = if use_meta_buf && st_off >= meta_lo && st_off + st_size <= meta_hi {
+                        let rel = st_off - meta_lo
+                        meta_buf[rel..rel + st_size]
+                    } else {
+                        binary.read(f, st_off, st_size) else |e| match e {
+                            Bad(why) => { (mut parse_fail).push(copy why); break },
+                        }
                     }
                     str_ascii = binary.is_ascii(str_raw)
                     cur_str_sec = s_link
@@ -815,12 +851,17 @@ fn parse_object_large(mut s: State, f: binary.Input, label: str, pre_head: List[
                     let n = if count - chunk_first > 4096 then 4096 else count - chunk_first
                     region sym_chunk {
                         for _ in 0..1 {
-                            let sym_raw = binary.read(
-                                f,
-                                s_off + chunk_first * 24,
-                                n * 24,
-                            ) else |e| match e {
-                                Bad(why) => { (mut parse_fail).push(copy why); break },
+                            let c_off = s_off + chunk_first * 24
+                            let c_len = n * 24
+                            let sym_raw = if use_meta_buf &&
+                                c_off >= meta_lo &&
+                                c_off + c_len <= meta_hi {
+                                let rel = c_off - meta_lo
+                                meta_buf[rel..rel + c_len]
+                            } else {
+                                binary.read(f, c_off, c_len) else |e| match e {
+                                    Bad(why) => { (mut parse_fail).push(copy why); break },
+                                }
                             }
                             if ascii {
                                 var p: int = 0
@@ -1465,31 +1506,17 @@ fn parse_object_entry(
                     cached_raw = true
                 } else {
                     // Retain the leading non-debug prefix (< min_debug) and optional small tail
-                    // (> max_debug, <= 4 KiB) so .eh_frame and RELA sections placed after .debug_*
-                    // in small archive members are served from memory without extra pread64 calls.
+                    // (>= min_debug, <= 4 KiB) so .comment/.eh_frame and non-debug RELA sections
+                    // placed after .debug_* (even before .rela.debug_*) are served from memory.
                     var min_debug = whole.len
-                    var max_debug: int = 0
                     for si in 1..sections.len {
                         let sk = sections[si].kind
-                        if sk == 2 || sk == 3 || sk == 8 || sk == 17 { continue }
-                        if sk == 4 {
-                            let ti = sections[si].info
-                            if ti <= 0 || ti >= sections.len { continue }
-                            let tnm = names[ti]
-                            if (s.strip_debug || sections[ti].flags & 2 == 0) &&
-                                (tnm.starts_with(".debug_") || tnm.starts_with(".zdebug_")) {
-                                let d_end = sections[si].off + sections[si].size
-                                if sections[si].off < min_debug { min_debug = sections[si].off }
-                                if d_end > max_debug { max_debug = d_end }
-                            }
-                            continue
-                        }
+                        if sk == 2 || sk == 3 || sk == 4 || sk == 8 || sk == 17 { continue }
                         let nm = names[si]
                         if (s.strip_debug || sections[si].flags & 2 == 0) &&
-                            (nm.starts_with(".debug_") || nm.starts_with(".zdebug_")) {
-                            let d_end = sections[si].off + sections[si].size
-                            if sections[si].off < min_debug { min_debug = sections[si].off }
-                            if d_end > max_debug { max_debug = d_end }
+                            (nm.starts_with(".debug_") || nm.starts_with(".zdebug_")) &&
+                            sections[si].off < min_debug {
+                            min_debug = sections[si].off
                         }
                     }
                     var keep_end: int = 0
@@ -1513,7 +1540,7 @@ fn parse_object_entry(
                             let end = off + sections[si].size
                             if end <= min_debug {
                                 if end > keep_end { keep_end = end }
-                            } else if max_debug > 0 && off >= max_debug {
+                            } else if off >= min_debug {
                                 if off < tail_lo { tail_lo = off }
                                 if end > tail_hi { tail_hi = end }
                             }
@@ -1529,7 +1556,7 @@ fn parse_object_entry(
                         let end = off + sections[si].size
                         if end <= min_debug {
                             if end > keep_end { keep_end = end }
-                        } else if max_debug > 0 && off >= max_debug {
+                        } else if off >= min_debug {
                             if off < tail_lo { tail_lo = off }
                             if end > tail_hi { tail_hi = end }
                         }
@@ -1635,6 +1662,9 @@ fn library_load(mut sc: ArchiveScratch, f: binary.Input, path: str) -> int ! {Ba
                         (mut failure).push("truncated archive index offsets")
                         break
                     }
+                    (mut sc.pub_names).reserve(n)
+                    (mut sc.pub_members).reserve(n)
+                    (mut sc.pub_hashes).reserve(n)
                     let str_start = 4 + n * 4
                     var local_members = List[int]()
                     (mut local_members).reserve(n)
@@ -1804,6 +1834,9 @@ fn library_load(mut sc: ArchiveScratch, f: binary.Input, path: str) -> int ! {Ba
                             (mut failure).push("truncated archive index offsets")
                             break
                         }
+                        (mut sc.pub_names).reserve(n)
+                        (mut sc.pub_members).reserve(n)
+                        (mut sc.pub_hashes).reserve(n)
                         (mut local_members).reserve(n)
                         var cap: int = 64
                         var slots = List[int]()
@@ -2143,6 +2176,208 @@ pub fn run_link(mut s: State, p: front.Plan) -> () ! {Bad(str)} {
     s.cache_small_raw = !p.resolve_only && p.provenance == "none"
     s.record_pulls = p.resolve_only || p.provenance != "none"
     run_inner(mut s, p)?
+}
+
+/// Resolve the ordered plan for a link invocation whose long-lived state lives in `out_reg`,
+/// keeping transient archive indexes and lazy lookup tables in a scoped region freed wholesale
+/// before layout begins so its chunks return to the thread-local pool.
+pub fn run_link_in(mut s: State, p: front.Plan, out_reg: region) -> () ! {Bad(str)} {
+    s.strip_debug = p.strip != "none"
+    s.skip_local_names = p.strip == "all" && !p.resolve_only && p.provenance == "none"
+    s.canonical_sections = !p.resolve_only &&
+        p.provenance == "none" &&
+        p.hot.len == 0 &&
+        p.cold.len == 0 &&
+        p.script.len == 0
+    s.cache_small_raw = !p.resolve_only && p.provenance == "none"
+    s.record_pulls = p.resolve_only || p.provenance != "none"
+    run_inner_in(mut s, p, out_reg)?
+}
+
+fn run_inner_in(mut s: State, p: front.Plan, out_reg: region) -> () ! {Bad(str)} {
+    in out_reg {
+        if p.script.len != 0 {
+            let file = opened(mut s, p.script)?
+            script.validate_input(file)?
+        }
+        // wolf's placement scripts are link inputs too: hashed, and held to their profile.
+        if p.hot.len != 0 {
+            let file = opened(mut s, p.hot)?
+            script.validate_input_as(file, "hot", 0)?
+        }
+        if p.cold.len != 0 {
+            let file = opened(mut s, p.cold)?
+            script.validate_input_as(file, "cold", p.page)?
+        }
+        for name in p.undefined { demand(mut s, name, -1)? }
+        for def in p.definitions {
+            let parts = def.split("=")
+            if parts[0] == parts[1] { return Bad("self-referential --defsym {def}") }
+            s.aliases[parts[0]] = parts[1]
+            (mut s.alias_names).push(parts[0])
+        }
+    }
+    var failure = List[str]()
+    region ar_reg {
+        var sc = ArchiveScratch {
+            lazy: nameidx.names(),
+            lazy_entries: List[Lazy](),
+            libraries: List[Library](),
+            idx_holder: List[str](),
+            pub_names: List[str](),
+            pub_members: List[int](),
+            pub_hashes: List[int](),
+            last_idx_size: 0,
+            last_parent: -1,
+        }
+        var group_starts = List[int]()
+        var stk_cur = List[int]()
+        var stk_end = List[int]()
+        for token in p.ordered {
+            if token == "--start-group" { (mut group_starts).push(sc.libraries.len); continue }
+            if token == "--end-group" {
+                let start = (mut group_starts).pop() else {
+                    (mut failure).push("unmatched --end-group")
+                    break
+                }
+                loop {
+                    var changed = false
+                    for id in start..sc.libraries.len {
+                        let c = scan(mut sc, id) else |e| match e {
+                            Bad(why) => { (mut failure).push(copy why); break },
+                        }
+                        if c { changed = true }
+                    }
+                    if failure.len > 0 || !changed { break }
+                }
+                if failure.len > 0 { break }
+                continue
+            }
+            let path = in out_reg {
+                locate(p, token) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); "" },
+                }
+            }
+            if failure.len > 0 { break }
+            let f = in out_reg {
+                opened(mut s, path) else |e| match e {
+                    Bad(why) => {
+                        (mut failure).push(copy why)
+                        binary.Input { fd: -1, base: 0, size: 0 }
+                    },
+                }
+            }
+            if failure.len > 0 { break }
+            let magic = binary.read(f, 0, if f.size < 8 then f.size else 8) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            var pub_count: int = 0
+            var lib: int = -1
+            var pi: int = 0
+            if magic.len == 8 && magic[0] == 33 as byte {
+                pub_count = library_load(mut sc, f, path) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+                lib = sc.libraries.len - 1
+                if pub_count > 0 && sc.last_idx_size > 114688 {
+                    in out_reg {
+                        if nameidx.count(s.globals) < 4096 {
+                            nameidx.reserve_for(mut s.globals, 4096)
+                        }
+                        if s.sym_cap < 26000 { reserve_symbols(mut s, 26000) }
+                    }
+                }
+            } else {
+                let first = in out_reg {
+                    parse_object_entry(
+                        mut s,
+                        f,
+                        path,
+                        false,
+                        0,
+                        0,
+                        List[byte](),
+                        -1,
+                        "",
+                    ) else |e| match e {
+                        Bad(why) => { (mut failure).push(copy why); -1 },
+                    }
+                }
+                if failure.len > 0 { break }
+                if first < s.symbols.len {
+                    (mut stk_cur).push(first)
+                    (mut stk_end).push(s.symbols.len)
+                }
+            }
+            var pending_entry: int = -1
+            var pending_sym = ""
+            while pending_entry >= 0 || stk_cur.len > 0 || pi < pub_count {
+                if pending_entry >= 0 {
+                    let pe = pending_entry
+                    pending_entry = -1
+                    let p_lib = sc.lazy_entries[pe].library
+                    let p_mem = sc.lazy_entries[pe].member
+                    let p_hdr = sc.libraries[p_lib].member_offs[p_mem]
+                    let p_file = copy sc.libraries[p_lib].file
+                    let p_nmem = sc.libraries[p_lib].member_offs.len
+                    let p_path = in out_reg { "{sc.libraries[p_lib].path}" }
+                    let first = in out_reg {
+                        parse_object_entry(
+                            mut s,
+                            p_file,
+                            p_path,
+                            true,
+                            p_hdr,
+                            p_nmem,
+                            sc.libraries[p_lib].index.names_raw,
+                            sc.last_parent,
+                            pending_sym,
+                        ) else |e| match e {
+                            Bad(why) => { (mut failure).push(copy why); -1 },
+                        }
+                    }
+                    if failure.len > 0 { break }
+                    if first < s.symbols.len {
+                        (mut stk_cur).push(first)
+                        (mut stk_end).push(s.symbols.len)
+                    }
+                    continue
+                }
+                if stk_cur.len > 0 {
+                    let top = stk_cur.len - 1
+                    let id = stk_cur[top]
+                    if id + 1 >= stk_end[top] {
+                        let _ = (mut stk_cur).pop()
+                        let _ = (mut stk_end).pop()
+                    } else {
+                        stk_cur[top] = id + 1
+                    }
+                    let need = in out_reg {
+                        define_step(mut s, id) else |e| match e {
+                            Bad(why) => { (mut failure).push(copy why); -1 },
+                        }
+                    }
+                    if failure.len > 0 { break }
+                    if need >= 0 {
+                        let ent = pick_lazy_sym(mut sc, s, need)
+                        if ent >= 0 {
+                            pending_entry = ent
+                            if s.record_pulls { pending_sym = s.symbols[need].name }
+                        }
+                    }
+                    continue
+                }
+                let ent = publish_one(mut sc, s, lib, pi)
+                if ent >= 0 {
+                    pending_entry = ent
+                    if s.record_pulls { pending_sym = in out_reg { "{sc.pub_names[pi]}" } }
+                }
+                pi += 1
+            }
+            if failure.len > 0 { break }
+        }
+    }
+    if failure.len > 0 { return Bad(failure[0]) }
 }
 
 fn run_inner(mut s: State, p: front.Plan) -> () ! {Bad(str)} {
