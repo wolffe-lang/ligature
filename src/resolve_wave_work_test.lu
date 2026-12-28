@@ -1,0 +1,311 @@
+//! member: false
+
+use front
+use resolve
+use writer
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_be32(mut out: List[byte], value: int) {
+    (mut out).push((value >> 24 & 255) as byte)
+    (mut out).push((value >> 16 & 255) as byte)
+    (mut out).push((value >> 8 & 255) as byte)
+    (mut out).push((value & 255) as byte)
+}
+
+fn push_padded(mut out: List[byte], text: str, width: int) {
+    let bs = text.bytes()
+    for b in bs { (mut out).push(b) }
+    var i = bs.len
+    while i < width { (mut out).push(32 as byte); i += 1 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+fn build_obj(defs: List[str], undefs: List[str]) -> List[byte] {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let text_name = shstr.len
+    push_bytes(mut shstr, ".text")
+    (mut shstr).push(0 as byte)
+    let shstr_name = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let symtab_name = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let strtab_name = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    var symtab = List[byte]()
+    for _ in 0..24 { (mut symtab).push(0 as byte) }
+    for name in defs {
+        let ni = strtab.len
+        push_bytes(mut strtab, name)
+        (mut strtab).push(0 as byte)
+        push_le(mut symtab, ni as u64, 4)
+        push_le(mut symtab, 18, 1)
+        push_le(mut symtab, 0, 1)
+        push_le(mut symtab, 1, 2)
+        push_le(mut symtab, 0, 8)
+        push_le(mut symtab, 1, 8)
+    }
+    for name in undefs {
+        let ni = strtab.len
+        push_bytes(mut strtab, name)
+        (mut strtab).push(0 as byte)
+        push_le(mut symtab, ni as u64, 4)
+        push_le(mut symtab, 16, 1)
+        push_le(mut symtab, 0, 1)
+        push_le(mut symtab, 0, 2)
+        push_le(mut symtab, 0, 8)
+        push_le(mut symtab, 0, 8)
+    }
+
+    var code: List[byte] = [
+        184 as byte,
+        60 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        49 as byte,
+        255 as byte,
+        15 as byte,
+        5 as byte,
+        195 as byte,
+    ]
+    let shnum: int = 5
+    let code_off: int = 64
+    let shstr_off: int = 80
+    let symtab_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let strtab_off = symtab_off + symtab.len
+    let shoff = (strtab_off + strtab.len + 7) / 8 * 8
+
+    var out = List[byte]()
+    (mut out).reserve(shoff + shnum * 64)
+    (mut out).push(127 as byte)
+    (mut out).push(69 as byte)
+    (mut out).push(76 as byte)
+    (mut out).push(70 as byte)
+    (mut out).push(2 as byte)
+    (mut out).push(1 as byte)
+    (mut out).push(1 as byte)
+    for _ in 0..9 { (mut out).push(0 as byte) }
+    push_le(mut out, 1, 2)
+    push_le(mut out, 62, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, 0, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, shoff as u64, 8)
+    push_le(mut out, 0, 4)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 64, 2)
+    push_le(mut out, shnum as u64, 2)
+    push_le(mut out, 2, 2)
+
+    for b in code { (mut out).push(b) }
+    while out.len < shstr_off { (mut out).push(0 as byte) }
+    for b in shstr { (mut out).push(b) }
+    while out.len < symtab_off { (mut out).push(0 as byte) }
+    for b in symtab { (mut out).push(b) }
+    for b in strtab { (mut out).push(b) }
+    while out.len < shoff { (mut out).push(0 as byte) }
+
+    push_shdr(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut out, text_name, 1, 6, code_off, code.len, 0, 0, 16, 0)
+    push_shdr(mut out, shstr_name, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut out, symtab_name, 2, 0, symtab_off, symtab.len, 4, 1, 8, 24)
+    push_shdr(mut out, strtab_name, 3, 0, strtab_off, strtab.len, 0, 0, 1, 0)
+    out
+}
+
+fn build_archive(
+    member_names: List[str],
+    member_bodies: List[List[byte]],
+    sym_names: List[str],
+    sym_members: List[int],
+) -> List[byte] {
+    var str_bytes = List[byte]()
+    for nm in sym_names { push_bytes(mut str_bytes, nm); (mut str_bytes).push(0 as byte) }
+    let idx_size = 4 + sym_names.len * 4 + str_bytes.len
+    let idx_padded = idx_size + idx_size % 2
+    var member_offs = List[int]()
+    var cur = 8 + 60 + idx_padded
+    for body in member_bodies {
+        (mut member_offs).push(cur)
+        cur += 60 + body.len + body.len % 2
+    }
+
+    var out = List[byte]()
+    (mut out).reserve(cur)
+    push_bytes(mut out, "!<arch>\n")
+    push_padded(mut out, "/", 16)
+    push_padded(mut out, "0", 12)
+    push_padded(mut out, "0", 6)
+    push_padded(mut out, "0", 6)
+    push_padded(mut out, "0", 8)
+    push_padded(mut out, "{idx_size}", 10)
+    (mut out).push(96 as byte)
+    (mut out).push(10 as byte)
+    push_be32(mut out, sym_names.len)
+    for m in sym_members { push_be32(mut out, member_offs[m]) }
+    for b in str_bytes { (mut out).push(b) }
+    if idx_size % 2 == 1 { (mut out).push(10 as byte) }
+
+    for i in 0..member_bodies.len {
+        push_padded(mut out, "{member_names[i]}/", 16)
+        push_padded(mut out, "0", 12)
+        push_padded(mut out, "0", 6)
+        push_padded(mut out, "0", 6)
+        push_padded(mut out, "100644", 8)
+        push_padded(mut out, "{member_bodies[i].len}", 10)
+        (mut out).push(96 as byte)
+        (mut out).push(10 as byte)
+        for b in member_bodies[i] { (mut out).push(b) }
+        if member_bodies[i].len % 2 == 1 { (mut out).push(10 as byte) }
+    }
+    out
+}
+
+fn measure_resolve(args: List[str]) -> (int, List[str]) ! {Bad(str)} {
+    let plan = front.parse(args)?
+    var res_bytes: int = 0
+    var labels = List[str]()
+    var failure = List[str]()
+    region res_r {
+        var state = resolve.empty()
+        defer resolve.finish(state)
+        for _ in 0..1 {
+            resolve.run_link(mut state, plan) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            for obj in state.objects { (mut labels).push(copy obj.label) }
+            res_bytes = region_bytes(res_r)
+        }
+    }
+    if failure.len > 0 { return Bad(failure[0]) }
+    (res_bytes, labels)
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let main_path = "target/wave-main.o"
+    let lib1_path = "target/wave-lib1.a"
+    let lib2_path = "target/wave-lib2.a"
+    let out_path = "target/wave-out.elf"
+
+    // Wave 0: m0..m3 demanded by main; Wave 1: m4..m9 demanded by Wave 0;
+    // Wave 2: m10..m15 demanded by Wave 1. Plus 2,048 duplicate symbols in lib2.
+    let main_obj = build_obj(["_start"], ["w0_0", "w0_1", "w0_2", "w0_3"])
+    var mnames = List[str]()
+    var mbodies = List[List[byte]]()
+    var snames = List[str]()
+    var smems = List[int]()
+    for i in 0..4 {
+        let nm = "w0_{i}"
+        var u = List[str]()
+        if i == 0 { (mut u).push("w1_0"); (mut u).push("w1_1") }
+        if i == 1 { (mut u).push("w1_2"); (mut u).push("w1_3") }
+        if i == 2 { (mut u).push("w1_4") }
+        if i == 3 { (mut u).push("w1_5") }
+        (mut mnames).push("m{i}.o")
+        (mut mbodies).push(build_obj([nm], u))
+        (mut snames).push(nm)
+        (mut smems).push(i)
+    }
+    for i in 0..6 {
+        let nm = "w1_{i}"
+        (mut mnames).push("m{4 + i}.o")
+        (mut mbodies).push(build_obj([nm], ["w2_{i}"]))
+        (mut snames).push(nm)
+        (mut smems).push(4 + i)
+    }
+    for i in 0..6 {
+        let nm = "w2_{i}"
+        (mut mnames).push("m{10 + i}.o")
+        (mut mbodies).push(build_obj([nm], List[str]()))
+        (mut snames).push(nm)
+        (mut smems).push(10 + i)
+    }
+    // Add 2,048 extra unused symbols to test transient archive index memory release.
+    for i in 0..2048 {
+        (mut snames).push("extra_archive_symbol_padding_{i}")
+        (mut smems).push(i % 16)
+    }
+    let ar_bytes = build_archive(mnames, mbodies, snames, smems)
+    fs_write_bytes(main_path, main_obj) else |_| { return Bad("cannot write wave-main.o") }
+    fs_write_bytes(lib1_path, ar_bytes) else |_| { return Bad("cannot write wave-lib1.a") }
+    fs_write_bytes(lib2_path, ar_bytes) else |_| { return Bad("cannot write wave-lib2.a") }
+    defer fs_remove(main_path) else |_| {}
+    defer fs_remove(lib1_path) else |_| {}
+    defer fs_remove(lib2_path) else |_| {}
+    defer fs_remove(out_path) else |_| {}
+
+    let (b1, labels1) = measure_resolve(
+        ["-nostdlib", "--strip-all", "-o", out_path, main_path, lib1_path],
+    )?
+    let (b2, labels2) = measure_resolve(
+        ["-nostdlib", "--strip-all", "-o", out_path, main_path, lib1_path, lib2_path],
+    )?
+    assert(labels1.len == 17)
+    assert(labels2.len == 17)
+    for i in 0..17 { assert(labels1[i] == labels2[i]) }
+
+    // Link end-to-end and verify executable output.
+    let plan = front.parse(["-nostdlib", "--strip-all", "-o", out_path, main_path, lib1_path])?
+    var state = resolve.empty()
+    defer resolve.finish(state)
+    resolve.run_link(mut state, plan)?
+    resolve.settle(mut state)
+    writer.link(state, plan, "ligature test")?
+    writer.verify_output(out_path)?
+
+    // Scanning lib2 (whose 2,064 symbols are already published by lib1) must release its transient
+    // archive index arrays instead of retaining > 100 KiB in resolve's region.
+    let extra_bytes = b2 - b1
+    assert(extra_bytes < 16384)
+    print(
+        "resolve-wave-work: 17 objects across 3 waves, duplicate-index delta={extra_bytes} bytes; 0 SKIP",
+    )
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
