@@ -553,16 +553,98 @@ fn read_rela_span(
     let raw = binary.read(s.objects[oi].file, span_off, span_len)?
     for k in lo..hi {
         let si = pending_sec[k]
-        rela_records_slice(
-            mut l,
-            s,
-            oi,
-            pending_atom[k],
-            s.objects[oi].image.sections[si].link,
-            raw,
-            s.objects[oi].image.sections[si].off - span_off,
-            s.objects[oi].image.sections[si].size,
-        )?
+        let base = s.objects[oi].image.sections[si].off - span_off
+        let size = s.objects[oi].image.sections[si].size
+        let link = s.objects[oi].image.sections[si].link
+        if base == 0 {
+            rela_records_zero(mut l, s, oi, pending_atom[k], link, raw, size)?
+        } else if size >= 96 {
+            rela_records_zero(mut l, s, oi, pending_atom[k], link, raw[base..base + size], size)?
+        } else {
+            rela_records_slice(mut l, s, oi, pending_atom[k], link, raw, base, size)?
+        }
+    }
+}
+
+// Fast zero-based RELA decoder: constant start offset `p = 0` allows LLVM to eliminate bounds
+// checks and fuse 24-byte entries into three 64-bit loads.
+fn rela_records_zero(
+    mut l: Layout,
+    s: resolve.State,
+    oi: int,
+    atom: int,
+    link: int,
+    raw: List[byte],
+    size: int,
+) -> () ! {Bad(str)} {
+    let atom_size = l.atoms[atom].size
+    let count = size / 24
+    let sym_base = if link >= 0 && link < s.objects[oi].symbol_base.len {
+        s.objects[oi].symbol_base[link]
+    } else {
+        -1
+    }
+    let sym_limit = if sym_base >= 0 {
+        (s.objects[oi].image.sections[link].size / 24) as u64
+    } else {
+        0
+    }
+    var p: int = 0
+    for _ in 0..count {
+        if p < 0 || p > raw.len - 24 { return Bad("truncated range (gABI ch.4)") }
+        let off_u = raw[p] as int as u64 |
+            raw[p + 1] as int as u64 << 8 |
+            raw[p + 2] as int as u64 << 16 |
+            raw[p + 3] as int as u64 << 24 |
+            raw[p + 4] as int as u64 << 32 |
+            raw[p + 5] as int as u64 << 40 |
+            raw[p + 6] as int as u64 << 48 |
+            raw[p + 7] as int as u64 << 56
+        let info = raw[p + 8] as int as u64 |
+            raw[p + 9] as int as u64 << 8 |
+            raw[p + 10] as int as u64 << 16 |
+            raw[p + 11] as int as u64 << 24 |
+            raw[p + 12] as int as u64 << 32 |
+            raw[p + 13] as int as u64 << 40 |
+            raw[p + 14] as int as u64 << 48 |
+            raw[p + 15] as int as u64 << 56
+        let add_u = raw[p + 16] as int as u64 |
+            raw[p + 17] as int as u64 << 8 |
+            raw[p + 18] as int as u64 << 16 |
+            raw[p + 19] as int as u64 << 24 |
+            raw[p + 20] as int as u64 << 32 |
+            raw[p + 21] as int as u64 << 40 |
+            raw[p + 22] as int as u64 << 48 |
+            raw[p + 23] as int as u64 << 56
+        p += 24
+        let kind = (info & 4294967295) as int
+        if !supported(l.machine, kind) {
+            if l.machine == 183 {
+                return Bad("unsupported AArch64 relocation {kind} (AAELF64 2025Q1 section 6)")
+            }
+            return Bad("unsupported R_X86_64 relocation {kind} (AMD64 psABI table 4.9)")
+        }
+        let sidx = info >> 32
+        if sym_base < 0 || sidx >= sym_limit {
+            return Bad("relocation symbol index outside table")
+        }
+        let symbol = sym_base + sidx as int
+        let width = if kind == 1 || kind == 17 || kind == 257 then 8 else 4
+        if off_u > atom_size as u64 { return Bad("offset exceeds input (gABI ch.4)") }
+        let offset = off_u as int
+        if width > atom_size - offset { return Bad("relocation extends past section") }
+        let addend = if add_u <= 9223372036854775807 {
+            add_u as int
+        } else {
+            -1 - (18446744073709551615 - add_u) as int
+        }
+        (mut l.relocs).push(Reloc {
+            atom: atom,
+            offset: offset,
+            symbol: symbol,
+            kind: kind,
+            addend: addend,
+        })
     }
 }
 

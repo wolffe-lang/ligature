@@ -382,6 +382,7 @@ struct Sink {
     content: sha256.State,
     zeros: List[byte],
     staged: List[byte],
+    staged_len: int,
     at: int,
     failed: bool,
 }
@@ -391,7 +392,10 @@ fn sink(hashing: bool, fd: int) -> Sink {
     (mut zeros).reserve(16384)
     for _ in 0..16384 { (mut zeros).push(0 as byte) }
     var staged = List[byte]()
-    (mut staged).reserve(114688)
+    if fd >= 0 {
+        (mut staged).reserve(114688)
+        for _ in 0..114688 { (mut staged).push(0 as byte) }
+    }
     Sink {
         hashing: hashing,
         fd: fd,
@@ -399,9 +403,21 @@ fn sink(hashing: bool, fd: int) -> Sink {
         content: sha256.start(),
         zeros: zeros,
         staged: staged,
+        staged_len: 0,
         at: 0,
         failed: false,
     }
+}
+
+fn blit_bytes(mut dst: List[byte], base: int, src: List[byte]) {
+    let n = src.len
+    if base < 0 || n <= 0 || base > dst.len - n { return }
+    for i in 0..n { dst[base + i] = src[i] }
+}
+
+fn zero_bytes(mut dst: List[byte], base: int, n: int) {
+    if base < 0 || n <= 0 || base > dst.len - n { return }
+    for i in 0..n { dst[base + i] = 0 as byte }
 }
 
 // Write all of `data` to `fd` without copying through a heap Vec (`fs_write_some` borrows
@@ -424,9 +440,15 @@ fn write_all(fd: int, data: List[byte]) -> bool {
 }
 
 fn flush(mut k: Sink) {
-    if k.staged.len == 0 { return }
-    if !write_all(k.fd, k.staged) { k.failed = true }
-    (mut k.staged).reset()
+    let len = k.staged_len
+    if len == 0 { return }
+    let ok = if len == k.staged.len {
+        write_all(k.fd, k.staged)
+    } else {
+        region fl { write_all(k.fd, k.staged[0..len]) }
+    }
+    if !ok { k.failed = true }
+    k.staged_len = 0
 }
 
 // All of data, next in the file.
@@ -439,9 +461,10 @@ fn put(mut k: Sink, data: List[byte], manifest: bool) {
         if data.len >= 4096 {
             flush(mut k)
             if !write_all(k.fd, data) { k.failed = true }
-        } else {
-            if k.staged.len + data.len > 114688 { flush(mut k) }
-            for b in data { (mut k.staged).push(b) }
+        } else if data.len > 0 {
+            if k.staged_len + data.len > 114688 { flush(mut k) }
+            blit_bytes(mut k.staged, k.staged_len, data)
+            k.staged_len += data.len
         }
     }
     k.at += data.len
@@ -461,8 +484,9 @@ fn zeros(mut k: Sink, n: int, manifest: bool) {
                 }
             }
             if left > 0 {
-                if k.staged.len + left > 114688 { flush(mut k) }
-                for _ in 0..left { (mut k.staged).push(0 as byte) }
+                if k.staged_len + left > 114688 { flush(mut k) }
+                zero_bytes(mut k.staged, k.staged_len, left)
+                k.staged_len += left
             }
         }
         k.at += n
@@ -478,8 +502,9 @@ fn zeros(mut k: Sink, n: int, manifest: bool) {
                 flush(mut k)
                 if !write_all(k.fd, k.zeros) { k.failed = true }
             } else {
-                if k.staged.len + step > 114688 { flush(mut k) }
-                for _ in 0..step { (mut k.staged).push(0 as byte) }
+                if k.staged_len + step > 114688 { flush(mut k) }
+                zero_bytes(mut k.staged, k.staged_len, step)
+                k.staged_len += step
             }
         }
         left -= step

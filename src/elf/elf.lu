@@ -66,12 +66,11 @@ fn u64_le(bytes: List[byte], off: int) -> u64 {
 
 fn decode_sections_from(
     shraw: List[byte],
-    base: int,
     f: binary.Input,
     shnum: int,
     mut sections: List[Section],
 ) -> () ! {Bad(str)} {
-    var p: int = base
+    var p: int = 0
     for _ in 0..shnum {
         if p < 0 || p > shraw.len - 64 { return Bad("truncated range (gABI ch.4)") }
         let name_idx = (
@@ -196,7 +195,7 @@ fn parse_sections(f: binary.Input, shoff: int, shnum: int, mut sections: List[Se
                 let shraw = binary.read(f, shoff + first * 64, n * 64) else |e| match e {
                     Bad(why) => { (mut failure).push(copy why); break },
                 }
-                decode_sections_from(shraw, 0, f, n, mut sections) else |e| match e {
+                decode_sections_from(shraw, f, n, mut sections) else |e| match e {
                     Bad(why) => { (mut failure).push(copy why); break },
                 }
             }
@@ -322,7 +321,11 @@ pub fn parse_from_into(
     if names >= shnum && names != 0 { return Bad("e_shstrndx outside section table") }
     if shnum > 0 {
         (mut sections).reserve(shnum)
-        decode_sections_from(raw, shoff, f, shnum, mut sections)?
+        if shoff == 0 {
+            decode_sections_from(raw, f, shnum, mut sections)?
+        } else {
+            decode_sections_from(raw[shoff..shoff + shnum * 64], f, shnum, mut sections)?
+        }
     }
     if shnum > 0 && sections[0].kind != 0 { return Bad("section zero is not SHT_NULL") }
     if names != 0 && sections[names].kind != 3 { return Bad("e_shstrndx is not SHT_STRTAB") }

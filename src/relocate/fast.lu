@@ -89,22 +89,17 @@ pub fn object_fast(
         }
     }
     var original = List[List[byte]]()
+    var orig_idx = List[int]()
     if has_relax {
-        var needed = List[bool]()
-        (mut needed).reserve(count)
-        for _ in 0..count { (mut needed).push(false) }
+        (mut orig_idx).reserve(count)
+        for _ in 0..count { (mut orig_idx).push(-1) }
         for ri in lo..hi {
             let k = l.relocs[ri].kind
             if k != 9 && k != 19 && k != 20 && k != 22 && k != 42 { continue }
             let a = l.relocs[ri].atom
-            if l.atoms[a].live && a >= first && a < first + count { needed[a - first] = true }
-        }
-        (mut original).reserve(count)
-        for k in 0..count {
-            if needed[k] {
-                (mut original).push(copy l.atoms[first + k].data)
-            } else {
-                (mut original).push(List[byte]())
+            if l.atoms[a].live && a >= first && a < first + count && orig_idx[a - first] < 0 {
+                orig_idx[a - first] = original.len
+                (mut original).push(copy l.atoms[a].data)
             }
         }
     }
@@ -170,7 +165,7 @@ pub fn object_fast(
         }
         let symbol = layout.target(s, rsym)?
         let value = signed_u64(fullvalue)
-        let k = atom - first
+        let k = orig_idx[atom - first]
         if rkind == 19 || rkind == 20 {
             if radd != -4 {
                 return Bad("unsupported TLS addend at {site(l, s, ri)} (psABI 4.5)")
@@ -265,6 +260,163 @@ pub fn object_fast(
 
 fn deferred_site_names(obj_label: str, atom_name: str, offset: int, kind: int) -> str {
     "{obj_label}:{atom_name}+{offset} type {kind}"
+}
+
+// Zero-based fast path for deferred RELA application: starting `p` at constant 0 lets LLVM
+// eliminate all 24 read bounds checks and fuse each entry into three 64-bit loads.
+fn apply_deferred_zero(
+    mut data: List[byte],
+    atom_size: int,
+    atom_live: bool,
+    atom_flags: u64,
+    out_addr: u64,
+    atom_off: int,
+    obj_label: str,
+    atom_name: str,
+    has_cache: bool,
+    addrs: List[u64],
+    flags: List[byte],
+    sym_base: int,
+    sym_limit: u64,
+    raw: List[byte],
+    count: int,
+    tls_end: int,
+) -> int ! {Bad(str)} {
+    if atom_live && data.len < atom_size { return Bad("patch outside output section") }
+    if count < 0 || count * 24 > raw.len { return Bad("truncated range (gABI ch.4)") }
+    var p: int = 0
+    for i in 0..count {
+        if p < 0 || p > raw.len - 24 { return Bad("truncated range (gABI ch.4)") }
+        let off_u = raw[p] as int as u64 |
+            raw[p + 1] as int as u64 << 8 |
+            raw[p + 2] as int as u64 << 16 |
+            raw[p + 3] as int as u64 << 24 |
+            raw[p + 4] as int as u64 << 32 |
+            raw[p + 5] as int as u64 << 40 |
+            raw[p + 6] as int as u64 << 48 |
+            raw[p + 7] as int as u64 << 56
+        let info = raw[p + 8] as int as u64 |
+            raw[p + 9] as int as u64 << 8 |
+            raw[p + 10] as int as u64 << 16 |
+            raw[p + 11] as int as u64 << 24 |
+            raw[p + 12] as int as u64 << 32 |
+            raw[p + 13] as int as u64 << 40 |
+            raw[p + 14] as int as u64 << 48 |
+            raw[p + 15] as int as u64 << 56
+        let addend_u = raw[p + 16] as int as u64 |
+            raw[p + 17] as int as u64 << 8 |
+            raw[p + 18] as int as u64 << 16 |
+            raw[p + 19] as int as u64 << 24 |
+            raw[p + 20] as int as u64 << 32 |
+            raw[p + 21] as int as u64 << 40 |
+            raw[p + 22] as int as u64 << 48 |
+            raw[p + 23] as int as u64 << 56
+        p += 24
+        let kind = (info & 4294967295) as int
+        let sidx = info >> 32
+        if kind == 1 || kind == 10 {
+            if sym_base < 0 || sidx >= sym_limit {
+                return Bad("relocation symbol index outside table")
+            }
+            let width = if kind == 1 then 8 else 4
+            if off_u > atom_size as u64 { return Bad("offset exceeds input (gABI ch.4)") }
+            let off = off_u as int
+            if width > atom_size - off { return Bad("relocation extends past section") }
+            if !atom_live { continue }
+            let sym = sym_base + sidx as int
+            if !has_cache || flags[sym] > 1 as byte { return i }
+            let fullvalue = addrs[sym]
+            var uval: u64 = 0
+            if addend_u <= 9223372036854775807 {
+                if fullvalue > 18446744073709551615 - addend_u {
+                    return Bad("absolute relocation arithmetic overflow")
+                }
+                uval = fullvalue + addend_u
+            } else {
+                uval = absolute64(fullvalue, signed_u64(addend_u))?
+            }
+            let o = off as wrapping[int]
+            if kind == 1 {
+                data[o as int] = (uval & 255) as int as byte
+                data[(o + 1) as int] = (uval >> 8 & 255) as int as byte
+                data[(o + 2) as int] = (uval >> 16 & 255) as int as byte
+                data[(o + 3) as int] = (uval >> 24 & 255) as int as byte
+                data[(o + 4) as int] = (uval >> 32 & 255) as int as byte
+                data[(o + 5) as int] = (uval >> 40 & 255) as int as byte
+                data[(o + 6) as int] = (uval >> 48 & 255) as int as byte
+                data[(o + 7) as int] = (uval >> 56 & 255) as int as byte
+            } else {
+                if uval > 4294967295 {
+                    let sa = signed_u64(uval)
+                    return Bad(
+                        "relocation overflow at {deferred_site_names(obj_label, atom_name, off, kind)}: {sa} does not fit 32 bits (AMD64 psABI table 4.9)",
+                    )
+                }
+                data[o as int] = (uval & 255) as int as byte
+                data[(o + 1) as int] = (uval >> 8 & 255) as int as byte
+                data[(o + 2) as int] = (uval >> 16 & 255) as int as byte
+                data[(o + 3) as int] = (uval >> 24 & 255) as int as byte
+            }
+            continue
+        }
+        if kind != 2 &&
+            kind != 4 &&
+            kind != 9 &&
+            kind != 11 &&
+            kind != 17 &&
+            kind != 19 &&
+            kind != 20 &&
+            kind != 21 &&
+            kind != 22 &&
+            kind != 23 &&
+            kind != 42 {
+            return Bad("unsupported R_X86_64 relocation {kind} (AMD64 psABI table 4.9)")
+        }
+        if sym_base < 0 || sidx >= sym_limit {
+            return Bad("relocation symbol index outside table")
+        }
+        let width = if kind == 17 then 8 else 4
+        let off = binary.bounded(off_u, atom_size)?
+        if width > atom_size - off { return Bad("relocation extends past section") }
+        if !atom_live { continue }
+        let sym = sym_base + sidx as int
+        if !has_cache || flags[sym] > 1 as byte { return i }
+        let fullvalue = addrs[sym]
+        let addend = signed_u64(addend_u)
+        if kind == 17 {
+            put8(mut data, off, absolute64(fullvalue, addend)?)?
+        } else if kind == 11 {
+            let sa = signed_u64(absolute64(fullvalue, addend)?)
+            if sa < -2147483648 || sa > 2147483647 {
+                return Bad(
+                    "relocation overflow at {deferred_site_names(obj_label, atom_name, off, kind)}: {sa} does not fit 32 bits (AMD64 psABI table 4.9)",
+                )
+            }
+            put4(mut data, off, bits_i64(sa))?
+        } else if kind == 2 || kind == 4 {
+            let place = vadd_fast(out_addr, atom_off + off)?
+            let v = relative64(fullvalue, addend, place)?
+            if v < -2147483648 || v > 2147483647 {
+                return Bad(
+                    "relocation overflow at {deferred_site_names(obj_label, atom_name, off, kind)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
+                )
+            }
+            put4(mut data, off, bits_i64(v))?
+        } else if kind == 21 || kind == 23 {
+            let sa = signed_u64(absolute64(fullvalue, addend)?)
+            let tp = kind == 23 || atom_flags & 4 != 0
+            let v = sa - (if tp then tls_end else 0)
+            if v < -2147483648 || v > 2147483647 {
+                return Bad(
+                    "relocation overflow at {deferred_site_names(obj_label, atom_name, off, kind)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
+                )
+            }
+            put4(mut data, off, bits_i64(v))?
+        } else {
+            return Bad("unsupported R_X86_64 relocation {kind} (AMD64 psABI table 4.9)")
+        }
+    }
+    -1
 }
 
 fn apply_deferred_entries(
@@ -458,25 +610,47 @@ fn apply_deferred_buf(
     }
     var start: int = 0
     while start < count {
-        let miss = apply_deferred_entries(
-            mut data,
-            atom_size,
-            atom_live,
-            atom_flags,
-            out_addr,
-            atom_off,
-            obj_label,
-            atom_name,
-            has_cache,
-            cache.addrs,
-            cache.flags,
-            sym_base,
-            sym_limit,
-            raw,
-            base_off + start * 24,
-            count - start,
-            tls_end,
-        )?
+        let cur_off = base_off + start * 24
+        let miss = if cur_off == 0 {
+            apply_deferred_zero(
+                mut data,
+                atom_size,
+                atom_live,
+                atom_flags,
+                out_addr,
+                atom_off,
+                obj_label,
+                atom_name,
+                has_cache,
+                cache.addrs,
+                cache.flags,
+                sym_base,
+                sym_limit,
+                raw,
+                count - start,
+                tls_end,
+            )?
+        } else {
+            apply_deferred_entries(
+                mut data,
+                atom_size,
+                atom_live,
+                atom_flags,
+                out_addr,
+                atom_off,
+                obj_label,
+                atom_name,
+                has_cache,
+                cache.addrs,
+                cache.flags,
+                sym_base,
+                sym_limit,
+                raw,
+                cur_off,
+                count - start,
+                tls_end,
+            )?
+        }
         if miss < 0 { return }
         let idx = start + miss
         let pos = base_off + idx * 24
@@ -552,19 +726,35 @@ pub fn patch_deferred_atom(
     let rlink = s.objects[oi].image.sections[rela_sec].link
     let total_entries = rsize / 24
     if has_raw {
-        apply_deferred_buf(
-            mut data,
-            l,
-            s,
-            cache,
-            oi,
-            atom,
-            rlink,
-            s.object_raw[oi],
-            roff,
-            total_entries,
-            tls_end,
-        )?
+        if total_entries >= 4 {
+            apply_deferred_buf(
+                mut data,
+                l,
+                s,
+                cache,
+                oi,
+                atom,
+                rlink,
+                s.object_raw[oi][roff..roff + rsize],
+                0,
+                total_entries,
+                tls_end,
+            )?
+        } else {
+            apply_deferred_buf(
+                mut data,
+                l,
+                s,
+                cache,
+                oi,
+                atom,
+                rlink,
+                s.object_raw[oi],
+                roff,
+                total_entries,
+                tls_end,
+            )?
+        }
         return data
     }
     var done: int = 0
