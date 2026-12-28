@@ -1,0 +1,296 @@
+//! member: false
+
+use front
+use resolve
+use writer
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+fn push_sym(
+    mut out: List[byte],
+    name: int,
+    info: int,
+    other: int,
+    shndx: int,
+    value: u64,
+    size: u64,
+) {
+    push_le(mut out, name as u64, 4)
+    (mut out).push(info as byte)
+    (mut out).push(other as byte)
+    push_le(mut out, shndx as u64, 2)
+    push_le(mut out, value, 8)
+    push_le(mut out, size, 8)
+}
+
+// Build a minimal ET_REL object where one chosen section (`target`: 0=.text, 1=.data,
+// 2=.debug_info, 3=.symtab) receives `extra_flag` ORed onto its base section flags.
+fn build_flagged_obj(target: int, extra_flag: u64) -> List[byte] {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let nm_text = shstr.len
+    push_bytes(mut shstr, ".text")
+    (mut shstr).push(0 as byte)
+    let nm_data = shstr.len
+    push_bytes(mut shstr, ".data")
+    (mut shstr).push(0 as byte)
+    let nm_dbg = shstr.len
+    push_bytes(mut shstr, ".debug_info")
+    (mut shstr).push(0 as byte)
+    let nm_shstr = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let nm_sym = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let nm_str = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    // xor edi, edi; mov eax, 60; syscall; ret
+    let text_bytes: List[byte] = [
+        49 as byte,
+        255 as byte,
+        184 as byte,
+        60 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        15 as byte,
+        5 as byte,
+        195 as byte,
+        144 as byte,
+        144 as byte,
+        144 as byte,
+        144 as byte,
+        144 as byte,
+        144 as byte,
+    ]
+    let data_bytes: List[byte] = [
+        1 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+    ]
+    let dbg_bytes: List[byte] = [
+        2 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+    ]
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    let s_start = strtab.len
+    push_bytes(mut strtab, "_start")
+    (mut strtab).push(0 as byte)
+
+    var symtab = List[byte]()
+    push_sym(mut symtab, 0, 0, 0, 0, 0, 0)
+    push_sym(mut symtab, s_start, 18, 0, 1, 0, text_bytes.len as u64)
+
+    let text_off: int = 64
+    let data_off = text_off + text_bytes.len
+    let dbg_off = data_off + data_bytes.len
+    let shstr_off = dbg_off + dbg_bytes.len
+    let sym_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let str_off = sym_off + symtab.len
+    let shoff = (str_off + strtab.len + 7) / 8 * 8
+    let shnum: int = 7
+
+    var out = List[byte]()
+    (mut out).reserve(shoff + shnum * 64)
+    (mut out).push(127 as byte)
+    push_bytes(mut out, "ELF")
+    (mut out).push(2 as byte)
+    (mut out).push(1 as byte)
+    (mut out).push(1 as byte)
+    for _ in 0..9 { (mut out).push(0 as byte) }
+    push_le(mut out, 1, 2)
+    push_le(mut out, 62, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, 0, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, shoff as u64, 8)
+    push_le(mut out, 0, 4)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 64, 2)
+    push_le(mut out, shnum as u64, 2)
+    push_le(mut out, 4, 2)
+    for b in text_bytes { (mut out).push(b) }
+    for b in data_bytes { (mut out).push(b) }
+    for b in dbg_bytes { (mut out).push(b) }
+    for b in shstr { (mut out).push(b) }
+    while out.len < sym_off { (mut out).push(0 as byte) }
+    for b in symtab { (mut out).push(b) }
+    for b in strtab { (mut out).push(b) }
+    while out.len < shoff { (mut out).push(0 as byte) }
+
+    let f_text = 6 | (if target == 0 then extra_flag else 0)
+    let f_data = 3 | (if target == 1 then extra_flag else 0)
+    let f_dbg = if target == 2 then extra_flag else 0
+    let f_sym = if target == 3 then extra_flag else 0
+
+    push_shdr(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut out, nm_text, 1, f_text, text_off, text_bytes.len, 0, 0, 16, 0)
+    push_shdr(mut out, nm_data, 1, f_data, data_off, data_bytes.len, 0, 0, 8, 0)
+    push_shdr(mut out, nm_dbg, 1, f_dbg, dbg_off, dbg_bytes.len, 0, 0, 1, 0)
+    push_shdr(mut out, nm_shstr, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut out, nm_sym, 2, f_sym, sym_off, symtab.len, 6, 1, 8, 24)
+    push_shdr(mut out, nm_str, 3, 0, str_off, strtab.len, 0, 0, 1, 0)
+    out
+}
+
+fn attempt_link(args: List[str]) -> str {
+    let plan = front.parse(args) else |e| match e {
+        Bad(why) => { return why },
+    }
+    copy region linking {
+        var msg = ""
+        for _ in 0..1 {
+            var state = resolve.empty()
+            defer resolve.finish(state)
+            resolve.run_link_in(mut state, plan, linking) else |e| match e {
+                Bad(why) => { msg = why; break },
+            }
+            resolve.settle(mut state)
+            if plan.strip != "all" { resolve.visibility(mut state) }
+            writer.link_in(state, plan, "ligature test", linking) else |e| match e {
+                Bad(why) => { msg = why; break },
+            }
+        }
+        msg
+    }
+}
+
+fn is_allowed_bit(bit: int) -> bool {
+    bit == 0 ||
+        bit == 1 ||
+        bit == 2 ||
+        bit == 4 ||
+        bit == 5 ||
+        bit == 6 ||
+        bit == 7 ||
+        bit == 8 ||
+        bit == 9 ||
+        bit == 10 ||
+        bit == 21 ||
+        bit == 31
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let obj = "target/sec-flags-refusal.o"
+    let out = "target/sec-flags-refusal.elf"
+    defer fs_remove(obj) else |_| {}
+    defer fs_remove(out) else |_| {}
+
+    let sentinel: List[byte] = [83 as byte, 69 as byte, 78 as byte, 84 as byte]
+
+    // 1. Test every single refused section flag bit in 0..64 individually on `.debug_info`,
+    //    checking both default (`--gc-sections`) and `--strip-all` (`--gc-sections --strip-all`).
+    var refused_bits: int = 0
+    for bit in 0..64 {
+        if is_allowed_bit(bit) { continue }
+        refused_bits += 1
+        let flag: u64 = 1 << bit as u64
+        fs_write_bytes(obj, build_flagged_obj(2, flag)) else |_| {
+            return Bad("cannot write flag fixture")
+        }
+        let want = if bit == 11 {
+            "SHF_COMPRESSED refused (gABI compression)"
+        } else {
+            "unknown section flags {flag} (gABI section flags)"
+        }
+        for strip in [false, true] {
+            fs_write_bytes(out, sentinel) else |_| { return Bad("cannot write sentinel") }
+            var args: List[str] = ["-nostdlib", "--gc-sections"]
+            if strip { (mut args).push("--strip-all") }
+            (mut args).push("-o")
+            (mut args).push(out)
+            (mut args).push(obj)
+            let got = attempt_link(args)
+            if got != want { eprint("bit {bit} (strip={strip}): got={got}; want={want}") }
+            assert(got == want)
+            let after = fs_read_bytes(out) else |_| { return Bad("cannot read sentinel") }
+            assert(after.len == sentinel.len)
+            for i in 0..sentinel.len { assert(after[i] == sentinel[i]) }
+        }
+    }
+    assert(refused_bits == 52)
+
+    // 2. Verify SHF_COMPRESSED (0x800) and unknown bit 0x1000 are also refused on .text, .data,
+    //    and .symtab (non-zero base flags combined with the bad bit).
+    for target in [0, 1, 3] {
+        let base_flags: u64 = if target == 0 then 6 else if target == 1 then 3 else 0
+        fs_write_bytes(obj, build_flagged_obj(target, 2048)) else |_| {
+            return Bad("cannot write compressed target fixture")
+        }
+        let g_comp = attempt_link(["-nostdlib", "--gc-sections", "--strip-all", "-o", out, obj])
+        assert(g_comp == "SHF_COMPRESSED refused (gABI compression)")
+
+        let unk: u64 = base_flags | 4096
+        fs_write_bytes(obj, build_flagged_obj(target, 4096)) else |_| {
+            return Bad("cannot write unknown target fixture")
+        }
+        let g_unk = attempt_link(["-nostdlib", "--gc-sections", "--strip-all", "-o", out, obj])
+        assert(g_unk == "unknown section flags {unk} (gABI section flags)")
+    }
+
+    // 3. Verify valid SHF_GNU_RETAIN (bit 21 = 0x200000) still links cleanly.
+    fs_write_bytes(obj, build_flagged_obj(1, 2097152)) else |_| {
+        return Bad("cannot write retain fixture")
+    }
+    let g_ok = attempt_link(["-nostdlib", "--gc-sections", "--strip-all", "-o", out, obj])
+    assert(g_ok == "")
+
+    print("section-flags-refusal: all {refused_bits} refused flag bits verified; 0 SKIP")
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
