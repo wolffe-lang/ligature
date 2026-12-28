@@ -1,0 +1,424 @@
+//! member: false
+
+use binary
+use elf
+use front
+use resolve
+use writer
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+fn push_sym(
+    mut out: List[byte],
+    name: int,
+    info: int,
+    other: int,
+    shndx: int,
+    value: u64,
+    size: u64,
+) {
+    push_le(mut out, name as u64, 4)
+    (mut out).push(info as byte)
+    (mut out).push(other as byte)
+    push_le(mut out, shndx as u64, 2)
+    push_le(mut out, value, 8)
+    push_le(mut out, size, 8)
+}
+
+fn push_rela(mut out: List[byte], off: u64, sym: u64, kind: u64, addend: u64) {
+    push_le(mut out, off, 8)
+    push_le(mut out, sym << 32 | kind, 8)
+    push_le(mut out, addend, 8)
+}
+
+// Build an ET_REL object where `.text` has TWO separate SHT_RELA tables (sec 2 and sec 5)
+// interleaved with `.rela.text.helper` (sec 4):
+//   sec 2 (.rela.text #1):    GOTPCREL(sym_a) + PLT32(helper)
+//   sec 4 (.rela.text.helper): GOTPCREL(sym_b)
+//   sec 5 (.rela.text #2):    GOTPCREL(sym_c)
+// Strict section order places GOT entries as [sym_a, sym_b, sym_c]. Grouping sec 2 and sec 5
+// together under sec 2 erroneously reorders .got to [sym_a, sym_c, sym_b].
+fn write_split_alloc_obj(path: str, pad_bytes: int) -> () ! {Bad(str)} {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let nm_text = shstr.len
+    push_bytes(mut shstr, ".text")
+    (mut shstr).push(0 as byte)
+    let nm_rtext = shstr.len
+    push_bytes(mut shstr, ".rela.text")
+    (mut shstr).push(0 as byte)
+    let nm_helper = shstr.len
+    push_bytes(mut shstr, ".text.helper")
+    (mut shstr).push(0 as byte)
+    let nm_rhelper = shstr.len
+    push_bytes(mut shstr, ".rela.text.helper")
+    (mut shstr).push(0 as byte)
+    let nm_da = shstr.len
+    push_bytes(mut shstr, ".data.a")
+    (mut shstr).push(0 as byte)
+    let nm_db = shstr.len
+    push_bytes(mut shstr, ".data.b")
+    (mut shstr).push(0 as byte)
+    let nm_dc = shstr.len
+    push_bytes(mut shstr, ".data.c")
+    (mut shstr).push(0 as byte)
+    let nm_pad = shstr.len
+    push_bytes(mut shstr, ".rodata.pad")
+    (mut shstr).push(0 as byte)
+    let nm_shstr = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let nm_sym = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let nm_str = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    // Sections:
+    // 0: NULL
+    // 1: .text
+    // 2: .rela.text (#1, targets sec 1)
+    // 3: .text.helper
+    // 4: .rela.text.helper (targets sec 3)
+    // 5: .rela.text (#2, targets sec 1)
+    // 6: .data.a, 7: .data.b, 8: .data.c
+    // 9: .rodata.pad (kept alive by _start when pad_bytes > 0? Not needed; only if non-GC differs)
+    // 10: .shstrtab, 11: .symtab, 12: .strtab
+    let shstr_idx: int = 10
+    let sym_idx: int = 11
+    let str_idx: int = 12
+    let shnum: int = 13
+
+    // .text:
+    //   0..7:   movq sym_a@GOTPCREL(%rip), %rax   (48 8b 05 disp32)  -> reloc at 3
+    //   7..12:  call helper                       (e8 disp32)        -> reloc at 8
+    //   12..19: movq sym_c@GOTPCREL(%rip), %rcx   (48 8b 0d disp32)  -> reloc at 15
+    //   19..24: xor %edi,%edi; mov $60,%eax; syscall -> pad to 32 bytes
+    let text_bytes: List[byte] = [
+        72 as byte,
+        139 as byte,
+        5 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        232 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        72 as byte,
+        139 as byte,
+        13 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        49 as byte,
+        255 as byte,
+        184 as byte,
+        60 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        15 as byte,
+        5 as byte,
+        195 as byte,
+        144 as byte,
+        144 as byte,
+        144 as byte,
+    ]
+    // .text.helper:
+    //   0..7: movq sym_b@GOTPCREL(%rip), %rdx (48 8b 15 disp32) -> reloc at 3
+    //   7:    ret (c3)
+    let helper_bytes: List[byte] = [
+        72 as byte,
+        139 as byte,
+        21 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        195 as byte,
+    ]
+    let da_bytes: List[byte] = [
+        17 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+    ]
+    let db_bytes: List[byte] = [
+        34 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+    ]
+    let dc_bytes: List[byte] = [
+        51 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+    ]
+
+    // Symtab: 0=null, 1=_start (sec 1), 2=helper (sec 3), 3=sym_a (sec 6), 4=sym_b (sec 7),
+    //         5=sym_c (sec 8), 6=pad_sym (sec 9)
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    let s_start = strtab.len
+    push_bytes(mut strtab, "_start")
+    (mut strtab).push(0 as byte)
+    let s_helper = strtab.len
+    push_bytes(mut strtab, "helper")
+    (mut strtab).push(0 as byte)
+    let s_a = strtab.len
+    push_bytes(mut strtab, "sym_a")
+    (mut strtab).push(0 as byte)
+    let s_b = strtab.len
+    push_bytes(mut strtab, "sym_b")
+    (mut strtab).push(0 as byte)
+    let s_c = strtab.len
+    push_bytes(mut strtab, "sym_c")
+    (mut strtab).push(0 as byte)
+    let s_pad = strtab.len
+    push_bytes(mut strtab, "pad_sym")
+    (mut strtab).push(0 as byte)
+
+    var symtab = List[byte]()
+    push_sym(mut symtab, 0, 0, 0, 0, 0, 0)
+    push_sym(mut symtab, s_start, 18, 0, 1, 0, text_bytes.len as u64)
+    push_sym(mut symtab, s_helper, 18, 0, 3, 0, helper_bytes.len as u64)
+    push_sym(mut symtab, s_a, 17, 0, 6, 0, 8)
+    push_sym(mut symtab, s_b, 17, 0, 7, 0, 8)
+    push_sym(mut symtab, s_c, 17, 0, 8, 0, 8)
+    push_sym(mut symtab, s_pad, 17, 0, 9, 0, pad_bytes as u64)
+
+    var rtext1 = List[byte]()
+    push_rela(mut rtext1, 3, 3, 9, 18446744073709551612)
+    push_rela(mut rtext1, 8, 2, 4, 18446744073709551612)
+
+    var rhelper = List[byte]()
+    push_rela(mut rhelper, 3, 4, 9, 18446744073709551612)
+
+    var rtext2 = List[byte]()
+    push_rela(mut rtext2, 15, 5, 9, 18446744073709551612)
+
+    let text_off: int = 64
+    let helper_off = text_off + text_bytes.len
+    let da_off = helper_off + helper_bytes.len
+    let db_off = da_off + da_bytes.len
+    let dc_off = db_off + db_bytes.len
+    let rtext1_off = dc_off + dc_bytes.len
+    let pad_off = rtext1_off + rtext1.len
+    // When pad_bytes > 0, pad separates rtext1 (early file) from rhelper + rtext2 (tail).
+    let rhelper_off = pad_off + pad_bytes
+    let rtext2_off = rhelper_off + rhelper.len
+    let shstr_off = rtext2_off + rtext2.len
+    let sym_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let str_off = sym_off + symtab.len
+    let shoff = (str_off + strtab.len + 7) / 8 * 8
+
+    var head = List[byte]()
+    (mut head).push(127 as byte)
+    push_bytes(mut head, "ELF")
+    (mut head).push(2 as byte)
+    (mut head).push(1 as byte)
+    (mut head).push(1 as byte)
+    for _ in 0..9 { (mut head).push(0 as byte) }
+    push_le(mut head, 1, 2)
+    push_le(mut head, 62, 2)
+    push_le(mut head, 1, 4)
+    push_le(mut head, 0, 8)
+    push_le(mut head, 0, 8)
+    push_le(mut head, shoff as u64, 8)
+    push_le(mut head, 0, 4)
+    push_le(mut head, 64, 2)
+    push_le(mut head, 0, 2)
+    push_le(mut head, 0, 2)
+    push_le(mut head, 64, 2)
+    push_le(mut head, shnum as u64, 2)
+    push_le(mut head, shstr_idx as u64, 2)
+    for b in text_bytes { (mut head).push(b) }
+    for b in helper_bytes { (mut head).push(b) }
+    for b in da_bytes { (mut head).push(b) }
+    for b in db_bytes { (mut head).push(b) }
+    for b in dc_bytes { (mut head).push(b) }
+    for b in rtext1 { (mut head).push(b) }
+
+    var tail = List[byte]()
+    for b in rhelper { (mut tail).push(b) }
+    for b in rtext2 { (mut tail).push(b) }
+    for b in shstr { (mut tail).push(b) }
+    while rhelper_off + tail.len < sym_off { (mut tail).push(0 as byte) }
+    for b in symtab { (mut tail).push(b) }
+    for b in strtab { (mut tail).push(b) }
+    while rhelper_off + tail.len < shoff { (mut tail).push(0 as byte) }
+
+    push_shdr(mut tail, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut tail, nm_text, 1, 6, text_off, text_bytes.len, 0, 0, 16, 0)
+    push_shdr(mut tail, nm_rtext, 4, 0, rtext1_off, rtext1.len, sym_idx, 1, 8, 24)
+    push_shdr(mut tail, nm_helper, 1, 6, helper_off, helper_bytes.len, 0, 0, 16, 0)
+    push_shdr(mut tail, nm_rhelper, 4, 0, rhelper_off, rhelper.len, sym_idx, 3, 8, 24)
+    push_shdr(mut tail, nm_rtext, 4, 0, rtext2_off, rtext2.len, sym_idx, 1, 8, 24)
+    push_shdr(mut tail, nm_da, 1, 3, da_off, da_bytes.len, 0, 0, 8, 0)
+    push_shdr(mut tail, nm_db, 1, 3, db_off, db_bytes.len, 0, 0, 8, 0)
+    push_shdr(mut tail, nm_dc, 1, 3, dc_off, dc_bytes.len, 0, 0, 8, 0)
+    push_shdr(mut tail, nm_pad, 1, 0, pad_off, pad_bytes, 0, 0, 1, 0)
+    push_shdr(mut tail, nm_shstr, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut tail, nm_sym, 2, 0, sym_off, symtab.len, str_idx, 1, 8, 24)
+    push_shdr(mut tail, nm_str, 3, 0, str_off, strtab.len, 0, 0, 1, 0)
+
+    let fd = fs_create(path) else |_| { return Bad("cannot create fixture") }
+    defer fs_close(fd) else |_| {}
+    fs_write_chunk(fd, head) else |_| { return Bad("cannot write head") }
+    if pad_bytes > 0 {
+        let zeros = "\0".repeat(pad_bytes).bytes()
+        fs_write_chunk(fd, zeros) else |_| { return Bad("cannot write pad") }
+    }
+    fs_write_chunk(fd, tail) else |_| { return Bad("cannot write tail") }
+}
+
+fn run_link(args: List[str]) -> () ! {Bad(str)} {
+    let plan = front.parse(args)?
+    let err = copy region linking {
+        var msg = ""
+        for _ in 0..1 {
+            var state = resolve.empty()
+            defer resolve.finish(state)
+            resolve.run_link_in(mut state, plan, linking) else |e| match e {
+                Bad(why) => { msg = why; break },
+            }
+            resolve.settle(mut state)
+            if plan.strip != "all" { resolve.visibility(mut state) }
+            writer.link_in(state, plan, "ligature test", linking) else |e| match e {
+                Bad(why) => { msg = why; break },
+            }
+        }
+        msg
+    }
+    if err.len != 0 { return Bad(err) }
+    writer.verify_output(plan.output)?
+}
+
+fn check_got_order(out_path: str) -> () ! {Bad(str)} {
+    let fd = fs_open(out_path) else |_| { return Bad("cannot open output") }
+    defer fs_close(fd) else |_| {}
+    let sz = fs_size(out_path) else |_| { return Bad("cannot stat output") }
+    let input = binary.Input { fd: fd, base: 0, size: sz }
+    let img = elf.parse(input)?
+    let shstr = elf.shstrtab(input, img)?
+    var data_addr: u64 = 0
+    var got_off: int = -1
+    var got_sz: int = 0
+    for sec in img.sections {
+        let nm = str_from_utf8(elf.name_from(img, shstr, sec)?) else ""
+        if nm == ".data" { data_addr = sec.addr }
+        if nm == ".got" { got_off = sec.off; got_sz = sec.size }
+    }
+    assert(data_addr != 0)
+    assert(got_off >= 0)
+    assert(got_sz == 24)
+    let got = binary.read(input, got_off, 24)?
+    let g0 = binary.u64_at(got, 0)
+    let g1 = binary.u64_at(got, 8)
+    let g2 = binary.u64_at(got, 16)
+    // .data merges .data.a (0), .data.b (+8), .data.c (+16).
+    // Strict section order of RELA tables must populate .got as [sym_a, sym_b, sym_c].
+    if g0 != data_addr || g1 != data_addr + 8 || g2 != data_addr + 16 {
+        eprint("got=[{g0}, {g1}, {g2}] want=[{data_addr}, {data_addr + 8}, {data_addr + 16}]")
+    }
+    assert(g0 == data_addr)
+    assert(g1 == data_addr + 8)
+    assert(g2 == data_addr + 16)
+}
+
+fn check_identical(a_path: str, b_path: str) -> () ! {Bad(str)} {
+    let a = fs_read_bytes(a_path) else |_| { return Bad("cannot read {a_path}") }
+    let b = fs_read_bytes(b_path) else |_| { return Bad("cannot read {b_path}") }
+    assert(a.len == b.len)
+    for i in 0..a.len { assert(a[i] == b[i]) }
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let obj = "target/split-alloc-rela.o"
+    let out_nogc = "target/split-alloc-nogc.elf"
+    let out_gc = "target/split-alloc-gc.elf"
+    let out_strip = "target/split-alloc-strip.elf"
+    defer fs_remove(obj) else |_| {}
+    defer fs_remove(out_nogc) else |_| {}
+    defer fs_remove(out_gc) else |_| {}
+    defer fs_remove(out_strip) else |_| {}
+
+    // 1. Small object: all sections are live, so --gc-sections must match non-GC byte-for-byte
+    //    and preserve .got slot order [sym_a, sym_b, sym_c].
+    write_split_alloc_obj(obj, 0)?
+    run_link(["-nostdlib", "-o", out_nogc, obj])?
+    run_link(["-nostdlib", "--gc-sections", "-o", out_gc, obj])?
+    run_link(["-nostdlib", "--gc-sections", "--strip-all", "-o", out_strip, obj])?
+    check_got_order(out_nogc)?
+    check_got_order(out_gc)?
+    check_got_order(out_strip)?
+    check_identical(out_nogc, out_gc)?
+
+    // 2. Large object (> 128 KiB, parse_object_large) where .rela.text #1 sits on disk and
+    //    .rela.text.helper + .rela.text #2 sit in the trailing object_tail cache.
+    write_split_alloc_obj(obj, 131072)?
+    run_link(["-nostdlib", "-o", out_nogc, obj])?
+    run_link(["-nostdlib", "--gc-sections", "-o", out_gc, obj])?
+    check_got_order(out_nogc)?
+    check_got_order(out_gc)?
+    check_identical(out_nogc, out_gc)?
+
+    print("split-alloc-rela-order: all split allocated-section GOT order rows passed; 0 SKIP")
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
