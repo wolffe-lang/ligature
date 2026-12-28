@@ -105,6 +105,8 @@ pub fn reserve_for(mut n: Names, entries: int) {
     var cap = n.slots.len
     while cap < entries * 2 { cap *= 2 }
     if cap > n.slots.len { grow_to(mut n, cap) }
+    (mut n.keys).reserve(entries)
+    (mut n.values).reserve(entries)
 }
 
 /// The number of keys stored.

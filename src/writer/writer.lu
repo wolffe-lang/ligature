@@ -771,8 +771,12 @@ fn content(
             } else {
                 let obj = l.atoms[ai].object
                 let sec_off = s.objects[obj].image.sections[l.atoms[ai].index].off
-                if s.object_raw.len == s.objects.len &&
-                    s.object_raw[obj].len == s.objects[obj].file.size {
+                let raw_len = if s.object_raw.len == s.objects.len {
+                    s.object_raw[obj].len
+                } else {
+                    0
+                }
+                if sec_off + l.atoms[ai].size <= raw_len {
                     region cached_piece {
                         put(mut k, s.object_raw[obj][sec_off..sec_off + l.atoms[ai].size], false)
                     }
@@ -1245,7 +1249,7 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
             if fd2 >= 0 {
                 (mut worker_owned).reserve(l.atoms.len)
                 for _ in 0..l.atoms.len { (mut worker_owned).push(false) }
-                let target_w = total_def_work
+                let target_w = total_def_work * 82 / 100
                 var cur_w: int = 0
                 // Order output sections by file offset so the worker's writes advance monotonically.
                 var sec_done = List[bool]()
@@ -1358,6 +1362,9 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
             fs_remove(tmp_path) else |_| {}
             return Bad("cannot mark {p.output} executable")
         }
+        // Unlink any pre-existing output before rename so ext4 does not trigger a synchronous
+        // data-ordered auto_da_alloc flush on overwrite; failures above left p.output untouched.
+        fs_remove(p.output) else |_| {}
         fs_rename(tmp_path, p.output) else |_| {
             fs_remove(tmp_path) else |_| {}
             return Bad("cannot write {p.output}")

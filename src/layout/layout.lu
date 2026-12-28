@@ -365,13 +365,20 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
             atom_est += 1
         }
     }
-    (mut l.atoms).reserve(atom_est)
+    // Reserve small lists first so they pack into the current 1 MiB region chunk, then reserve the
+    // oversize l.atoms and l.relocs arrays back-to-back without abandoning a fresh chunk tail.
     (mut l.deferred_sec_of).reserve(atom_est)
     (mut l.has_reloc).reserve(atom_est)
-    (mut l.relocs).reserve(entries)
     (mut l.locations).reserve(s.objects.len)
     (mut l.object_atoms).reserve(s.objects.len + 1)
     (mut l.object_relocs).reserve(s.objects.len + 1)
+    (mut l.atoms).reserve(atom_est)
+    (mut l.relocs).reserve(entries)
+    var rela_secs = List[int]()
+    var pending_sec = List[int]()
+    var pending_atom = List[int]()
+    var disk_sec = List[int]()
+    var disk_atom = List[int]()
     for oi in 0..s.objects.len {
         (mut l.object_atoms).push(l.atoms.len)
         (mut l.object_relocs).push(l.relocs.len)
@@ -380,14 +387,14 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
         (mut here).reserve(nsec)
         for _ in 0..nsec { (mut here).push(0) }
         (mut l.locations).push(here)
-        let has_raw = s.object_raw.len == s.objects.len &&
-            s.object_raw[oi].len == s.objects[oi].file.size
-        var rela_secs = List[int]()
+        let raw_len = if s.object_raw.len == s.objects.len then s.object_raw[oi].len else 0
+        (mut rela_secs).reset()
         for si in 1..nsec {
             let sk = s.objects[oi].image.sections[si].kind
             if sk == 4 { (mut rela_secs).push(si); continue }
             if sk == 2 || sk == 3 || sk == 17 || s.objects[oi].discarded[si] { continue }
             let name = s.objects[oi].names[si]
+            let sflags = s.objects[oi].image.sections[si].flags
             if kernel && script.discards(name) ||
                 strip_debug && debug_section(name) ||
                 name == ".note.GNU-stack" {
@@ -402,7 +409,6 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
                 sk != 1879048193 {
                 return Bad("{name}: unsupported writer section type {sk} (gABI Sections)")
             }
-            let sflags = s.objects[oi].image.sections[si].flags
             if sflags & 256 != 0 {
                 return Bad("{name}: SHF_OS_NONCONFORMING refused (gABI Sections)")
             }
@@ -417,7 +423,7 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
             if name.len == 9 && name == ".eh_frame" {
                 if sk != 8 {
                     let soff = s.objects[oi].image.sections[si].off
-                    data = if has_raw {
+                    data = if soff + ssize <= raw_len {
                         s.object_raw[oi][soff..soff + ssize]
                     } else {
                         binary.read(s.objects[oi].file, soff, ssize)?
@@ -455,8 +461,8 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
             (mut l.deferred_sec_of).push(-1)
             (mut l.has_reloc).push(false)
         }
-        var pending_sec = List[int]()
-        var pending_atom = List[int]()
+        (mut pending_sec).reset()
+        (mut pending_atom).reset()
         for si in rela_secs {
             let sinfo = s.objects[oi].image.sections[si].info
             let atom = location(l, oi, sinfo)
@@ -483,31 +489,45 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
             (mut pending_sec).push(si)
             (mut pending_atom).push(atom)
         }
-        // Decode RELA tables from cached object bytes when present, or coalesce positional reads.
-        if has_raw {
+        // Decode RELA tables from cached object bytes when within the cached prefix, and coalesce
+        // positional reads for any remaining RELA tables.
+        (mut disk_sec).reset()
+        (mut disk_atom).reset()
+        if raw_len > 0 {
             for k in 0..pending_sec.len {
                 let si = pending_sec[k]
-                rela_records_slice(
-                    mut l,
-                    s,
-                    oi,
-                    pending_atom[k],
-                    s.objects[oi].image.sections[si].link,
-                    s.object_raw[oi],
-                    s.objects[oi].image.sections[si].off,
-                    s.objects[oi].image.sections[si].size,
-                )?
+                let roff = s.objects[oi].image.sections[si].off
+                let rsize = s.objects[oi].image.sections[si].size
+                if roff + rsize <= raw_len {
+                    rela_records_slice(
+                        mut l,
+                        s,
+                        oi,
+                        pending_atom[k],
+                        s.objects[oi].image.sections[si].link,
+                        s.object_raw[oi],
+                        roff,
+                        rsize,
+                    )?
+                } else {
+                    (mut disk_sec).push(si)
+                    (mut disk_atom).push(pending_atom[k])
+                }
             }
-            continue
+        } else {
+            for k in 0..pending_sec.len {
+                (mut disk_sec).push(pending_sec[k])
+                (mut disk_atom).push(pending_atom[k])
+            }
         }
         var p: int = 0
-        while p < pending_sec.len {
-            let p_si = pending_sec[p]
+        while p < disk_sec.len {
+            let p_si = disk_sec[p]
             let span_off = s.objects[oi].image.sections[p_si].off
             var span_end = span_off + s.objects[oi].image.sections[p_si].size
             var q = p + 1
-            while q < pending_sec.len {
-                let q_si = pending_sec[q]
+            while q < disk_sec.len {
+                let q_si = disk_sec[q]
                 let n_off = s.objects[oi].image.sections[q_si].off
                 let n_size = s.objects[oi].image.sections[q_si].size
                 if n_off < span_off || n_off > span_end + 8192 { break }
@@ -522,8 +542,8 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
                     mut l,
                     s,
                     oi,
-                    pending_sec,
-                    pending_atom,
+                    disk_sec,
+                    disk_atom,
                     p,
                     q,
                     span_off,
@@ -944,33 +964,53 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
     var member_group = List[int]()
     var member_next = List[int]()
     var has_any_group = false
-    let has_group_hint = s.has_group.len == s.objects.len
-    for oi in 0..s.objects.len {
-        if has_group_hint && !s.has_group[oi] { continue }
-        let has_raw = s.object_raw.len == s.objects.len &&
-            s.object_raw[oi].len == s.objects[oi].file.size
-        for sec in s.objects[oi].image.sections {
-            if sec.kind != 17 { continue }
-            if !has_any_group {
-                member_head = filled(natoms, -1)
-                has_any_group = true
+    let has_cached_groups = s.has_group.len == s.objects.len &&
+        s.group_starts.len == s.group_obj.len + 1
+    if has_cached_groups {
+        if s.group_obj.len > 0 {
+            member_head = filled(natoms, -1)
+            has_any_group = true
+            for gi in 0..s.group_obj.len {
+                let oi = s.group_obj[gi]
+                let g = group_members.len
+                var members = List[int]()
+                for k in s.group_starts[gi]..s.group_starts[gi + 1] {
+                    let a = location(l, oi, s.group_members[k])
+                    if a == 0 { continue }
+                    (mut members).push(a)
+                    (mut member_group).push(g)
+                    (mut member_next).push(member_head[a])
+                    member_head[a] = member_group.len - 1
+                }
+                (mut group_members).push(members)
             }
-            let raw = if has_raw {
-                s.object_raw[oi][sec.off..sec.off + sec.size]
-            } else {
-                binary.read(s.objects[oi].file, sec.off, sec.size)?
+        }
+    } else {
+        for oi in 0..s.objects.len {
+            let raw_len = if s.object_raw.len == s.objects.len then s.object_raw[oi].len else 0
+            for sec in s.objects[oi].image.sections {
+                if sec.kind != 17 { continue }
+                if !has_any_group {
+                    member_head = filled(natoms, -1)
+                    has_any_group = true
+                }
+                let raw = if sec.off + sec.size <= raw_len {
+                    s.object_raw[oi][sec.off..sec.off + sec.size]
+                } else {
+                    binary.read(s.objects[oi].file, sec.off, sec.size)?
+                }
+                let g = group_members.len
+                var members = List[int]()
+                for j in 1..sec.size / 4 {
+                    let a = location(l, oi, binary.u32_at(raw, j * 4) as int)
+                    if a == 0 { continue }
+                    (mut members).push(a)
+                    (mut member_group).push(g)
+                    (mut member_next).push(member_head[a])
+                    member_head[a] = member_group.len - 1
+                }
+                (mut group_members).push(members)
             }
-            let g = group_members.len
-            var members = List[int]()
-            for j in 1..sec.size / 4 {
-                let a = location(l, oi, binary.u32_at(raw, j * 4) as int)
-                if a == 0 { continue }
-                (mut members).push(a)
-                (mut member_group).push(g)
-                (mut member_next).push(member_head[a])
-                member_head[a] = member_group.len - 1
-            }
-            (mut group_members).push(members)
         }
     }
     // Relocations waiting on an FDE's function atom, chained per atom.
@@ -1257,29 +1297,35 @@ pub fn load_plan(mut l: Layout, s: resolve.State, skip_unreloc: bool) -> () ! {B
             (mut todo).push(a)
         }
         if todo.len == 0 { continue }
-        let has_raw = s.object_raw.len == s.objects.len &&
-            s.object_raw[oi].len == s.objects[oi].file.size
-        if has_raw {
+        let raw_len = if s.object_raw.len == s.objects.len then s.object_raw[oi].len else 0
+        var disk_todo = List[int]()
+        if raw_len > 0 {
             for a in todo {
                 let si = l.atoms[a].index
                 let soff = s.objects[oi].image.sections[si].off
                 let ssz = s.objects[oi].image.sections[si].size
-                l.atoms[a].data = s.object_raw[oi][soff..soff + ssz]
+                if soff + ssz <= raw_len {
+                    l.atoms[a].data = s.object_raw[oi][soff..soff + ssz]
+                } else {
+                    (mut disk_todo).push(a)
+                }
             }
-            continue
+        } else {
+            disk_todo = todo
         }
+        if disk_todo.len == 0 { continue }
         let file = copy s.objects[oi].file
         var p: int = 0
-        while p < todo.len {
-            let a0 = todo[p]
+        while p < disk_todo.len {
+            let a0 = disk_todo[p]
             let s0_idx = l.atoms[a0].index
             let span_off = s.objects[oi].image.sections[s0_idx].off
             let s0_size = s.objects[oi].image.sections[s0_idx].size
             var span_end = span_off + s0_size
             var q = p + 1
             if s0_size < 65536 {
-                while q < todo.len {
-                    let aq = todo[q]
+                while q < disk_todo.len {
+                    let aq = disk_todo[q]
                     let sq_idx = l.atoms[aq].index
                     let sq_off = s.objects[oi].image.sections[sq_idx].off
                     let sq_size = s.objects[oi].image.sections[sq_idx].size
@@ -1306,7 +1352,7 @@ pub fn load_plan(mut l: Layout, s: resolve.State, skip_unreloc: bool) -> () ! {B
                     }
                     if failure.len == 0 {
                         for k in p..q {
-                            let ak = todo[k]
+                            let ak = disk_todo[k]
                             let sk_idx = l.atoms[ak].index
                             let rel = s.objects[oi].image.sections[sk_idx].off - span_off
                             let sz = s.objects[oi].image.sections[sk_idx].size
@@ -1319,7 +1365,7 @@ pub fn load_plan(mut l: Layout, s: resolve.State, skip_unreloc: bool) -> () ! {B
                 var k = q
                 while k > p {
                     k -= 1
-                    l.atoms[todo[k]].data = (mut parts).pop() else List[byte]()
+                    l.atoms[disk_todo[k]].data = (mut parts).pop() else List[byte]()
                 }
             }
             p = q

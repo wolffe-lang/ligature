@@ -33,6 +33,15 @@ fn vadd_fast(base: u64, off: int) -> u64 ! {Bad(str)} {
     base + u
 }
 
+fn store4(mut bytes: List[byte], at: int, bits: u64) {
+    if bytes.len < 4 || at < 0 || at > bytes.len - 4 { return }
+    let o = at as wrapping[int]
+    bytes[(o + 3) as int] = (bits >> 24 & 255) as int as byte
+    bytes[(o + 2) as int] = (bits >> 16 & 255) as int as byte
+    bytes[(o + 1) as int] = (bits >> 8 & 255) as int as byte
+    bytes[o as int] = (bits & 255) as int as byte
+}
+
 fn put4(mut bytes: List[byte], at: int, bits: u64) -> () ! {Bad(str)} {
     if bytes.len < 4 || at < 0 || at > bytes.len - 4 {
         return Bad("patch outside output section")
@@ -405,17 +414,17 @@ fn apply_deferred_zero(
             let sym = sym_base + sidx as int
             if !has_cache || flags[sym] > 1 as byte { return i }
             let fullvalue = addrs[sym]
-            var uval: u64 = 0
-            if addend_u >> 63 == 0 {
-                if fullvalue > 18446744073709551615 - addend_u {
-                    return Bad("absolute relocation arithmetic overflow")
-                }
-                uval = fullvalue + addend_u
-            } else {
-                uval = absolute64(fullvalue, signed_u64(addend_u))?
+            let uval = (fullvalue as wrapping[u64] + addend_u as wrapping[u64]) as u64
+            let neg = addend_u >= 9223372036854775808
+            if neg != (uval < fullvalue) {
+                return Bad("absolute relocation arithmetic overflow")
             }
             if kind == 1 {
-                put8(mut data, off, uval)?
+                if data.len < 8 || off < 0 || off > data.len - 8 {
+                    return Bad("patch outside output section")
+                }
+                store4(mut data, off + 4, uval >> 32)
+                store4(mut data, off, uval)
             } else {
                 if uval > 4294967295 {
                     let sa = signed_u64(uval)
@@ -423,7 +432,10 @@ fn apply_deferred_zero(
                         "relocation overflow at {deferred_site_names(obj_label, atom_name, off, kind)}: {sa} does not fit 32 bits (AMD64 psABI table 4.9)",
                     )
                 }
-                put4(mut data, off, uval)?
+                if data.len < 4 || off < 0 || off > data.len - 4 {
+                    return Bad("patch outside output section")
+                }
+                store4(mut data, off, uval)
             }
             continue
         }
@@ -778,10 +790,10 @@ pub fn patch_deferred_atom(
     let oi = l.atoms[atom].object
     let atom_size = l.atoms[atom].size
     let sec_off = s.objects[oi].image.sections[l.atoms[atom].index].off
-    let has_raw = s.object_raw.len == s.objects.len &&
-        s.object_raw[oi].len == s.objects[oi].file.size
+    let raw_len = if s.object_raw.len == s.objects.len then s.object_raw[oi].len else 0
+    let has_atom_raw = sec_off + atom_size <= raw_len
     var data = if atom_size > 0 && l.atoms[atom].live {
-        if has_raw {
+        if has_atom_raw {
             s.object_raw[oi][sec_off..sec_off + atom_size]
         } else {
             binary.read(s.objects[oi].file, sec_off, atom_size)?
@@ -793,7 +805,7 @@ pub fn patch_deferred_atom(
     let rsize = s.objects[oi].image.sections[rela_sec].size
     let rlink = s.objects[oi].image.sections[rela_sec].link
     let total_entries = rsize / 24
-    if has_raw {
+    if roff + rsize <= raw_len {
         if total_entries >= 4 {
             apply_deferred_buf(
                 mut data,
