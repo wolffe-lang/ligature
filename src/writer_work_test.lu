@@ -1,0 +1,243 @@
+//! member: false
+
+use binary
+use elf
+use front
+use resolve
+use writer
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+// Build an ET_REL x86-64 object with `_start`, a large unrelocated `.debug_str` payload,
+// and a non-ASCII Latin-1 symbol name to exercise zero-copy emission and symbol-table encoding.
+fn build_debug_str_object(debug_size: int) -> (List[byte], List[byte]) {
+    var text = List[byte]()
+    // mov eax, 60; xor edi, edi; syscall (16 bytes with NOP pad)
+    for b in [184, 60, 0, 0, 0, 49, 255, 15, 5, 144, 144, 144, 144, 144, 144, 144] {
+        (mut text).push(b as byte)
+    }
+
+    var dbg = List[byte]()
+    (mut dbg).reserve(debug_size)
+    for i in 0..debug_size - 1 {
+        let ch = 65 + i % 26
+        (mut dbg).push(ch as byte)
+    }
+    (mut dbg).push(0 as byte)
+
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let text_name = shstr.len
+    push_bytes(mut shstr, ".text")
+    (mut shstr).push(0 as byte)
+    let dbg_name = shstr.len
+    push_bytes(mut shstr, ".debug_str")
+    (mut shstr).push(0 as byte)
+    let shstr_name = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let symtab_name = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let strtab_name = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    let start_name = strtab.len
+    push_bytes(mut strtab, "_start")
+    (mut strtab).push(0 as byte)
+    let latin_name = strtab.len
+    // Raw non-ASCII bytes 0x63 0x61 0x66 0xE9 ("caf\xe9")
+    for b in [99, 97, 102, 233, 0] { (mut strtab).push(b as byte) }
+
+    var symtab = List[byte]()
+    // Entry 0: STN_UNDEF
+    for _ in 0..24 { (mut symtab).push(0 as byte) }
+    // Entry 1: local Latin-1 symbol in .text
+    push_le(mut symtab, latin_name as u64, 4)
+    push_le(mut symtab, 2, 1) // STB_LOCAL, STT_FUNC
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, 1, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, 8, 8)
+    // Entry 2: global _start in .text
+    push_le(mut symtab, start_name as u64, 4)
+    push_le(mut symtab, 18, 1) // STB_GLOBAL, STT_FUNC
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, 1, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, 16, 8)
+
+    let text_off: int = 64
+    let dbg_off = text_off + text.len
+    let shstr_off = dbg_off + dbg.len
+    let symtab_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let strtab_off = symtab_off + symtab.len
+    let shoff = (strtab_off + strtab.len + 7) / 8 * 8
+    let shnum: int = 6
+
+    var out = List[byte]()
+    (mut out).reserve(shoff + shnum * 64)
+    (mut out).push(127 as byte)
+    (mut out).push(69 as byte)
+    (mut out).push(76 as byte)
+    (mut out).push(70 as byte)
+    (mut out).push(2 as byte)
+    (mut out).push(1 as byte)
+    (mut out).push(1 as byte)
+    for _ in 0..9 { (mut out).push(0 as byte) }
+    push_le(mut out, 1, 2)
+    push_le(mut out, 62, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, 0, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, shoff as u64, 8)
+    push_le(mut out, 0, 4)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 64, 2)
+    push_le(mut out, shnum as u64, 2)
+    push_le(mut out, 3, 2)
+
+    for b in text { (mut out).push(b) }
+    for b in dbg { (mut out).push(b) }
+    for b in shstr { (mut out).push(b) }
+    while out.len < symtab_off { (mut out).push(0 as byte) }
+    for b in symtab { (mut out).push(b) }
+    for b in strtab { (mut out).push(b) }
+    while out.len < shoff { (mut out).push(0 as byte) }
+
+    push_shdr(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut out, text_name, 1, 6, text_off, text.len, 0, 0, 16, 0)
+    push_shdr(mut out, dbg_name, 1, 48, dbg_off, dbg.len, 0, 0, 1, 1)
+    push_shdr(mut out, shstr_name, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut out, symtab_name, 2, 0, symtab_off, symtab.len, 5, 2, 8, 24)
+    push_shdr(mut out, strtab_name, 3, 0, strtab_off, strtab.len, 0, 0, 1, 0)
+    (out, dbg)
+}
+
+fn link_retained_bytes(obj_path: str, out_path: str) -> int ! {Bad(str)} {
+    let plan = front.parse(["-static", "-nostdlib", obj_path, "-o", out_path])?
+    var used: int = 0
+    var failure = List[str]()
+    region link_r {
+        var state = resolve.empty()
+        defer resolve.finish(state)
+        for _ in 0..1 {
+            resolve.run(mut state, plan) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            resolve.visibility(mut state)
+            resolve.settle(mut state)
+            writer.link(state, plan, "ligature test") else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            used = region_bytes(link_r)
+        }
+    }
+    if failure.len > 0 { return Bad(failure[0]) }
+    used
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let small_obj = "target/writer-work-small.o"
+    let big_obj = "target/writer-work-big.o"
+    let small_out = "target/writer-work-small.elf"
+    let big_out = "target/writer-work-big.elf"
+    let small_size: int = 8192
+    let big_size: int = 524288
+    let (small_raw, _small_dbg) = build_debug_str_object(small_size)
+    let (big_raw, big_dbg) = build_debug_str_object(big_size)
+    fs_write_bytes(small_obj, small_raw) else |_| {
+        return Bad("cannot write small writer fixture")
+    }
+    fs_write_bytes(big_obj, big_raw) else |_| { return Bad("cannot write big writer fixture") }
+    defer fs_remove(small_obj) else |_| {}
+    defer fs_remove(big_obj) else |_| {}
+    defer fs_remove(small_out) else |_| {}
+    defer fs_remove(big_out) else |_| {}
+
+    let small_bytes = link_retained_bytes(small_obj, small_out)?
+    let big_bytes = link_retained_bytes(big_obj, big_out)?
+    // Streaming unrelocated non-allocated sections keeps link memory independent of .debug_str size.
+    assert(big_bytes <= small_bytes + 65536)
+
+    // Verify exact output validity, exact 512 KiB .debug_str bytes, and Latin-1 symbol roundtrip.
+    writer.verify_output(big_out)?
+    let fd = fs_open(big_out) else |_| { return Bad("cannot open linked output") }
+    defer fs_close(fd) else |_| {}
+    let size = fs_size(big_out) else |_| { return Bad("cannot stat linked output") }
+    let f = binary.Input { fd: fd, base: 0, size: size }
+    let img = elf.parse(f)?
+    let shstr = elf.shstrtab(f, img)?
+    var saw_dbg = false
+    var saw_latin = false
+    for sec in img.sections {
+        let nm = str_from_utf8(elf.name_from(img, shstr, sec)?) else ""
+        if nm == ".debug_str" {
+            assert(sec.size == big_size)
+            let got = binary.read(f, sec.off, sec.size)?
+            assert(got.len == big_dbg.len)
+            for i in 0..got.len { assert(got[i] == big_dbg[i]) }
+            saw_dbg = true
+        } else if nm == ".strtab" {
+            let st = binary.read(f, sec.off, sec.size)?
+            for i in 0..st.len - 4 {
+                if st[i] == 99 as byte &&
+                    st[i + 1] == 97 as byte &&
+                    st[i + 2] == 102 as byte &&
+                    st[i + 3] == 233 as byte &&
+                    st[i + 4] == 0 as byte {
+                    saw_latin = true
+                }
+            }
+        }
+    }
+    assert(saw_dbg)
+    assert(saw_latin)
+    print(
+        "writer-work: unrelocated .debug_str streamed ({small_bytes} -> {big_bytes} bytes); 0 SKIP",
+    )
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
