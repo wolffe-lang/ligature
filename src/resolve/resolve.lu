@@ -665,9 +665,11 @@ fn parse_object_large(
             var use_meta_buf = false
             var meta_buf = List[byte]()
             if tail_off >= 0 &&
-                meta_hi > meta_lo &&
-                meta_lo >= tail_off &&
-                meta_hi <= tail_off + tail_buf.len {
+                (
+                    meta_hi <= meta_lo ||
+                        meta_hi - meta_lo > 114688 ||
+                        meta_lo >= tail_off && meta_hi <= tail_off + tail_buf.len
+                ) {
                 use_meta_buf = true
                 meta_buf = tail_buf
                 meta_lo = tail_off
@@ -1296,6 +1298,7 @@ fn parse_object_entry(
     ar_parent: int,
     ar_sym: str,
     pre_buf: List[byte],
+    pre_off: int,
     use_out_reg: bool,
     out_reg: region,
 ) -> int ! {Bad(str)} {
@@ -1338,10 +1341,60 @@ fn parse_object_entry(
     }
     if !from_ar { (mut label_holder).push(label) }
     region tmp {
-        var whole = if !from_ar && pre_buf.len == f.size { pre_buf } else { List[byte]() }
+        var obj_f = copy f
+        var whole = List[byte]()
+        var pre_done = false
+        var ar_ready = false
+        if from_ar && pre_off >= 0 {
+            let m = ar.member_from_buf_at(
+                pre_buf,
+                pre_off,
+                f,
+                ar_names_raw,
+                ar_header,
+            ) else |e| match e {
+                Bad(why) => {
+                    (mut failure).push(copy why)
+                    pre_done = true
+                    ar.Member { name: "", header: 0, off: 0, size: 0 }
+                },
+            }
+            if !pre_done {
+                obj_size = m.size
+                if s.record_pulls {
+                    let pull_str = "{{\"archive\":{binary.quote(label.bytes())},\"member\":{binary.quote(m.name.bytes())},\"header\":{ar_header},\"symbol\":{binary.quote(ar_sym.bytes())},\"parent\":{ar_parent},\"object\":{obj}}}"
+                    (mut s.pulls).push(copy pull_str)
+                }
+                let lbl_str = "{label}({m.name}@{ar_header})"
+                (mut label_holder).push(copy lbl_str)
+                if m.size < 64 || m.size > 65536 {
+                    if m.size >= 64 && pre_off + 124 <= pre_buf.len {
+                        for hi in 60..124 { (mut large_head).push(pre_buf[pre_off + hi]) }
+                    }
+                    pre_done = true
+                } else {
+                    obj_f = binary.Input { fd: f.fd, base: f.base + ar_header + 60, size: m.size }
+                    if pre_off + 60 + m.size <= pre_buf.len {
+                        whole = pre_buf[pre_off + 60..pre_off + 60 + m.size]
+                        ar_ready = true
+                    } else {
+                        whole = binary.read(obj_f, 0, m.size) else |e| match e {
+                            Bad(why) => {
+                                (mut failure).push(copy why)
+                                pre_done = true
+                                List[byte]()
+                            },
+                        }
+                        if !pre_done { ar_ready = true }
+                    }
+                }
+            }
+        } else if !from_ar && pre_buf.len == f.size {
+            whole = pre_buf
+        }
         for _ in 0..1 {
-            var obj_f = copy f
-            if from_ar {
+            if pre_done { break }
+            if from_ar && !ar_ready {
                 let avail = f.size - ar_header
                 if avail < 60 {
                     (mut failure).push("truncated range (gABI ch.4)")
@@ -1383,7 +1436,7 @@ fn parse_object_entry(
                         Bad(why) => { (mut failure).push(copy why); break },
                     }
                 }
-            } else if whole.len != f.size {
+            } else if !from_ar && whole.len != f.size {
                 whole = binary.read(f, 0, f.size) else |e| match e {
                     Bad(why) => { (mut failure).push(copy why); break },
                 }
@@ -2518,6 +2571,7 @@ fn run_inner_in(mut s: State, p: front.Plan, out_reg: region) -> () ! {Bad(str)}
                             -1,
                             "",
                             probe,
+                            0,
                             true,
                             out_reg,
                         ) else |e| match e {
@@ -2549,78 +2603,141 @@ fn run_inner_in(mut s: State, p: front.Plan, out_reg: region) -> () ! {Bad(str)}
             }
             var pending_entry: int = -1
             var pending_sym = ""
-            while pending_entry >= 0 || stk_cur.len > 0 || pi < pub_count {
-                if pending_entry >= 0 {
-                    let pe = pending_entry
-                    pending_entry = -1
-                    let p_lib = sc.lazy_entries[pe].library
-                    let p_mem = sc.lazy_entries[pe].member
-                    let p_hdr = sc.libraries[p_lib].member_offs[p_mem]
-                    let p_file = copy sc.libraries[p_lib].file
-                    let p_nmem = sc.libraries[p_lib].member_offs.len
-                    let p_next = if p_mem + 1 < p_nmem {
-                        sc.libraries[p_lib].member_offs[p_mem + 1]
-                    } else {
-                        p_file.size
-                    }
-                    let p_span = p_next - p_hdr
-                    let p_path = in out_reg { "{sc.libraries[p_lib].path}" }
-                    let first = in out_reg {
-                        parse_object_entry(
-                            mut s,
-                            p_file,
-                            p_path,
-                            true,
-                            p_hdr,
-                            p_nmem,
-                            p_span,
-                            sc.libraries[p_lib].index.names_raw,
-                            sc.last_parent,
-                            pending_sym,
-                            List[byte](),
-                            true,
-                            out_reg,
-                        ) else |e| match e {
-                            Bad(why) => { (mut failure).push(copy why); -1 },
+            var prev_lib: int = -1
+            var prev_end: int = -1
+            while failure.len == 0 && (pending_entry >= 0 || stk_cur.len > 0 || pi < pub_count) {
+                region win_r {
+                    var w_lib: int = -1
+                    var w_off: int = -1
+                    var w_end: int = -1
+                    var w_buf = List[byte]()
+                    while pending_entry >= 0 || stk_cur.len > 0 || pi < pub_count {
+                        if pending_entry >= 0 {
+                            let pe = pending_entry
+                            let p_lib = sc.lazy_entries[pe].library
+                            let p_mem = sc.lazy_entries[pe].member
+                            let p_hdr = sc.libraries[p_lib].member_offs[p_mem]
+                            let p_file = copy sc.libraries[p_lib].file
+                            let p_nmem = sc.libraries[p_lib].member_offs.len
+                            let p_next = if p_mem + 1 < p_nmem {
+                                sc.libraries[p_lib].member_offs[p_mem + 1]
+                            } else {
+                                p_file.size
+                            }
+                            let p_span = p_next - p_hdr
+                            let can_win = p_nmem > 0 &&
+                                p_file.size / p_nmem < 32768 &&
+                                p_span >= 60 &&
+                                p_span <= 32768
+                            var use_win = can_win &&
+                                w_lib == p_lib &&
+                                p_hdr >= w_off &&
+                                p_hdr + p_span <= w_end
+                            if can_win &&
+                                !use_win &&
+                                p_lib == prev_lib &&
+                                p_hdr >= prev_end &&
+                                p_hdr <= prev_end + 256 {
+                                // Sequential locality detected: exit win_r if occupied so its
+                                // power-of-two 32 KiB chunk retires to the pool, then read a
+                                // fresh 32 KiB lookahead window.
+                                if w_off >= 0 { break }
+                                let avail = p_file.size - p_hdr
+                                let wlen = if avail > 32768 then 32768 else avail
+                                w_buf = binary.read(p_file, p_hdr, wlen) else |e| match e {
+                                    Bad(why) => { (mut failure).push(copy why); break },
+                                }
+                                w_lib = p_lib
+                                w_off = p_hdr
+                                w_end = p_hdr + wlen
+                                use_win = true
+                            }
+                            prev_lib = p_lib
+                            prev_end = p_hdr + p_span
+                            pending_entry = -1
+                            let p_path = in out_reg { "{sc.libraries[p_lib].path}" }
+                            let first = if use_win {
+                                in out_reg {
+                                    parse_object_entry(
+                                        mut s,
+                                        p_file,
+                                        p_path,
+                                        true,
+                                        p_hdr,
+                                        p_nmem,
+                                        p_span,
+                                        sc.libraries[p_lib].index.names_raw,
+                                        sc.last_parent,
+                                        pending_sym,
+                                        w_buf,
+                                        p_hdr - w_off,
+                                        true,
+                                        out_reg,
+                                    ) else |e| match e {
+                                        Bad(why) => { (mut failure).push(copy why); -1 },
+                                    }
+                                }
+                            } else {
+                                in out_reg {
+                                    parse_object_entry(
+                                        mut s,
+                                        p_file,
+                                        p_path,
+                                        true,
+                                        p_hdr,
+                                        p_nmem,
+                                        p_span,
+                                        sc.libraries[p_lib].index.names_raw,
+                                        sc.last_parent,
+                                        pending_sym,
+                                        List[byte](),
+                                        -1,
+                                        true,
+                                        out_reg,
+                                    ) else |e| match e {
+                                        Bad(why) => { (mut failure).push(copy why); -1 },
+                                    }
+                                }
+                            }
+                            if failure.len > 0 { break }
+                            if first < s.symbols.len {
+                                (mut stk_cur).push(first)
+                                (mut stk_end).push(s.symbols.len)
+                            }
+                            continue
                         }
-                    }
-                    if failure.len > 0 { break }
-                    if first < s.symbols.len {
-                        (mut stk_cur).push(first)
-                        (mut stk_end).push(s.symbols.len)
-                    }
-                    continue
-                }
-                if stk_cur.len > 0 {
-                    let top = stk_cur.len - 1
-                    let id = stk_cur[top]
-                    if id + 1 >= stk_end[top] {
-                        let _ = (mut stk_cur).pop()
-                        let _ = (mut stk_end).pop()
-                    } else {
-                        stk_cur[top] = id + 1
-                    }
-                    let need = in out_reg {
-                        define_step(mut s, id) else |e| match e {
-                            Bad(why) => { (mut failure).push(copy why); -1 },
+                        if stk_cur.len > 0 {
+                            let top = stk_cur.len - 1
+                            let id = stk_cur[top]
+                            if id + 1 >= stk_end[top] {
+                                let _ = (mut stk_cur).pop()
+                                let _ = (mut stk_end).pop()
+                            } else {
+                                stk_cur[top] = id + 1
+                            }
+                            let need = in out_reg {
+                                define_step(mut s, id) else |e| match e {
+                                    Bad(why) => { (mut failure).push(copy why); -1 },
+                                }
+                            }
+                            if failure.len > 0 { break }
+                            if need >= 0 {
+                                let ent = pick_lazy_sym(mut sc, s, need)
+                                if ent >= 0 {
+                                    pending_entry = ent
+                                    if s.record_pulls { pending_sym = s.symbols[need].name }
+                                }
+                            }
+                            continue
                         }
-                    }
-                    if failure.len > 0 { break }
-                    if need >= 0 {
-                        let ent = pick_lazy_sym(mut sc, s, need)
+                        let ent = in ar_reg { publish_one(mut sc, s, lib, pi) }
                         if ent >= 0 {
                             pending_entry = ent
-                            if s.record_pulls { pending_sym = s.symbols[need].name }
+                            if s.record_pulls { pending_sym = in out_reg { "{sc.pub_names[pi]}" } }
                         }
+                        pi += 1
                     }
-                    continue
                 }
-                let ent = publish_one(mut sc, s, lib, pi)
-                if ent >= 0 {
-                    pending_entry = ent
-                    if s.record_pulls { pending_sym = in out_reg { "{sc.pub_names[pi]}" } }
-                }
-                pi += 1
             }
             if failure.len > 0 { break }
         }
@@ -2713,6 +2830,7 @@ fn run_inner(mut s: State, p: front.Plan) -> () ! {Bad(str)} {
                 -1,
                 "",
                 magic,
+                0,
                 false,
                 ar_reg,
             )?
@@ -2751,6 +2869,7 @@ fn run_inner(mut s: State, p: front.Plan) -> () ! {Bad(str)} {
                     sc.last_parent,
                     pending_sym,
                     List[byte](),
+                    -1,
                     false,
                     ar_reg,
                 )?

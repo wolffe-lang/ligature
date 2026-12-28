@@ -413,19 +413,22 @@ pub fn member_from_buf(buf: List[byte], f: binary.Input, idx: Index, header: int
     Member { name: name, header: header, off: header + 60, size: size }
 }
 
-/// Decode one SysV archive member header at `header` using raw // long-name bytes.
-pub fn member_from_buf_raw(
+/// Decode one SysV archive member header at `header` from `buf[base..base + 60]` using raw //
+/// long-name bytes.
+pub fn member_from_buf_at(
     buf: List[byte],
+    base: int,
     f: binary.Input,
     names_raw: List[byte],
     header: int,
 ) -> Member ! {Bad(str)} {
-    if buf.len < 60 { return Bad("truncated range (gABI ch.4)") }
-    if buf[58] != 96 as byte || buf[59] != 10 as byte {
+    if base < 0 { return Bad("truncated range (gABI ch.4)") }
+    if base > buf.len - 60 { return Bad("truncated range (gABI ch.4)") }
+    if buf[base + 58] != 96 as byte || buf[base + 59] != 10 as byte {
         return Bad("invalid ar member trailer")
     }
-    let raw = text(buf[0..16])?.trim_end()
-    let size = decimal_slice(buf, 48, 58)?
+    let raw = text(buf[base..base + 16])?.trim_end()
+    let size = decimal_slice(buf, base + 48, base + 58)?
     binary.range(f, header + 60, size)?
     if raw.starts_with("#1/") || raw.starts_with("__.SYMDEF") {
         return Bad("BSD archives refused (ar format)")
@@ -449,6 +452,16 @@ pub fn member_from_buf_raw(
     }
     if name.len == 0 { return Bad("empty ar member name") }
     Member { name: name, header: header, off: header + 60, size: size }
+}
+
+/// Decode one SysV archive member header at `header` using raw // long-name bytes.
+pub fn member_from_buf_raw(
+    buf: List[byte],
+    f: binary.Input,
+    names_raw: List[byte],
+    header: int,
+) -> Member ! {Bad(str)} {
+    member_from_buf_at(buf, 0, f, names_raw, header)
 }
 
 /// Validate every symbol-index target and member ELF; Bad names malformed metadata.

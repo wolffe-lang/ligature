@@ -509,11 +509,53 @@ fn sink(hashing: bool, fd: int) -> Sink {
     }
 }
 
+fn blit_bytes_at(mut dst: List[byte], dst_base: int, src: List[byte], src_base: int, n: int) {
+    if dst_base < 0 { return }
+    if src_base < 0 { return }
+    if n <= 0 { return }
+    if dst_base > dst.len - n { return }
+    if src_base > src.len - n { return }
+    var dp = dst_base
+    var sp = src_base
+    let dst_end = dst_base + n
+    let dst_end8 = dst_end - 8
+    while dp <= dst_end8 {
+        if dp < 0 { return }
+        if dp > dst.len - 8 { return }
+        if sp < 0 { return }
+        if sp > src.len - 8 { return }
+        let w0 = src[sp] as int as u64 |
+            src[sp + 1] as int as u64 << 8 |
+            src[sp + 2] as int as u64 << 16 |
+            src[sp + 3] as int as u64 << 24
+        let w1 = src[sp + 4] as int as u64 |
+            src[sp + 5] as int as u64 << 8 |
+            src[sp + 6] as int as u64 << 16 |
+            src[sp + 7] as int as u64 << 24
+        dst[dp] = (w0 & 255) as int as byte
+        dst[dp + 1] = (w0 >> 8 & 255) as int as byte
+        dst[dp + 2] = (w0 >> 16 & 255) as int as byte
+        dst[dp + 3] = (w0 >> 24 & 255) as int as byte
+        dst[dp + 4] = (w1 & 255) as int as byte
+        dst[dp + 5] = (w1 >> 8 & 255) as int as byte
+        dst[dp + 6] = (w1 >> 16 & 255) as int as byte
+        dst[dp + 7] = (w1 >> 24 & 255) as int as byte
+        dp += 8
+        sp += 8
+    }
+    while dp < dst_end {
+        if dp < 0 { return }
+        if dp >= dst.len { return }
+        if sp < 0 { return }
+        if sp >= src.len { return }
+        dst[dp] = src[sp]
+        dp += 1
+        sp += 1
+    }
+}
+
 fn blit_bytes(mut dst: List[byte], base: int, src: List[byte]) {
-    let n = src.len
-    if base < 0 || n <= 0 || base > dst.len - n { return }
-    let b = base as wrapping[int]
-    for i in 0..n { dst[(b + i as wrapping[int]) as int] = src[i] }
+    blit_bytes_at(mut dst, base, src, 0, src.len)
 }
 
 fn zero_bytes(mut dst: List[byte], base: int, n: int) {
@@ -567,14 +609,24 @@ fn put(mut k: Sink, data: List[byte], manifest: bool) {
         if manifest { sha256.absorb(mut k.content, data, 0, data.len) }
     }
     if k.fd >= 0 {
-        if data.len >= k.direct_cap {
+        let n = data.len
+        if n >= k.direct_cap {
             flush(mut k)
             sync_seek(mut k, k.at)
             if !write_all(k.fd, data) { k.failed = true }
-        } else if data.len > 0 {
-            if k.staged_len + data.len > 114688 { flush(mut k) }
-            blit_bytes(mut k.staged, k.staged_len, data)
-            k.staged_len += data.len
+        } else if n > 0 {
+            if k.staged_len + n < 114688 {
+                blit_bytes(mut k.staged, k.staged_len, data)
+                k.staged_len += n
+            } else {
+                let head_n = 114688 - k.staged_len
+                blit_bytes_at(mut k.staged, k.staged_len, data, 0, head_n)
+                sync_seek(mut k, k.at - k.staged_len)
+                if !write_all(k.fd, k.staged) { k.failed = true }
+                let rem = n - head_n
+                if rem > 0 { blit_bytes_at(mut k.staged, 0, data, head_n, rem) }
+                k.staged_len = rem
+            }
         }
     }
     k.at += data.len
@@ -727,14 +779,9 @@ fn run_deferred_worker(
                         Bad(why) => { (mut failure).push(copy why); break },
                     }
                     let want_off = offs[i]
-                    let plen = patched.len
-                    // Flush staged buffer on a seek discontinuity, large atom, or full buffer.
-                    if staged_len > 0 &&
-                        (
-                            want_off != staged_off + staged_len ||
-                                plen >= 32768 ||
-                                staged_len + plen > 114688
-                        ) {
+                    let plen = sizes[i]
+                    // Flush staged buffer on a seek discontinuity or >=112 KiB direct write.
+                    if staged_len > 0 && (want_off != staged_off + staged_len || plen >= 114688) {
                         if staged_off != fd_off {
                             let _pos = fs_seek(fd, staged_off, 0) else |_| {
                                 (mut failure).push("cannot seek output for deferred section")
@@ -754,7 +801,7 @@ fn run_deferred_worker(
                         fd_off += staged_len
                         staged_len = 0
                     }
-                    if plen >= 32768 {
+                    if plen >= 114688 {
                         if want_off != fd_off {
                             let _pos = fs_seek(fd, want_off, 0) else |_| {
                                 (mut failure).push("cannot seek output for deferred section")
@@ -762,15 +809,45 @@ fn run_deferred_worker(
                             }
                             fd_off = want_off
                         }
-                        if !write_all(fd, patched) {
+                        let ok = if patched.len == plen {
+                            write_all(fd, patched)
+                        } else {
+                            write_all(fd, patched[0..plen])
+                        }
+                        if !ok {
                             (mut failure).push("cannot write deferred section")
                             break
                         }
                         fd_off += plen
                     } else if plen > 0 {
                         if staged_len == 0 { staged_off = want_off }
-                        blit_bytes(mut staged, staged_len, patched)
-                        staged_len += plen
+                        if staged_len + plen < 114688 {
+                            blit_bytes_at(mut staged, staged_len, patched, 0, plen)
+                            staged_len += plen
+                        } else {
+                            let head_n = 114688 - staged_len
+                            blit_bytes_at(mut staged, staged_len, patched, 0, head_n)
+                            if staged_off != fd_off {
+                                let _pos = fs_seek(fd, staged_off, 0) else |_| {
+                                    (mut failure).push("cannot seek output for deferred section")
+                                    break
+                                }
+                                fd_off = staged_off
+                            }
+                            if !write_all(fd, staged) {
+                                (mut failure).push("cannot write deferred section")
+                                break
+                            }
+                            fd_off += 114688
+                            let rem = plen - head_n
+                            if rem > 0 {
+                                blit_bytes_at(mut staged, 0, patched, head_n, rem)
+                                staged_off = want_off + head_n
+                                staged_len = rem
+                            } else {
+                                staged_len = 0
+                            }
+                        }
                     }
                 }
             }
@@ -1281,7 +1358,7 @@ fn link_body(s: resolve.State, p: front.Plan, linker: str, old_path: str) -> boo
                 if fd2 >= 0 {
                     (mut worker_owned).reserve(l.atoms.len)
                     for _ in 0..l.atoms.len { (mut worker_owned).push(false) }
-                    let w_pct = if l.data_file_end > 1048576 then 84 else 86
+                    let w_pct = if l.data_file_end > 1048576 then 78 else 77
                     let target_w = total_def_work * w_pct / 100
                     var cur_w: int = 0
                     var sec_done = List[bool]()
@@ -1406,7 +1483,7 @@ fn link_body(s: resolve.State, p: front.Plan, linker: str, old_path: str) -> boo
                     }
                     if main_err.len != 0 { break }
                     var written = sink(false, fd)
-                    written.direct_cap = 32768
+                    written.direct_cap = 114688
                     total = write_streamed_main(
                         mut written,
                         l,

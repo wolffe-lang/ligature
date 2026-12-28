@@ -635,6 +635,87 @@ fn apply_deferred_hot(
     -1
 }
 
+// Single-buffer in-place variant of `apply_deferred_hot` for coalesced `(atom, rela)` spans
+// where `atom` sits at `[0..atom_size]` and its RELA table sits at `[rela_off..]`, avoiding
+// an extra `span[0..atom_size]` slice allocation and memcpy.
+fn apply_deferred_hot_inplace(
+    mut buf: List[byte],
+    atom_size: int,
+    addrs: List[u64],
+    sym_base: int,
+    sym_limit: u64,
+    rela_off: int,
+    count: int,
+) -> int {
+    if atom_size < 8 { return 0 }
+    if rela_off < atom_size { return 0 }
+    if count < 0 { return 0 }
+    if count * 24 > buf.len - rela_off { return 0 }
+    if sym_base < 0 { return 0 }
+    if sym_base > addrs.len { return 0 }
+    let lim = (atom_size - 8) as u64
+    let ad_rem = (addrs.len - sym_base) as u64
+    let max_sidx = if ad_rem < sym_limit then ad_rem else sym_limit
+    let end_p = rela_off + count * 24
+    var p = rela_off
+    while p < end_p {
+        if p < 0 { return (p - rela_off) / 24 }
+        if p > buf.len - 24 { return (p - rela_off) / 24 }
+        let off_u = buf[p] as int as u64 |
+            buf[p + 1] as int as u64 << 8 |
+            buf[p + 2] as int as u64 << 16 |
+            buf[p + 3] as int as u64 << 24 |
+            buf[p + 4] as int as u64 << 32 |
+            buf[p + 5] as int as u64 << 40 |
+            buf[p + 6] as int as u64 << 48 |
+            buf[p + 7] as int as u64 << 56
+        let info = buf[p + 8] as int as u64 |
+            buf[p + 9] as int as u64 << 8 |
+            buf[p + 10] as int as u64 << 16 |
+            buf[p + 11] as int as u64 << 24 |
+            buf[p + 12] as int as u64 << 32 |
+            buf[p + 13] as int as u64 << 40 |
+            buf[p + 14] as int as u64 << 48 |
+            buf[p + 15] as int as u64 << 56
+        let add_u = buf[p + 16] as int as u64 |
+            buf[p + 17] as int as u64 << 8 |
+            buf[p + 18] as int as u64 << 16 |
+            buf[p + 19] as int as u64 << 24 |
+            buf[p + 20] as int as u64 << 32 |
+            buf[p + 21] as int as u64 << 40 |
+            buf[p + 22] as int as u64 << 48 |
+            buf[p + 23] as int as u64 << 56
+        if off_u > lim { return (p - rela_off) / 24 }
+        let sidx = info >> 32
+        if sidx >= max_sidx { return (p - rela_off) / 24 }
+        let sym = (sym_base as wrapping[int] + sidx as int as wrapping[int]) as int
+        let fv = addrs[sym]
+        let uval = (fv as wrapping[u64] + add_u as wrapping[u64]) as u64
+        if uval < fv || uval >= 9223372036854775808 { return (p - rela_off) / 24 }
+        let kind = (info & 4294967295) as int
+        if kind == 10 {
+            if uval > 4294967295 { return (p - rela_off) / 24 }
+        } else if kind != 1 {
+            return (p - rela_off) / 24
+        }
+        let o = off_u as int as wrapping[int]
+        let _ = buf[(o + 7) as int]
+        buf[o as int] = (uval & 255) as int as byte
+        buf[(o + 1) as int] = (uval >> 8 & 255) as int as byte
+        buf[(o + 2) as int] = (uval >> 16 & 255) as int as byte
+        buf[(o + 3) as int] = (uval >> 24 & 255) as int as byte
+        if kind == 1 {
+            let hi = uval >> 32
+            buf[(o + 4) as int] = (hi & 255) as int as byte
+            buf[(o + 5) as int] = (hi >> 8 & 255) as int as byte
+            buf[(o + 6) as int] = (hi >> 16 & 255) as int as byte
+            buf[(o + 7) as int] = (hi >> 24 & 255) as int as byte
+        }
+        p += 24
+    }
+    -1
+}
+
 fn apply_deferred_entries(
     mut data: List[byte],
     atom_size: int,
@@ -1013,7 +1094,43 @@ pub fn patch_deferred_direct(
             0
         }
         if hi - lo <= 114688 && gap <= 32768 {
-            let span = binary.read(s.objects[oi].file, lo, hi - lo)?
+            var span = binary.read(s.objects[oi].file, lo, hi - lo)?
+            if sec_off == lo && cache.addrs.len == s.symbols.len {
+                let sym_base = if rlink >= 0 && rlink < s.objects[oi].symbol_base.len {
+                    s.objects[oi].symbol_base[rlink]
+                } else {
+                    -1
+                }
+                if sym_base >= 0 {
+                    let sym_limit = (s.objects[oi].image.sections[rlink].size / 24) as u64
+                    let stop = apply_deferred_hot_inplace(
+                        mut span,
+                        atom_size,
+                        cache.addrs,
+                        sym_base,
+                        sym_limit,
+                        roff - lo,
+                        total_entries,
+                    )
+                    if stop < 0 { return span }
+                    var data = span[0..atom_size]
+                    apply_deferred_buf_direct(
+                        mut data,
+                        atom_size,
+                        atom_off,
+                        atom_name,
+                        s,
+                        cache,
+                        oi,
+                        rlink,
+                        span,
+                        roff - lo + stop * 24,
+                        total_entries - stop,
+                        tls_end,
+                    )?
+                    return data
+                }
+            }
             var data = span[sec_off - lo..sec_off - lo + atom_size]
             apply_deferred_buf_direct(
                 mut data,
