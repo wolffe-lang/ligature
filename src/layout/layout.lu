@@ -247,7 +247,11 @@ pub fn read(s: resolve.State) -> Layout ! {Bad(str)} { read_for(s, false, false)
 
 /// Whether an input section is debug information, which `--strip-debug` and `--strip-all` leave out.
 pub fn debug_section(name: str) -> bool {
-    name.starts_with(".debug_") || name.starts_with(".zdebug_")
+    if name.len < 7 || name.bytes()[0] != 46 as byte { return false }
+    let b1 = name.bytes()[1]
+    if b1 == 100 as byte { return name.starts_with(".debug_") }
+    if b1 == 122 as byte { return name.starts_with(".zdebug_") }
+    false
 }
 
 /// Read the selected profile, applying explicit discard before decoding its payload.
@@ -312,29 +316,44 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
     })
     (mut l.has_reloc).push(false)
     (mut l.outputs).push(output("", 0, 0, 0))
+    var atom_est: int = 1
     var entries: int = 0
     for o in s.objects {
-        for sec in o.image.sections {
-            if sec.kind != 4 || sec.entsize != 24 { continue }
-            let ti = sec.info
-            if ti <= 0 || ti >= o.image.sections.len || o.discarded[ti] { continue }
-            let tname = o.names[ti]
-            if kernel && script.discards(tname) ||
-                strip_debug && debug_section(tname) ||
-                tname == ".note.GNU-stack" {
+        for si in 1..o.image.sections.len {
+            let sk = o.image.sections[si].kind
+            if sk == 4 {
+                if o.image.sections[si].entsize != 24 { continue }
+                let ti = o.image.sections[si].info
+                if ti <= 0 || ti >= o.image.sections.len || o.discarded[ti] { continue }
+                let tname = o.names[ti]
+                if kernel && script.discards(tname) ||
+                    strip_debug && debug_section(tname) ||
+                    tname == ".note.GNU-stack" {
+                    continue
+                }
+                let tk = o.image.sections[ti].kind
+                if tk == 2 || tk == 3 || tk == 4 || tk == 17 { continue }
+                if defer_debug &&
+                    machine == 62 &&
+                    o.image.sections[ti].flags & 2 == 0 &&
+                    debug_section(tname) {
+                    continue
+                }
+                entries += o.image.sections[si].size / 24
                 continue
             }
-            let tk = o.image.sections[ti].kind
-            if tk == 2 || tk == 3 || tk == 4 || tk == 17 { continue }
-            if defer_debug &&
-                machine == 62 &&
-                o.image.sections[ti].flags & 2 == 0 &&
-                debug_section(tname) {
+            if sk == 2 || sk == 3 || sk == 17 || o.discarded[si] { continue }
+            let name = o.names[si]
+            if kernel && script.discards(name) ||
+                strip_debug && debug_section(name) ||
+                name == ".note.GNU-stack" {
                 continue
             }
-            entries += sec.size / 24
+            atom_est += 1
         }
     }
+    (mut l.atoms).reserve(atom_est)
+    (mut l.has_reloc).reserve(atom_est)
     (mut l.relocs).reserve(entries)
     (mut l.locations).reserve(s.objects.len)
     (mut l.object_atoms).reserve(s.objects.len + 1)
@@ -449,7 +468,7 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
                 } else {
                     span_end
                 }
-                if cand_end - span_off > 1048576 { break }
+                if cand_end - span_off > 114688 { break }
                 span_end = cand_end
                 q += 1
             }
@@ -519,9 +538,19 @@ fn rela_records_slice(
 ) -> () ! {Bad(str)} {
     let atom_size = l.atoms[atom].size
     let count = size / 24
-    for i in 0..count {
-        let pos = base + i * 24
-        let info = binary.u64_at(raw, pos + 8)
+    let sym_base = if link >= 0 && link < s.objects[oi].symbol_base.len {
+        s.objects[oi].symbol_base[link]
+    } else {
+        -1
+    }
+    let sym_limit = if sym_base >= 0 {
+        (s.objects[oi].image.sections[link].size / 24) as u64
+    } else {
+        0
+    }
+    var pos = base as wrapping[int]
+    for _ in 0..count {
+        let info = binary.u64_at(raw, (pos + 8) as int)
         let kind = (info & 4294967295) as int
         if !supported(l.machine, kind) {
             if l.machine == 183 {
@@ -529,18 +558,30 @@ fn rela_records_slice(
             }
             return Bad("unsupported R_X86_64 relocation {kind} (AMD64 psABI table 4.9)")
         }
-        let symbol = resolve.symbol_id(s.objects[oi], link as u64, info >> 32)
-        if symbol < 0 { return Bad("relocation symbol index outside table") }
+        let sidx = info >> 32
+        if sym_base < 0 || sidx >= sym_limit {
+            return Bad("relocation symbol index outside table")
+        }
+        let symbol = sym_base + sidx as int
         let width = if kind == 1 || kind == 17 || kind == 257 then 8 else 4
-        let offset = binary.bounded(binary.u64_at(raw, pos), atom_size)?
+        let off_u = binary.u64_at(raw, pos as int)
+        if off_u > atom_size as u64 { return Bad("offset exceeds input (gABI ch.4)") }
+        let offset = off_u as int
         if width > atom_size - offset { return Bad("relocation extends past section") }
+        let add_u = binary.u64_at(raw, (pos + 16) as int)
+        let addend = if add_u <= 9223372036854775807 {
+            add_u as int
+        } else {
+            -1 - (18446744073709551615 - add_u) as int
+        }
         (mut l.relocs).push(Reloc {
             atom: atom,
             offset: offset,
             symbol: symbol,
             kind: kind,
-            addend: signed(binary.u64_at(raw, pos + 16)),
+            addend: addend,
         })
+        pos = pos + 24
     }
 }
 
@@ -722,7 +763,9 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
     var member_head = filled(l.atoms.len, -1)
     var member_group = List[int]()
     var member_next = List[int]()
+    let has_group_hint = s.has_group.len == s.objects.len
     for oi in 0..s.objects.len {
+        if has_group_hint && !s.has_group[oi] { continue }
         for sec in s.objects[oi].image.sections {
             if sec.kind != 17 { continue }
             let raw = binary.read(s.objects[oi].file, sec.off, sec.size)?
@@ -790,14 +833,32 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
     }
 }
 
+fn has_prefix_or_dot(name: str, prefix: str) -> bool {
+    name == prefix ||
+        name.len > prefix.len && name.bytes()[prefix.len] == 46 as byte && name.starts_with(prefix)
+}
+
 fn merged(name: str) -> str {
-    for prefix in [".text", ".rodata", ".data.rel.ro", ".data", ".bss", ".tdata", ".tbss"] {
-        if name == prefix ||
-            name.len > prefix.len &&
-                name.starts_with(prefix) &&
-                name.bytes()[prefix.len] == 46 as byte {
-            return prefix
-        }
+    if name.len < 4 || name.bytes()[0] != 46 as byte { return name }
+    let b1 = name.bytes()[1]
+    if b1 == 116 as byte {
+        if has_prefix_or_dot(name, ".text") { return ".text" }
+        if has_prefix_or_dot(name, ".tdata") { return ".tdata" }
+        if has_prefix_or_dot(name, ".tbss") { return ".tbss" }
+        return name
+    }
+    if b1 == 114 as byte {
+        if has_prefix_or_dot(name, ".rodata") { return ".rodata" }
+        return name
+    }
+    if b1 == 100 as byte {
+        if has_prefix_or_dot(name, ".data.rel.ro") { return ".data.rel.ro" }
+        if has_prefix_or_dot(name, ".data") { return ".data" }
+        return name
+    }
+    if b1 == 98 as byte {
+        if has_prefix_or_dot(name, ".bss") { return ".bss" }
+        return name
     }
     name
 }
@@ -953,7 +1014,7 @@ pub fn load(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
                     } else {
                         span_end
                     }
-                    if cand_end - span_off > 262144 { break }
+                    if cand_end - span_off > 114688 { break }
                     span_end = cand_end
                     q += 1
                 }

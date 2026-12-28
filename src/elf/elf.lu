@@ -39,12 +39,15 @@ pub struct Image {
     programs: List[Program],
 }
 
-fn parse_sections(f: binary.Input, shoff: int, shnum: int, mut sections: List[Section]) -> () ! {
-    Bad(str),
-} {
-    let shraw = binary.read(f, shoff, shnum * 64)?
+fn decode_sections_from(
+    shraw: List[byte],
+    base: int,
+    f: binary.Input,
+    shnum: int,
+    mut sections: List[Section],
+) -> () ! {Bad(str)} {
     for i in 0..shnum {
-        let at = i * 64
+        let at = base + i * 64
         let name_idx = binary.u32_at(shraw, at) as int
         let st = binary.u32_at(shraw, at + 4) as int
         let flags = binary.u64_at(shraw, at + 8)
@@ -64,7 +67,9 @@ fn parse_sections(f: binary.Input, shoff: int, shnum: int, mut sections: List[Se
         }
         if st != 8 { binary.range(f, off, size)? }
         if st == 9 { return Bad("SHT_REL refused; SHT_RELA required (gABI ch.4 Relocation)") }
-        if !binary.pow2(align) { return Bad("sh_addralign is not a power of two") }
+        if align != 0 && align & align - 1 != 0 {
+            return Bad("sh_addralign is not a power of two")
+        }
         let entsize = binary.bounded(entsize_u, 9223372036854775807)?
         if entsize != 0 && size % entsize != 0 {
             return Bad("section size not divisible by sh_entsize")
@@ -84,14 +89,22 @@ fn parse_sections(f: binary.Input, shoff: int, shnum: int, mut sections: List[Se
     }
 }
 
-fn validate_addrsig(f: binary.Input, sec: Section, sym_count: u64) -> () ! {Bad(str)} {
-    let data = binary.read(f, sec.off, sec.size)?
-    var at: int = 0
-    while at < data.len {
+fn parse_sections(f: binary.Input, shoff: int, shnum: int, mut sections: List[Section]) -> () ! {
+    Bad(str),
+} {
+    let shraw = binary.read(f, shoff, shnum * 64)?
+    decode_sections_from(shraw, 0, f, shnum, mut sections)?
+}
+
+fn validate_addrsig_slice(data: List[byte], start: int, end: int, sym_count: u64) -> () ! {
+    Bad(str),
+} {
+    var at = start
+    while at < end {
         var index: u64 = 0
         var ended = false
         for shift in 0..5 {
-            if at >= data.len { return Bad("truncated LLVM_ADDRSIG ULEB128") }
+            if at >= end { return Bad("truncated LLVM_ADDRSIG ULEB128") }
             let b = data[at] as int as u64
             at += 1
             if shift == 4 && b > 15 { return Bad("overflow LLVM_ADDRSIG ULEB128") }
@@ -102,12 +115,20 @@ fn validate_addrsig(f: binary.Input, sec: Section, sym_count: u64) -> () ! {Bad(
     }
 }
 
-fn parse_programs(f: binary.Input, phoff: int, phnum: int, mut programs: List[Program]) -> () ! {
-    Bad(str),
-} {
-    let phraw = binary.read(f, phoff, phnum * 56)?
+fn validate_addrsig(f: binary.Input, sec: Section, sym_count: u64) -> () ! {Bad(str)} {
+    let data = binary.read(f, sec.off, sec.size)?
+    validate_addrsig_slice(data, 0, data.len, sym_count)?
+}
+
+fn decode_programs_from(
+    phraw: List[byte],
+    base: int,
+    f: binary.Input,
+    phnum: int,
+    mut programs: List[Program],
+) -> () ! {Bad(str)} {
     for i in 0..phnum {
-        let at = i * 56
+        let at = base + i * 56
         let kind = binary.u32_at(phraw, at) as int
         let flags = binary.u32_at(phraw, at + 4) as int
         let off_u = binary.u64_at(phraw, at + 8)
@@ -119,7 +140,7 @@ fn parse_programs(f: binary.Input, phoff: int, phnum: int, mut programs: List[Pr
         let off = binary.bounded(off_u, f.size)?
         let filesz = binary.bounded(filesz_u, f.size)?
         binary.range(f, off, filesz)?
-        if !binary.pow2(align) { return Bad("p_align is not a power of two") }
+        if align != 0 && align & align - 1 != 0 { return Bad("p_align is not a power of two") }
         if memsz < filesz_u { return Bad("p_filesz exceeds p_memsz") }
         if addr > 18446744073709551615 - memsz { return Bad("segment virtual range overflows") }
         (mut programs).push(Program {
@@ -135,34 +156,196 @@ fn parse_programs(f: binary.Input, phoff: int, phnum: int, mut programs: List[Pr
     }
 }
 
-/// Read ELF64 headers; Bad names unsupported encodings or malformed ranges.
-pub fn parse(f: binary.Input) -> Image ! {Bad(str)} {
-    let hdr = if f.size >= 64 then binary.read(f, 0, 64)? else binary.read(f, 0, 16)?
-    if hdr[0] != 127 as byte ||
-        hdr[1] != 69 as byte ||
-        hdr[2] != 76 as byte ||
-        hdr[3] != 70 as byte {
+fn parse_programs(f: binary.Input, phoff: int, phnum: int, mut programs: List[Program]) -> () ! {
+    Bad(str),
+} {
+    let phraw = binary.read(f, phoff, phnum * 56)?
+    decode_programs_from(phraw, 0, f, phnum, mut programs)?
+}
+
+/// Parse ELF64 headers from `raw` into caller-owned lists `sections`, `programs`, and `meta`.
+pub fn parse_from_into(
+    raw: List[byte],
+    f: binary.Input,
+    mut sections: List[Section],
+    mut programs: List[Program],
+    mut meta: List[u64],
+) -> () ! {Bad(str)} {
+    if raw.len < 64 { return Bad("truncated range (gABI ch.4)") }
+    if raw[0] != 127 as byte ||
+        raw[1] != 69 as byte ||
+        raw[2] != 76 as byte ||
+        raw[3] != 70 as byte {
         return Bad("not ELF (gABI ch.4 ELF Header)")
     }
-    if hdr[4] != 2 as byte { return Bad("ELFCLASS32 refused; ELF64 required (gABI ch.4)") }
-    if hdr[5] != 1 as byte {
+    if raw[4] != 2 as byte { return Bad("ELFCLASS32 refused; ELF64 required (gABI ch.4)") }
+    if raw[5] != 1 as byte {
         return Bad("ELFDATA2MSB refused; little-endian required (gABI ch.4)")
     }
-    if hdr[6] != 1 as byte { return Bad("unsupported ELF identification version") }
-    if hdr.len < 64 { binary.range(f, 16, 48)? }
-    let kind = binary.u16_at(hdr, 16) as int
-    let machine = binary.u16_at(hdr, 18) as int
-    let version = binary.u32_at(hdr, 20)
-    let entry = binary.u64_at(hdr, 24)
-    let phoff_u = binary.u64_at(hdr, 32)
-    let shoff_u = binary.u64_at(hdr, 40)
-    let flags = binary.u32_at(hdr, 48)
-    let ehsize = binary.u16_at(hdr, 52)
-    let phentsize = binary.u16_at(hdr, 54)
-    let phnum = binary.u16_at(hdr, 56) as int
-    let shentsize = binary.u16_at(hdr, 58)
-    let shnum = binary.u16_at(hdr, 60) as int
-    let names = binary.u16_at(hdr, 62) as int
+    if raw[6] != 1 as byte { return Bad("unsupported ELF identification version") }
+    let kind = binary.u16_at(raw, 16) as int
+    let machine = binary.u16_at(raw, 18) as int
+    let version = binary.u32_at(raw, 20)
+    let entry = binary.u64_at(raw, 24)
+    let phoff_u = binary.u64_at(raw, 32)
+    let shoff_u = binary.u64_at(raw, 40)
+    let flags = binary.u32_at(raw, 48)
+    let ehsize = binary.u16_at(raw, 52)
+    let phentsize = binary.u16_at(raw, 54)
+    let phnum = binary.u16_at(raw, 56) as int
+    let shentsize = binary.u16_at(raw, 58)
+    let shnum = binary.u16_at(raw, 60) as int
+    let names = binary.u16_at(raw, 62) as int
+    if kind < 1 || kind > 3 { return Bad("unsupported ELF type {kind} (gABI ch.4)") }
+    if machine != 62 && machine != 183 { return Bad("unsupported e_machine {machine} (gABI ch.4)") }
+    if version != 1 || ehsize != 64 { return Bad("ELF header version/size inconsistent") }
+    if flags != 0 { return Bad("unknown e_flags {flags} (processor ABI)") }
+    let phoff = binary.bounded(phoff_u, f.size)?
+    let shoff = binary.bounded(shoff_u, f.size)?
+    if phnum == 65535 || names == 65535 || shnum == 0 && shoff != 0 {
+        return Bad("extended ELF numbering refused (gABI ch.4)")
+    }
+    if phnum != 0 && phentsize != 56 { return Bad("e_phentsize is not ELF64 program-header size") }
+    if shnum != 0 && shentsize != 64 { return Bad("e_shentsize is not ELF64 section-header size") }
+    binary.range(f, phoff, phnum * 56)?
+    binary.range(f, shoff, shnum * 64)?
+    if names >= shnum && names != 0 { return Bad("e_shstrndx outside section table") }
+    if shnum > 0 {
+        (mut sections).reserve(shnum)
+        decode_sections_from(raw, shoff, f, shnum, mut sections)?
+    }
+    if shnum > 0 && sections[0].kind != 0 { return Bad("section zero is not SHT_NULL") }
+    if names != 0 && sections[names].kind != 3 { return Bad("e_shstrndx is not SHT_STRTAB") }
+    for sec in sections {
+        if sec.kind != 1879002115 || sec.size == 0 { continue }
+        if sec.link <= 0 ||
+            sec.link >= sections.len ||
+            sections[sec.link].kind != 2 ||
+            sections[sec.link].entsize != 24 ||
+            sec.entsize != 0 ||
+            sec.info != 0 {
+            return Bad("invalid LLVM_ADDRSIG symbol table link or shape")
+        }
+        validate_addrsig_slice(
+            raw,
+            sec.off,
+            sec.off + sec.size,
+            (sections[sec.link].size / 24) as u64,
+        )?
+    }
+    if phnum > 0 {
+        (mut programs).reserve(phnum)
+        decode_programs_from(raw, phoff, f, phnum, mut programs)?
+    }
+    (mut meta).push(kind as u64)
+    (mut meta).push(machine as u64)
+    (mut meta).push(entry)
+    (mut meta).push(names as u64)
+}
+
+/// Parse ELF64 headers directly from a complete file buffer `raw` (length `f.size`).
+pub fn parse_from(raw: List[byte], f: binary.Input) -> Image ! {Bad(str)} {
+    var sections = List[Section]()
+    var programs = List[Program]()
+    var meta = List[u64]()
+    parse_from_into(raw, f, mut sections, mut programs, mut meta)?
+    Image {
+        kind: meta[0] as int,
+        machine: meta[1] as int,
+        entry: meta[2],
+        names: meta[3] as int,
+        sections: sections,
+        programs: programs,
+    }
+}
+
+/// Read ELF64 headers; Bad names unsupported encodings or malformed ranges.
+pub fn parse(f: binary.Input) -> Image ! {Bad(str)} {
+    if f.size >= 64 && f.size <= 16384 {
+        var sections = List[Section]()
+        var programs = List[Program]()
+        var meta = List[u64]()
+        var failure = List[str]()
+        region small {
+            for _ in 0..1 {
+                let raw = binary.read(f, 0, f.size) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+                parse_from_into(raw, f, mut sections, mut programs, mut meta) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+            }
+        }
+        if failure.len > 0 { return Bad(failure[0]) }
+        return Image {
+            kind: meta[0] as int,
+            machine: meta[1] as int,
+            entry: meta[2],
+            names: meta[3] as int,
+            sections: sections,
+            programs: programs,
+        }
+    }
+    var hmeta = List[u64]()
+    var hfail = List[str]()
+    region hdr_r {
+        for _ in 0..1 {
+            let hdr = binary.read(f, 0, if f.size >= 64 then 64 else 16) else |e| match e {
+                Bad(why) => { (mut hfail).push(copy why); break },
+            }
+            if hdr[0] != 127 as byte ||
+                hdr[1] != 69 as byte ||
+                hdr[2] != 76 as byte ||
+                hdr[3] != 70 as byte {
+                (mut hfail).push("not ELF (gABI ch.4 ELF Header)")
+                break
+            }
+            if hdr[4] != 2 as byte {
+                (mut hfail).push("ELFCLASS32 refused; ELF64 required (gABI ch.4)")
+                break
+            }
+            if hdr[5] != 1 as byte {
+                (mut hfail).push("ELFDATA2MSB refused; little-endian required (gABI ch.4)")
+                break
+            }
+            if hdr[6] != 1 as byte {
+                (mut hfail).push("unsupported ELF identification version")
+                break
+            }
+            if hdr.len < 64 {
+                binary.range(f, 16, 48) else |e| match e {
+                    Bad(why) => { (mut hfail).push(copy why); break },
+                }
+            }
+            (mut hmeta).push(binary.u16_at(hdr, 16))
+            (mut hmeta).push(binary.u16_at(hdr, 18))
+            (mut hmeta).push(binary.u32_at(hdr, 20))
+            (mut hmeta).push(binary.u64_at(hdr, 24))
+            (mut hmeta).push(binary.u64_at(hdr, 32))
+            (mut hmeta).push(binary.u64_at(hdr, 40))
+            (mut hmeta).push(binary.u32_at(hdr, 48))
+            (mut hmeta).push(binary.u16_at(hdr, 52))
+            (mut hmeta).push(binary.u16_at(hdr, 54))
+            (mut hmeta).push(binary.u16_at(hdr, 56))
+            (mut hmeta).push(binary.u16_at(hdr, 58))
+            (mut hmeta).push(binary.u16_at(hdr, 60))
+            (mut hmeta).push(binary.u16_at(hdr, 62))
+        }
+    }
+    if hfail.len > 0 { return Bad(hfail[0]) }
+    let kind = hmeta[0] as int
+    let machine = hmeta[1] as int
+    let version = hmeta[2]
+    let entry = hmeta[3]
+    let phoff_u = hmeta[4]
+    let shoff_u = hmeta[5]
+    let flags = hmeta[6]
+    let ehsize = hmeta[7]
+    let phentsize = hmeta[8]
+    let phnum = hmeta[9] as int
+    let shentsize = hmeta[10]
+    let shnum = hmeta[11] as int
+    let names = hmeta[12] as int
     if kind < 1 || kind > 3 { return Bad("unsupported ELF type {kind} (gABI ch.4)") }
     if machine != 62 && machine != 183 { return Bad("unsupported e_machine {machine} (gABI ch.4)") }
     if version != 1 || ehsize != 64 { return Bad("ELF header version/size inconsistent") }

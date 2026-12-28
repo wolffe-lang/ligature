@@ -72,26 +72,58 @@ pub fn decode(bytes: List[byte], off: int, width: int) -> u64 ! {Bad(str)} {
 
 /// Decode a 2-byte little-endian unsigned integer from a checked buffer.
 pub fn u16_at(bytes: List[byte], off: int) -> u64 {
-    bytes[off] as int as u64 | bytes[off + 1] as int as u64 << 8
+    if bytes.len < 2 || off < 0 || off > bytes.len - 2 { return 0 }
+    let o = off as wrapping[int]
+    bytes[o as int] as int as u64 | bytes[(o + 1) as int] as int as u64 << 8
 }
 
 /// Decode a 4-byte little-endian unsigned integer from a checked buffer.
 pub fn u32_at(bytes: List[byte], off: int) -> u64 {
-    bytes[off] as int as u64 |
-        bytes[off + 1] as int as u64 << 8 |
-        bytes[off + 2] as int as u64 << 16 |
-        bytes[off + 3] as int as u64 << 24
+    if bytes.len < 4 || off < 0 || off > bytes.len - 4 { return 0 }
+    let o = off as wrapping[int]
+    bytes[o as int] as int as u64 |
+        bytes[(o + 1) as int] as int as u64 << 8 |
+        bytes[(o + 2) as int] as int as u64 << 16 |
+        bytes[(o + 3) as int] as int as u64 << 24
 }
 
 /// Decode an 8-byte little-endian unsigned integer from a checked buffer.
 pub fn u64_at(bytes: List[byte], off: int) -> u64 {
-    u32_at(bytes, off) | u32_at(bytes, off + 4) << 32
+    if bytes.len < 8 || off < 0 || off > bytes.len - 8 { return 0 }
+    let o = off as wrapping[int]
+    bytes[o as int] as int as u64 |
+        bytes[(o + 1) as int] as int as u64 << 8 |
+        bytes[(o + 2) as int] as int as u64 << 16 |
+        bytes[(o + 3) as int] as int as u64 << 24 |
+        bytes[(o + 4) as int] as int as u64 << 32 |
+        bytes[(o + 5) as int] as int as u64 << 40 |
+        bytes[(o + 6) as int] as int as u64 << 48 |
+        bytes[(o + 7) as int] as int as u64 << 56
+}
+
+/// True when every byte in `bytes[start..start + len]` is 7-bit ASCII.
+pub fn is_ascii_range(bytes: List[byte], start: int, len: int) -> bool {
+    if start < 0 || len < 0 || start > bytes.len || len > bytes.len - start { return false }
+    let end = start + len
+    var i = start as wrapping[int]
+    if len >= 8 {
+        let hi_bits: u64 = 9259542123273814144
+        let limit = end - 8
+        while i as int <= limit {
+            if u64_at(bytes, i as int) & hi_bits != 0 { return false }
+            i = i + 8
+        }
+    }
+    while i as int < end {
+        if bytes[i as int] as int >= 128 { return false }
+        i = i + 1
+    }
+    true
 }
 
 /// True when every byte in `bytes` is 7-bit ASCII.
 pub fn is_ascii(bytes: List[byte]) -> bool {
-    for b in bytes { if b as int >= 128 { return false } }
-    true
+    is_ascii_range(bytes, 0, bytes.len)
 }
 
 /// Serialize unsigned fields without narrowing; Bad names a shape or width mismatch.
