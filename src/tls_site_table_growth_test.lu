@@ -1,0 +1,349 @@
+//! member: false
+
+use binary
+use elf
+use front
+use layout
+use resolve
+use writer
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+fn push_sym(
+    mut out: List[byte],
+    name: int,
+    info: int,
+    other: int,
+    shndx: int,
+    value: u64,
+    size: u64,
+) {
+    push_le(mut out, name as u64, 4)
+    (mut out).push(info as byte)
+    (mut out).push(other as byte)
+    push_le(mut out, shndx as u64, 2)
+    push_le(mut out, value, 8)
+    push_le(mut out, size, 8)
+}
+
+fn push_rela(mut out: List[byte], off: u64, sym: u64, kind: u64, addend: u64) {
+    push_le(mut out, off, 8)
+    push_le(mut out, sym << 32 | kind, 8)
+    push_le(mut out, addend, 8)
+}
+
+// Build an ET_REL object whose single `.text.tls_many` atom contains `pairs` TLSGD +
+// __tls_get_addr call sequences (2 * pairs relocations in one atom), driving `tls_sites`
+// capacity growth past 8 (for pairs = 10: 20 relocations -> capacity 8 -> 16 -> 32 -> 64).
+fn build_many_tls_obj(pairs: int) -> List[byte] {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let nm_text = shstr.len
+    push_bytes(mut shstr, ".text")
+    (mut shstr).push(0 as byte)
+    let nm_rtext = shstr.len
+    push_bytes(mut shstr, ".rela.text")
+    (mut shstr).push(0 as byte)
+    let nm_tls = shstr.len
+    push_bytes(mut shstr, ".text.tls_many")
+    (mut shstr).push(0 as byte)
+    let nm_rtls = shstr.len
+    push_bytes(mut shstr, ".rela.text.tls_many")
+    (mut shstr).push(0 as byte)
+    let nm_tdata = shstr.len
+    push_bytes(mut shstr, ".tdata")
+    (mut shstr).push(0 as byte)
+    let nm_shstr = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let nm_sym = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let nm_str = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    // Sections:
+    // 0: NULL, 1: .text, 2: .rela.text, 3: .text.tls_many, 4: .rela.text.tls_many,
+    // 5: .tdata, 6: .shstrtab, 7: .symtab, 8: .strtab
+    let shstr_idx: int = 6
+    let sym_idx: int = 7
+    let str_idx: int = 8
+    let shnum: int = 9
+
+    // .text: call tls_many; xor edi, edi; mov eax, 60; syscall; nop; nop
+    let text_bytes: List[byte] = [
+        232 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        49 as byte,
+        255 as byte,
+        184 as byte,
+        60 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        15 as byte,
+        5 as byte,
+        144 as byte,
+        144 as byte,
+    ]
+
+    // .text.tls_many: `pairs` 16-byte TLSGD sequences followed by ret + padding.
+    var tls_code = List[byte]()
+    (mut tls_code).reserve(pairs * 16 + 8)
+    let seq: List[byte] = [
+        102 as byte,
+        72 as byte,
+        141 as byte,
+        61 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        102 as byte,
+        102 as byte,
+        72 as byte,
+        232 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+    ]
+    for _ in 0..pairs { for b in seq { (mut tls_code).push(b) } }
+    (mut tls_code).push(195 as byte)
+    for _ in 0..7 { (mut tls_code).push(144 as byte) }
+
+    var tdata = List[byte]()
+    (mut tdata).reserve(pairs * 8)
+    for i in 0..pairs { push_le(mut tdata, (i + 1) as u64, 8) }
+
+    // Symtab:
+    //   0: null
+    //   1: _start (sec 1)
+    //   2: tls_many (sec 3)
+    //   3: __tls_get_addr (UNDEF)
+    //   4..4+pairs-1: tls_var_i (STT_TLS, sec 5, offset i*8)
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    let s_start = strtab.len
+    push_bytes(mut strtab, "_start")
+    (mut strtab).push(0 as byte)
+    let s_tls_fn = strtab.len
+    push_bytes(mut strtab, "tls_many")
+    (mut strtab).push(0 as byte)
+    let s_tga = strtab.len
+    push_bytes(mut strtab, "__tls_get_addr")
+    (mut strtab).push(0 as byte)
+    var s_vars = List[int]()
+    for i in 0..pairs {
+        (mut s_vars).push(strtab.len)
+        push_bytes(mut strtab, "tls_var_{i}")
+        (mut strtab).push(0 as byte)
+    }
+
+    var symtab = List[byte]()
+    push_sym(mut symtab, 0, 0, 0, 0, 0, 0)
+    push_sym(mut symtab, s_start, 18, 0, 1, 0, text_bytes.len as u64)
+    push_sym(mut symtab, s_tls_fn, 18, 0, 3, 0, tls_code.len as u64)
+    push_sym(mut symtab, s_tga, 16, 0, 0, 0, 0)
+    for i in 0..pairs { push_sym(mut symtab, s_vars[i], 22, 0, 5, (i * 8) as u64, 8) }
+
+    var rtext = List[byte]()
+    push_rela(mut rtext, 1, 2, 4, 18446744073709551612)
+
+    var rtls = List[byte]()
+    (mut rtls).reserve(pairs * 2 * 24)
+    for i in 0..pairs {
+        let base = (i * 16) as u64
+        // R_X86_64_TLSGD (19) at base + 4 -> tls_var_i (sym 4 + i), addend -4
+        push_rela(mut rtls, base + 4, (4 + i) as u64, 19, 18446744073709551612)
+        // R_X86_64_PLT32 (4) at base + 12 -> __tls_get_addr (sym 3), addend -4
+        push_rela(mut rtls, base + 12, 3, 4, 18446744073709551612)
+    }
+
+    let text_off: int = 64
+    let tls_off = text_off + text_bytes.len
+    let tdata_off = tls_off + tls_code.len
+    let rtext_off = (tdata_off + tdata.len + 7) / 8 * 8
+    let rtls_off = rtext_off + rtext.len
+    let shstr_off = rtls_off + rtls.len
+    let sym_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let str_off = sym_off + symtab.len
+    let shoff = (str_off + strtab.len + 7) / 8 * 8
+
+    var out = List[byte]()
+    (mut out).reserve(shoff + shnum * 64)
+    (mut out).push(127 as byte)
+    push_bytes(mut out, "ELF")
+    (mut out).push(2 as byte)
+    (mut out).push(1 as byte)
+    (mut out).push(1 as byte)
+    for _ in 0..9 { (mut out).push(0 as byte) }
+    push_le(mut out, 1, 2)
+    push_le(mut out, 62, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, 0, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, shoff as u64, 8)
+    push_le(mut out, 0, 4)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 64, 2)
+    push_le(mut out, shnum as u64, 2)
+    push_le(mut out, shstr_idx as u64, 2)
+    for b in text_bytes { (mut out).push(b) }
+    for b in tls_code { (mut out).push(b) }
+    for b in tdata { (mut out).push(b) }
+    while out.len < rtext_off { (mut out).push(0 as byte) }
+    for b in rtext { (mut out).push(b) }
+    for b in rtls { (mut out).push(b) }
+    for b in shstr { (mut out).push(b) }
+    while out.len < sym_off { (mut out).push(0 as byte) }
+    for b in symtab { (mut out).push(b) }
+    for b in strtab { (mut out).push(b) }
+    while out.len < shoff { (mut out).push(0 as byte) }
+
+    push_shdr(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut out, nm_text, 1, 6, text_off, text_bytes.len, 0, 0, 16, 0)
+    push_shdr(mut out, nm_rtext, 4, 0, rtext_off, rtext.len, sym_idx, 1, 8, 24)
+    push_shdr(mut out, nm_tls, 1, 6, tls_off, tls_code.len, 0, 0, 16, 0)
+    push_shdr(mut out, nm_rtls, 4, 0, rtls_off, rtls.len, sym_idx, 3, 8, 24)
+    push_shdr(mut out, nm_tdata, 1, 1027, tdata_off, tdata.len, 0, 0, 8, 0)
+    push_shdr(mut out, nm_shstr, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut out, nm_sym, 2, 0, sym_off, symtab.len, str_idx, 1, 8, 24)
+    push_shdr(mut out, nm_str, 3, 0, str_off, strtab.len, 0, 0, 1, 0)
+    out
+}
+
+fn run_link(args: List[str]) -> () ! {Bad(str)} {
+    let plan = front.parse(args)?
+    let err = copy region linking {
+        var msg = ""
+        for _ in 0..1 {
+            var state = resolve.empty()
+            defer resolve.finish(state)
+            resolve.run_link_in(mut state, plan, linking) else |e| match e {
+                Bad(why) => { msg = why; break },
+            }
+            resolve.settle(mut state)
+            if plan.strip != "all" { resolve.visibility(mut state) }
+            writer.link_in(state, plan, "ligature test", linking) else |e| match e {
+                Bad(why) => { msg = why; break },
+            }
+        }
+        msg
+    }
+    if err.len != 0 { return Bad(err) }
+    writer.verify_output(plan.output)?
+}
+
+fn read_text_section(out_path: str) -> List[byte] ! {Bad(str)} {
+    let fd = fs_open(out_path) else |_| { return Bad("cannot open output") }
+    defer fs_close(fd) else |_| {}
+    let sz = fs_size(out_path) else |_| { return Bad("cannot stat output") }
+    let input = binary.Input { fd: fd, base: 0, size: sz }
+    let img = elf.parse(input)?
+    let shstr = elf.shstrtab(input, img)?
+    for sec in img.sections {
+        let nm = str_from_utf8(elf.name_from(img, shstr, sec)?) else ""
+        if nm == ".text" { return binary.read(input, sec.off, sec.size)? }
+    }
+    Bad("missing .text section")
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let obj = "target/tls-site-growth.o"
+    let out_fast = "target/tls-site-growth-fast.elf"
+    let out_prov = "target/tls-site-growth-prov.elf"
+    defer fs_remove(obj) else |_| {}
+    defer fs_remove(out_fast) else |_| {}
+    defer fs_remove(out_prov) else |_| {}
+    defer fs_remove("{out_prov}.provenance") else |_| {}
+
+    // 10 TLSGD+PLT32 pairs = 20 relocations in one TLS atom -> tls_sites must grow 8->16->32->64.
+    let pairs: int = 10
+    let tls_end = pairs * 8
+    fs_write_bytes(obj, build_many_tls_obj(pairs)) else |_| {
+        return Bad("cannot write tls growth fixture")
+    }
+
+    // Fast path (relocate.object_fast -> tls_sites) and provenance path (relocate.object ->
+    // site_index_range) must both succeed and produce identical relaxed .text bytes.
+    run_link(["-nostdlib", "--gc-sections", "--strip-all", "-o", out_fast, obj])?
+    run_link(["-nostdlib", "--gc-sections", "--provenance=sidecar", "-o", out_prov, obj])?
+
+    let text_fast = read_text_section(out_fast)?
+    let text_prov = read_text_section(out_prov)?
+    assert(text_fast.len == text_prov.len)
+    for i in 0..text_fast.len { assert(text_fast[i] == text_prov[i]) }
+
+    // Verify all 10 relaxed TLSGD -> LE instruction sequences starting at offset 16 (after _start).
+    let expected_prefix: List[byte] = [
+        100 as byte,
+        72 as byte,
+        139 as byte,
+        4 as byte,
+        37 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        72 as byte,
+        141 as byte,
+        128 as byte,
+    ]
+    for i in 0..pairs {
+        let base = 16 + i * 16
+        for j in 0..12 { assert(text_fast[base + j] == expected_prefix[j]) }
+        let want_tpoff = layout.bits(i * 8 - tls_end) & 4294967295
+        let got_tpoff = binary.u32_at(text_fast, base + 12)
+        assert(got_tpoff == want_tpoff)
+    }
+
+    print(
+        "tls-site-table-growth: {pairs} TLSGD pairs ({pairs * 2} relocs, cap 64 > 8) verified; 0 SKIP",
+    )
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
