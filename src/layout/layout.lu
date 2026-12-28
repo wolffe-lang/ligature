@@ -637,7 +637,7 @@ fn rela_records_zero(
         if off_u > atom_size as u64 { return Bad("offset exceeds input (gABI ch.4)") }
         let offset = off_u as int
         if width > atom_size - offset { return Bad("relocation extends past section") }
-        let addend = if add_u <= 9223372036854775807 {
+        let addend = if add_u >> 63 == 0 {
             add_u as int
         } else {
             -1 - (18446744073709551615 - add_u) as int

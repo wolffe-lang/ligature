@@ -17,7 +17,7 @@ fn u64_le(bytes: List[byte], off: int) -> u64 {
 }
 
 fn signed_u64(bits: u64) -> int {
-    if bits <= 9223372036854775807 { return bits as int }
+    if bits >> 63 == 0 { return bits as int }
     -1 - (18446744073709551615 - bits) as int
 }
 
@@ -37,24 +37,26 @@ fn put4(mut bytes: List[byte], at: int, bits: u64) -> () ! {Bad(str)} {
     if bytes.len < 4 || at < 0 || at > bytes.len - 4 {
         return Bad("patch outside output section")
     }
-    bytes[at] = (bits & 255) as int as byte
-    bytes[at + 1] = (bits >> 8 & 255) as int as byte
-    bytes[at + 2] = (bits >> 16 & 255) as int as byte
-    bytes[at + 3] = (bits >> 24 & 255) as int as byte
+    let o = at as wrapping[int]
+    bytes[(o + 3) as int] = (bits >> 24 & 255) as int as byte
+    bytes[(o + 2) as int] = (bits >> 16 & 255) as int as byte
+    bytes[(o + 1) as int] = (bits >> 8 & 255) as int as byte
+    bytes[o as int] = (bits & 255) as int as byte
 }
 
 fn put8(mut bytes: List[byte], at: int, bits: u64) -> () ! {Bad(str)} {
     if bytes.len < 8 || at < 0 || at > bytes.len - 8 {
         return Bad("patch outside output section")
     }
-    bytes[at] = (bits & 255) as int as byte
-    bytes[at + 1] = (bits >> 8 & 255) as int as byte
-    bytes[at + 2] = (bits >> 16 & 255) as int as byte
-    bytes[at + 3] = (bits >> 24 & 255) as int as byte
-    bytes[at + 4] = (bits >> 32 & 255) as int as byte
-    bytes[at + 5] = (bits >> 40 & 255) as int as byte
-    bytes[at + 6] = (bits >> 48 & 255) as int as byte
-    bytes[at + 7] = (bits >> 56 & 255) as int as byte
+    let o = at as wrapping[int]
+    bytes[(o + 7) as int] = (bits >> 56 & 255) as int as byte
+    bytes[(o + 6) as int] = (bits >> 48 & 255) as int as byte
+    bytes[(o + 5) as int] = (bits >> 40 & 255) as int as byte
+    bytes[(o + 4) as int] = (bits >> 32 & 255) as int as byte
+    bytes[(o + 3) as int] = (bits >> 24 & 255) as int as byte
+    bytes[(o + 2) as int] = (bits >> 16 & 255) as int as byte
+    bytes[(o + 1) as int] = (bits >> 8 & 255) as int as byte
+    bytes[o as int] = (bits & 255) as int as byte
 }
 
 /// Fast non-provenance relocation of object oi using a precomputed symbol-address cache.
@@ -77,23 +79,38 @@ pub fn object_fast(
     let first = l.object_atoms[oi]
     let count = l.object_atoms[oi + 1] - first
     var has_tls_pair = false
-    var has_relax = false
+    // Capture only the 3-byte instruction prefix before each REX_GOTPCRELX/GOTTPOFF site in one
+    // pass so non-TLS objects avoid copying entire .text atoms into pristine buffers.
+    var pre_bytes = List[byte]()
     for ri in lo..hi {
         let k = l.relocs[ri].kind
-        if k == 19 || k == 20 {
-            if l.atoms[l.relocs[ri].atom].live { has_tls_pair = true; has_relax = true }
-        } else if k == 22 || k == 42 {
-            if l.atoms[l.relocs[ri].atom].live { has_relax = true }
+        if k == 42 || k == 22 {
+            let a = l.relocs[ri].atom
+            if l.atoms[a].live {
+                let roff = l.relocs[ri].offset
+                let dlen = l.atoms[a].data.len
+                (mut pre_bytes).push(
+                    if roff >= 3 && roff - 3 < dlen then l.atoms[a].data[roff - 3] else 0 as byte,
+                )
+                (mut pre_bytes).push(
+                    if roff >= 2 && roff - 2 < dlen then l.atoms[a].data[roff - 2] else 0 as byte,
+                )
+                (mut pre_bytes).push(
+                    if roff >= 1 && roff - 1 < dlen then l.atoms[a].data[roff - 1] else 0 as byte,
+                )
+            }
+        } else if k == 19 || k == 20 {
+            if l.atoms[l.relocs[ri].atom].live { has_tls_pair = true }
         }
     }
     var original = List[List[byte]]()
     var orig_idx = List[int]()
-    if has_relax {
+    if has_tls_pair {
         (mut orig_idx).reserve(count)
         for _ in 0..count { (mut orig_idx).push(-1) }
         for ri in lo..hi {
             let k = l.relocs[ri].kind
-            if k != 19 && k != 20 && k != 22 && k != 42 { continue }
+            if k != 19 && k != 20 { continue }
             let a = l.relocs[ri].atom
             if l.atoms[a].live && a >= first && a < first + count && orig_idx[a - first] < 0 {
                 orig_idx[a - first] = original.len
@@ -115,15 +132,25 @@ pub fn object_fast(
     let has_got_slot = l.got_slot.len == nsyms * 2
     var got_base_ready = false
     var got_base: u64 = 0
+    var pre_pos: int = 0
     for ri in lo..hi {
         let atom = l.relocs[ri].atom
         if !l.atoms[atom].live { continue }
+        let rkind = l.relocs[ri].kind
+        var pre_rex: int = 0
+        var pre_op: int = 0
+        var pre_modrm: int = 0
+        if rkind == 42 || rkind == 22 {
+            pre_rex = pre_bytes[pre_pos] as int
+            pre_op = pre_bytes[pre_pos + 1] as int
+            pre_modrm = pre_bytes[pre_pos + 2] as int
+            pre_pos += 3
+        }
         let roff = l.relocs[ri].offset
         if has_tls_pair {
             let here = layout.site_lookup_range(l.relocs, lo, relocation_at, atom, roff)
             if here >= 0 && skipped[here - lo] { continue }
         }
-        let rkind = l.relocs[ri].kind
         let rsym = l.relocs[ri].symbol
         let radd = l.relocs[ri].addend
         let out = l.atoms[atom].output
@@ -199,8 +226,8 @@ pub fn object_fast(
         }
         let symbol = if has_winners then s.winners[rsym] else layout.target(s, rsym)?
         let value = signed_u64(fullvalue)
-        let k = orig_idx[atom - first]
         if rkind == 19 || rkind == 20 {
+            let k = orig_idx[atom - first]
             if radd != -4 {
                 return Bad("unsupported TLS addend at {site(l, s, ri)} (psABI 4.5)")
             }
@@ -250,9 +277,9 @@ pub fn object_fast(
                 bytes(mut l, atom, begin, [102, 102, 102, 100, 72, 139, 4, 37, 0, 0, 0, 0])?
             }
         } else if rkind == 42 || rkind == 22 {
-            let rex = if roff >= 3 then original[k][roff - 3] as int else 0
-            let opcode = if roff >= 2 then original[k][roff - 2] as int else 0
-            let modrm = if roff >= 1 then original[k][roff - 1] as int else 0
+            let rex = pre_rex
+            let opcode = pre_op
+            let modrm = pre_modrm
             if rkind == 42 &&
                 (rex == 72 || rex == 76) &&
                 opcode == 139 &&
@@ -379,7 +406,7 @@ fn apply_deferred_zero(
             if !has_cache || flags[sym] > 1 as byte { return i }
             let fullvalue = addrs[sym]
             var uval: u64 = 0
-            if addend_u <= 9223372036854775807 {
+            if addend_u >> 63 == 0 {
                 if fullvalue > 18446744073709551615 - addend_u {
                     return Bad("absolute relocation arithmetic overflow")
                 }
@@ -387,16 +414,8 @@ fn apply_deferred_zero(
             } else {
                 uval = absolute64(fullvalue, signed_u64(addend_u))?
             }
-            let o = off as wrapping[int]
             if kind == 1 {
-                data[o as int] = (uval & 255) as int as byte
-                data[(o + 1) as int] = (uval >> 8 & 255) as int as byte
-                data[(o + 2) as int] = (uval >> 16 & 255) as int as byte
-                data[(o + 3) as int] = (uval >> 24 & 255) as int as byte
-                data[(o + 4) as int] = (uval >> 32 & 255) as int as byte
-                data[(o + 5) as int] = (uval >> 40 & 255) as int as byte
-                data[(o + 6) as int] = (uval >> 48 & 255) as int as byte
-                data[(o + 7) as int] = (uval >> 56 & 255) as int as byte
+                put8(mut data, off, uval)?
             } else {
                 if uval > 4294967295 {
                     let sa = signed_u64(uval)
@@ -404,10 +423,7 @@ fn apply_deferred_zero(
                         "relocation overflow at {deferred_site_names(obj_label, atom_name, off, kind)}: {sa} does not fit 32 bits (AMD64 psABI table 4.9)",
                     )
                 }
-                data[o as int] = (uval & 255) as int as byte
-                data[(o + 1) as int] = (uval >> 8 & 255) as int as byte
-                data[(o + 2) as int] = (uval >> 16 & 255) as int as byte
-                data[(o + 3) as int] = (uval >> 24 & 255) as int as byte
+                put4(mut data, off, uval)?
             }
             continue
         }

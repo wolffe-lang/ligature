@@ -90,18 +90,26 @@ fn section_of(l: layout.Layout, s: resolve.State, id: int, bss_out: int) -> int 
     l.atoms[a].output
 }
 
-// Output symbol index by input symbol id (-1: none), and which ids a live relocation needs.
-// `witnesses`: the retained relocations' targets that are not definitions get local symbols;
-// without retained relocations (no provenance recorded) nothing names them.
-fn symbols(
-    mut l: layout.Layout,
+struct BuiltSymbols {
+    indices: List[int],
+    table: List[byte],
+    strings: List[byte],
+    first_global: int,
+}
+
+// Build .symtab and .strtab bytes without mutating `l`, so the deferred debug worker can share
+// `l` concurrently during symbol-table construction.
+fn build_symbols(
+    l: layout.Layout,
     s: resolve.State,
     witnesses: bool,
     cache: layout.SymCache,
-) -> List[int] ! {Bad(str)} {
+) -> BuiltSymbols ! {Bad(str)} {
     let nsyms = s.symbols.len
     let has_cache = cache.addrs.len == nsyms
-    let use_winners = s.alias_names.len == 0 && s.winners.len == nsyms
+    let use_winners = s.alias_names.len <= 1 && s.winners.len == nsyms
+    let single_alias = s.alias_names.len == 1
+    let alias_from = if single_alias then s.alias_names[0] else ""
     var bss_out: int = 0
     for j in 1..l.outputs.len {
         if l.outputs[j].name == ".bss" { bss_out = j; break }
@@ -130,7 +138,12 @@ fn symbols(
         let bind = s.symbols[id].binding
         if bind != 0 {
             if use_winners {
-                if s.symbols[id].name.len == 0 || s.winners[id] != id { continue }
+                let sname = s.symbols[id].name
+                if single_alias && sname == alias_from {
+                    if resolve.global(s, sname) != id { continue }
+                } else if sname.len == 0 || s.winners[id] != id {
+                    continue
+                }
             } else if resolve.global(s, s.symbols[id].name) != id {
                 continue
             }
@@ -264,19 +277,37 @@ fn symbols(
             symbol(mut table, mut strings, name, 1, 0, 0, 65521, l.synthetics[name] else 0, 0)?
         }
     }
+    BuiltSymbols {
+        indices: indices,
+        table: table,
+        strings: strings,
+        first_global: first_global,
+    }
+}
+
+// Output symbol index by input symbol id (-1: none), and which ids a live relocation needs.
+// `witnesses`: the retained relocations' targets that are not definitions get local symbols;
+// without retained relocations (no provenance recorded) nothing names them.
+fn symbols(
+    mut l: layout.Layout,
+    s: resolve.State,
+    witnesses: bool,
+    cache: layout.SymCache,
+) -> List[int] ! {Bad(str)} {
+    let built = build_symbols(l, s, witnesses, cache)?
     let symidx = l.outputs.len
     var syms = layout.output(".symtab", 2, 0, 8)
-    syms.data = table
+    syms.data = built.table
     syms.size = syms.data.len
     syms.entsize = 24
     syms.link = symidx + 1
-    syms.info = first_global
+    syms.info = built.first_global
     (mut l.outputs).push(syms)
     var strs = layout.output(".strtab", 3, 0, 1)
-    strs.data = strings
+    strs.data = built.strings
     strs.size = strs.data.len
     (mut l.outputs).push(strs)
-    indices
+    built.indices
 }
 
 // Keep original RELA types/addends even when their instruction has been relaxed.
@@ -384,6 +415,7 @@ struct Sink {
     staged: List[byte],
     staged_len: int,
     at: int,
+    seek_needed: bool,
     failed: bool,
 }
 
@@ -405,6 +437,7 @@ fn sink(hashing: bool, fd: int) -> Sink {
         staged: staged,
         staged_len: 0,
         at: 0,
+        seek_needed: false,
         failed: false,
     }
 }
@@ -412,12 +445,14 @@ fn sink(hashing: bool, fd: int) -> Sink {
 fn blit_bytes(mut dst: List[byte], base: int, src: List[byte]) {
     let n = src.len
     if base < 0 || n <= 0 || base > dst.len - n { return }
-    for i in 0..n { dst[base + i] = src[i] }
+    let b = base as wrapping[int]
+    for i in 0..n { dst[(b + i as wrapping[int]) as int] = src[i] }
 }
 
 fn zero_bytes(mut dst: List[byte], base: int, n: int) {
     if base < 0 || n <= 0 || base > dst.len - n { return }
-    for i in 0..n { dst[base + i] = 0 as byte }
+    let b = base as wrapping[int]
+    for i in 0..n { dst[(b + i as wrapping[int]) as int] = 0 as byte }
 }
 
 // Write all of `data` to `fd` without copying through a heap Vec (`fs_write_some` borrows
@@ -439,9 +474,16 @@ fn write_all(fd: int, data: List[byte]) -> bool {
     true
 }
 
+fn sync_seek(mut k: Sink, target: int) {
+    if !k.seek_needed { return }
+    k.seek_needed = false
+    let _pos = fs_seek(k.fd, target, 0) else |_| { k.failed = true; 0 }
+}
+
 fn flush(mut k: Sink) {
     let len = k.staged_len
     if len == 0 { return }
+    sync_seek(mut k, k.at - len)
     let ok = if len == k.staged.len {
         write_all(k.fd, k.staged)
     } else {
@@ -460,6 +502,7 @@ fn put(mut k: Sink, data: List[byte], manifest: bool) {
     if k.fd >= 0 {
         if data.len >= 4096 {
             flush(mut k)
+            sync_seek(mut k, k.at)
             if !write_all(k.fd, data) { k.failed = true }
         } else if data.len > 0 {
             if k.staged_len + data.len > 114688 { flush(mut k) }
@@ -478,6 +521,7 @@ fn zeros(mut k: Sink, n: int, manifest: bool) {
             var left = n
             if left >= 16384 {
                 flush(mut k)
+                sync_seek(mut k, k.at)
                 while left >= 16384 {
                     if !write_all(k.fd, k.zeros) { k.failed = true }
                     left -= 16384
@@ -500,6 +544,7 @@ fn zeros(mut k: Sink, n: int, manifest: bool) {
         if k.fd >= 0 {
             if step == 16384 {
                 flush(mut k)
+                sync_seek(mut k, k.at)
                 if !write_all(k.fd, k.zeros) { k.failed = true }
             } else {
                 if k.staged_len + step > 114688 { flush(mut k) }
@@ -516,6 +561,7 @@ fn zeros(mut k: Sink, n: int, manifest: bool) {
 fn copy_from(mut k: Sink, src_fd: int, src_off: int, size: int) -> () ! {Bad(str)} {
     if k.fd >= 0 {
         flush(mut k)
+        sync_seek(mut k, k.at)
         let _pos = fs_seek(src_fd, src_off, 0) else |_| {
             k.failed = true
             return Bad("cannot seek input for section copy")
@@ -540,10 +586,7 @@ fn copy_from(mut k: Sink, src_fd: int, src_off: int, size: int) -> () ! {Bad(str
 fn skip_written(mut k: Sink, size: int) -> () ! {Bad(str)} {
     if k.fd >= 0 {
         flush(mut k)
-        let _pos = fs_seek(k.fd, k.at + size, 0) else |_| {
-            k.failed = true
-            return Bad("cannot seek output past streamed section")
-        }
+        k.seek_needed = true
     }
     k.at += size
 }
@@ -577,8 +620,8 @@ fn stream_deferred_atom(
     if failure.len > 0 { return Bad(failure[0]) }
 }
 
-// Worker pass on an independent output file descriptor: read, relocate, and write each assigned
-// deferred `.debug_*` atom directly to its final file offset, freeing each atom's region immediately.
+// Worker pass on an independent output file descriptor: read, relocate, and stage contiguous
+// deferred `.debug_*` atoms in a local 112 KiB buffer before writing, freeing all scratch on exit.
 fn run_deferred_worker(
     fd: int,
     l: layout.Layout,
@@ -590,38 +633,98 @@ fn run_deferred_worker(
     tls_end: int,
     done: channel[str],
 ) {
-    var err = ""
-    var cur_off: int = -1
-    for i in 0..atoms.len {
-        var failure = List[str]()
-        region item {
-            for _ in 0..1 {
-                let patched = relocate.patch_deferred_atom(
-                    l,
-                    s,
-                    cache,
-                    atoms[i],
-                    relas[i],
-                    tls_end,
-                ) else |e| match e {
-                    Bad(why) => { (mut failure).push(copy why); break },
-                }
-                if offs[i] != cur_off {
-                    let _pos = fs_seek(fd, offs[i], 0) else |_| {
-                        (mut failure).push("cannot seek output for deferred section")
-                        break
+    var err_out = List[str]()
+    region worker_r {
+        var staged = List[byte]()
+        (mut staged).reserve(114688)
+        for _ in 0..114688 { (mut staged).push(0 as byte) }
+        var staged_len: int = 0
+        var staged_off: int = -1
+        var fd_off: int = -1
+        for i in 0..atoms.len {
+            var failure = List[str]()
+            region item {
+                for _ in 0..1 {
+                    let patched = relocate.patch_deferred_atom(
+                        l,
+                        s,
+                        cache,
+                        atoms[i],
+                        relas[i],
+                        tls_end,
+                    ) else |e| match e {
+                        Bad(why) => { (mut failure).push(copy why); break },
                     }
-                    cur_off = offs[i]
+                    let want_off = offs[i]
+                    let plen = patched.len
+                    // Flush staged buffer on a seek discontinuity, large atom, or full buffer.
+                    if staged_len > 0 &&
+                        (
+                            want_off != staged_off + staged_len ||
+                                plen >= 32768 ||
+                                staged_len + plen > 114688
+                        ) {
+                        if staged_off != fd_off {
+                            let _pos = fs_seek(fd, staged_off, 0) else |_| {
+                                (mut failure).push("cannot seek output for deferred section")
+                                break
+                            }
+                            fd_off = staged_off
+                        }
+                        let ok = if staged_len == staged.len {
+                            write_all(fd, staged)
+                        } else {
+                            write_all(fd, staged[0..staged_len])
+                        }
+                        if !ok {
+                            (mut failure).push("cannot write deferred section")
+                            break
+                        }
+                        fd_off += staged_len
+                        staged_len = 0
+                    }
+                    if plen >= 32768 {
+                        if want_off != fd_off {
+                            let _pos = fs_seek(fd, want_off, 0) else |_| {
+                                (mut failure).push("cannot seek output for deferred section")
+                                break
+                            }
+                            fd_off = want_off
+                        }
+                        if !write_all(fd, patched) {
+                            (mut failure).push("cannot write deferred section")
+                            break
+                        }
+                        fd_off += plen
+                    } else if plen > 0 {
+                        if staged_len == 0 { staged_off = want_off }
+                        blit_bytes(mut staged, staged_len, patched)
+                        staged_len += plen
+                    }
                 }
-                if !write_all(fd, patched) {
-                    (mut failure).push("cannot write deferred section")
-                    break
+            }
+            if failure.len > 0 { (mut err_out).push(copy failure[0]); break }
+        }
+        if err_out.len == 0 && staged_len > 0 {
+            var ok = true
+            if staged_off != fd_off {
+                let _pos = fs_seek(fd, staged_off, 0) else |_| {
+                    (mut err_out).push("cannot seek output for deferred section")
+                    ok = false
+                    0
                 }
-                cur_off += patched.len
+            }
+            if ok {
+                let wrote = if staged_len == staged.len {
+                    write_all(fd, staged)
+                } else {
+                    write_all(fd, staged[0..staged_len])
+                }
+                if !wrote { (mut err_out).push("cannot write deferred section") }
             }
         }
-        if failure.len > 0 { err = failure[0]; break }
     }
+    let err = if err_out.len > 0 then err_out[0] else ""
     let _ = done.send(err)
 }
 
@@ -691,9 +794,137 @@ fn content(
     zeros(mut k, base + size - k.at, j == m.index)
 }
 
-// The whole file in order: ELF header, program headers, each output's range by file offset,
-// the section headers. The same walk feeds the seal and the write.
-fn file(
+fn build_phdrs(l: layout.Layout) -> List[byte] ! {Bad(str)} {
+    var phdrs = List[byte]()
+    if l.kernel {
+        for group in 1..4 {
+            let fileoff = l.outputs[group].fileoff
+            let size = l.outputs[group].size
+            let end = if group == 3 then l.data_mem_end else layout.align(fileoff + size, 4096)
+            let fileend = if group == 3 then l.data_file_end else fileoff + size
+            append(
+                mut phdrs,
+                ph(
+                    1,
+                    if group == 1 then 5 else if group == 2 then 4 else 6,
+                    fileoff,
+                    l.outputs[group].address,
+                    fileend - fileoff,
+                    end - fileoff,
+                    4096,
+                )?,
+            )
+        }
+    } else {
+        append(mut phdrs, ph(1, 5, 0, 2097152, l.text_end, l.text_end, 4096)?)
+        append(
+            mut phdrs,
+            ph(
+                1,
+                6,
+                l.data_start,
+                (2097152 + l.data_start) as u64,
+                l.data_file_end - l.data_start,
+                l.data_mem_end - l.data_start,
+                4096,
+            )?,
+        )
+        if l.tls_address != 0 {
+            append(
+                mut phdrs,
+                ph(
+                    7,
+                    4,
+                    l.tls_address as int - 2097152,
+                    l.tls_address,
+                    l.tls_file,
+                    l.tls_size,
+                    l.tls_align,
+                )?,
+            )
+        }
+    }
+    append(mut phdrs, ph(1685382481, 6, 0, 0, 0, 0, 16)?)
+    phdrs
+}
+
+fn build_header(
+    machine: int,
+    entry: u64,
+    shoff: int,
+    phnum: int,
+    shnum: int,
+    shstr: int,
+) -> List[byte] ! {Bad(str)} {
+    var header: List[byte] = [
+        127 as byte,
+        69 as byte,
+        76 as byte,
+        70 as byte,
+        2 as byte,
+        1 as byte,
+        1 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+    ]
+    append(
+        mut header,
+        binary.encode(
+            [
+                2,
+                machine as u64,
+                1,
+                entry,
+                64,
+                shoff as u64,
+                0,
+                64,
+                56,
+                phnum as u64,
+                64,
+                shnum as u64,
+                shstr as u64,
+            ],
+            [2, 2, 4, 8, 8, 8, 4, 2, 2, 2, 2, 2, 2],
+        )?,
+    )
+    header
+}
+
+fn push_shdr(
+    mut shdrs: List[byte],
+    name_off: int,
+    kind: int,
+    flags: u64,
+    address: u64,
+    fileoff: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) -> () ! {Bad(str)} {
+    field(mut shdrs, name_off as u64, 4)?
+    field(mut shdrs, kind as u64, 4)?
+    field(mut shdrs, flags, 8)?
+    field(mut shdrs, address, 8)?
+    field(mut shdrs, fileoff as u64, 8)?
+    field(mut shdrs, size as u64, 8)?
+    field(mut shdrs, link as u64, 4)?
+    field(mut shdrs, info as u64, 4)?
+    field(mut shdrs, align as u64, 8)?
+    field(mut shdrs, entsize as u64, 8)?
+}
+
+// Header, program headers, and all input-backed output sections in file-offset order.
+fn file_sections(
     mut k: Sink,
     l: layout.Layout,
     s: resolve.State,
@@ -702,8 +933,6 @@ fn file(
     worker_owned: List[bool],
     header: List[byte],
     phdrs: List[byte],
-    shdrs: List[byte],
-    shoff: int,
     members: List[List[int]],
     m: Manifest,
     table: provenance.Patches,
@@ -724,10 +953,133 @@ fn file(
         zeros(mut k, l.outputs[next].fileoff - k.at, false)
         content(mut k, l, s, cache, tls_end, worker_owned, next, members, m, table)?
     }
+}
+
+// The whole file in order: ELF header, program headers, each output's range by file offset,
+// the section headers. The same walk feeds the seal and the write.
+fn file(
+    mut k: Sink,
+    l: layout.Layout,
+    s: resolve.State,
+    cache: layout.SymCache,
+    tls_end: int,
+    worker_owned: List[bool],
+    header: List[byte],
+    phdrs: List[byte],
+    shdrs: List[byte],
+    shoff: int,
+    members: List[List[int]],
+    m: Manifest,
+    table: provenance.Patches,
+) -> () ! {Bad(str)} {
+    file_sections(mut k, l, s, cache, tls_end, worker_owned, header, phdrs, members, m, table)?
     if shoff < k.at { return Bad("output file write outside reserved span") }
     zeros(mut k, shoff - k.at, false)
     put(mut k, shdrs, false)
     if k.fd >= 0 { flush(mut k) }
+}
+
+// Main thread work for non-provenance deferred-debug links: builds .symtab/.strtab/.shstrtab and
+// headers concurrently while the worker streams assigned .debug_* atoms, then emits the whole
+// file skipping worker-owned spans. Returns the expected total output byte size.
+fn write_streamed_main(
+    mut k: Sink,
+    l: layout.Layout,
+    s: resolve.State,
+    cache: layout.SymCache,
+    entry: u64,
+    pre_cursor: int,
+    tls_end: int,
+    worker_owned: List[bool],
+    members: List[List[int]],
+    table: provenance.Patches,
+) -> int ! {Bad(str)} {
+    let built = build_symbols(l, s, false, cache)?
+    let n_base = l.outputs.len
+    let str_idx = n_base + 1
+    let shstr_idx = n_base + 2
+    let shnum = n_base + 3
+    var names: List[byte] = [0 as byte]
+    var name_offsets = List[int]()
+    (mut name_offsets).reserve(n_base)
+    for o in l.outputs { (mut name_offsets).push(cstring(mut names, o.name)) }
+    let sym_name_off = cstring(mut names, ".symtab")
+    let str_name_off = cstring(mut names, ".strtab")
+    let shstr_name_off = cstring(mut names, ".shstrtab")
+    let sym_off = layout.align(pre_cursor, 8)
+    let str_off = sym_off + built.table.len
+    let shstr_off = str_off + built.strings.len
+    let shoff = layout.align(shstr_off + names.len, 8)
+    let total = shoff + shnum * 64
+    let phdrs = build_phdrs(l)?
+    let header = build_header(l.machine, entry, shoff, phdrs.len / 56, shnum, shstr_idx)?
+    var shdrs = List[byte]()
+    (mut shdrs).reserve(shnum * 64)
+    for _ in 0..64 { (mut shdrs).push(0 as byte) }
+    for j in 1..n_base {
+        push_shdr(
+            mut shdrs,
+            name_offsets[j],
+            l.outputs[j].kind,
+            l.outputs[j].flags,
+            l.outputs[j].address,
+            l.outputs[j].fileoff,
+            l.outputs[j].size,
+            l.outputs[j].link,
+            l.outputs[j].info,
+            l.outputs[j].align,
+            l.outputs[j].entsize,
+        )?
+    }
+    push_shdr(
+        mut shdrs,
+        sym_name_off,
+        2,
+        0,
+        0,
+        sym_off,
+        built.table.len,
+        str_idx,
+        built.first_global,
+        8,
+        24,
+    )?
+    push_shdr(mut shdrs, str_name_off, 3, 0, 0, str_off, built.strings.len, 0, 0, 1, 0)?
+    push_shdr(mut shdrs, shstr_name_off, 3, 0, 0, shstr_off, names.len, 0, 0, 1, 0)?
+    let empty_m = Manifest { index: -1, head: List[byte](), metadata: List[byte]() }
+    file_sections(
+        mut k,
+        l,
+        s,
+        cache,
+        tls_end,
+        worker_owned,
+        header,
+        phdrs,
+        members,
+        empty_m,
+        table,
+    )?
+    if built.table.len > 0 {
+        if sym_off < k.at { return Bad("output file write outside reserved span") }
+        zeros(mut k, sym_off - k.at, false)
+        put(mut k, built.table, false)
+    }
+    if built.strings.len > 0 {
+        if str_off < k.at { return Bad("output file write outside reserved span") }
+        zeros(mut k, str_off - k.at, false)
+        put(mut k, built.strings, false)
+    }
+    if names.len > 0 {
+        if shstr_off < k.at { return Bad("output file write outside reserved span") }
+        zeros(mut k, shstr_off - k.at, false)
+        put(mut k, names, false)
+    }
+    if shoff < k.at { return Bad("output file write outside reserved span") }
+    zeros(mut k, shoff - k.at, false)
+    put(mut k, shdrs, false)
+    if k.fd >= 0 { flush(mut k) }
+    total
 }
 
 // The sidecar file, hashed and written in one pass: a 40-byte head ("WLPROV01", then the output's
@@ -836,6 +1188,182 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
         if has_preloaded_deferred { relocate.apply_deferred(mut l, s, cache)? }
     }
     relocate.got(mut l, s)?
+    let stream_deferred = !recording && p.strip == "none" && l.deferred_obj.len > 0
+    if stream_deferred {
+        let entryid = resolve.global(s, "_start")
+        if entryid < 0 { return Bad("undefined entry _start") }
+        let entry = layout.address(l, s, entryid, false)?
+        fs_remove("{p.output}.provenance") else |_| {}
+        var pre_cursor = l.data_file_end
+        for j in 1..l.outputs.len {
+            if l.outputs[j].flags & 2 != 0 { continue }
+            pre_cursor = layout.align(pre_cursor, l.outputs[j].align)
+            l.outputs[j].fileoff = pre_cursor
+            pre_cursor += l.outputs[j].size
+        }
+        let members = provenance.members_by_offset(l)
+        let tls_end = layout.align(l.tls_size, l.tls_align)
+        // Validate any zero-size or non-live deferred atoms that `content` will skip.
+        for k in 0..l.deferred_obj.len {
+            let ai = l.deferred_atom[k]
+            if l.deferred_sec_of[ai] >= 0 && (!l.atoms[ai].live || l.atoms[ai].size == 0) {
+                var vfail = List[str]()
+                region vchk {
+                    let _ = relocate.patch_deferred_atom(
+                        l,
+                        s,
+                        cache,
+                        ai,
+                        l.deferred_sec[k],
+                        tls_end,
+                    ) else |e| match e {
+                        Bad(why) => { (mut vfail).push(copy why); List[byte]() },
+                    }
+                }
+                if vfail.len > 0 { return Bad(vfail[0]) }
+            }
+        }
+        var total_def_work: int = 0
+        for k in 0..l.deferred_obj.len {
+            let ai = l.deferred_atom[k]
+            if l.deferred_sec_of[ai] < 0 || !l.atoms[ai].live || l.atoms[ai].size == 0 { continue }
+            let oi = l.deferred_obj[k]
+            total_def_work += l.atoms[ai].size +
+                s.objects[oi].image.sections[l.deferred_sec[k]].size * 2
+        }
+        // Write to a sibling temp path so an invalid deferred debug relocation never touches an
+        // existing output sentinel, then rename atomically once both halves succeed.
+        let tmp_path = "{p.output}.ligature.tmp"
+        let fd = fs_create(tmp_path) else |_| { return Bad("cannot write {p.output}") }
+        var worker_owned = List[bool]()
+        var w_atoms = List[int]()
+        var w_relas = List[int]()
+        var w_offs = List[int]()
+        var fd2: int = -1
+        if l.deferred_obj.len >= 4 && total_def_work >= 262144 {
+            fd2 = fs_open_mode(tmp_path, 3) else |_| -1
+            if fd2 >= 0 {
+                (mut worker_owned).reserve(l.atoms.len)
+                for _ in 0..l.atoms.len { (mut worker_owned).push(false) }
+                let target_w = total_def_work
+                var cur_w: int = 0
+                // Order output sections by file offset so the worker's writes advance monotonically.
+                var sec_done = List[bool]()
+                for _ in 0..l.outputs.len { (mut sec_done).push(false) }
+                loop {
+                    var next: int = 0
+                    for j in 1..l.outputs.len {
+                        if l.outputs[j].kind == 8 || l.outputs[j].size == 0 || sec_done[j] {
+                            continue
+                        }
+                        if next == 0 || l.outputs[j].fileoff < l.outputs[next].fileoff { next = j }
+                    }
+                    if next == 0 { break }
+                    sec_done[next] = true
+                    if l.outputs[next].flags & 2 != 0 { continue }
+                    let base_off = l.outputs[next].fileoff
+                    for ai in members[next] {
+                        if cur_w >= target_w { break }
+                        if l.atoms[ai].size < 4096 || l.deferred_sec_of[ai] < 0 { continue }
+                        let rsec = l.deferred_sec_of[ai]
+                        let oi = l.atoms[ai].object
+                        worker_owned[ai] = true
+                        (mut w_atoms).push(ai)
+                        (mut w_relas).push(rsec)
+                        (mut w_offs).push(base_off + l.atoms[ai].offset)
+                        cur_w += l.atoms[ai].size + s.objects[oi].image.sections[rsec].size * 2
+                    }
+                }
+                if w_atoms.len == 0 {
+                    fs_close(fd2) else |_| {}
+                    fd2 = -1
+                }
+            }
+        }
+        var written = sink(false, fd)
+        var main_err = ""
+        var worker_err = ""
+        var total: int = 0
+        if fd2 >= 0 {
+            let done_ch = channel[str](1)
+            scope par {
+                par.spawn(fn() {
+                    run_deferred_worker(
+                        fd2,
+                        l,
+                        s,
+                        cache,
+                        w_atoms,
+                        w_relas,
+                        w_offs,
+                        tls_end,
+                        done_ch,
+                    )
+                })
+                total = write_streamed_main(
+                    mut written,
+                    l,
+                    s,
+                    cache,
+                    entry,
+                    pre_cursor,
+                    tls_end,
+                    worker_owned,
+                    members,
+                    table,
+                ) else |e| match e {
+                    Bad(message) => { main_err = message; 0 },
+                }
+            }
+            worker_err = done_ch.recv() else |_| ""
+            fs_close(fd2) else |_| {}
+        } else {
+            let no_worker = List[bool]()
+            total = write_streamed_main(
+                mut written,
+                l,
+                s,
+                cache,
+                entry,
+                pre_cursor,
+                tls_end,
+                no_worker,
+                members,
+                table,
+            ) else |e| match e {
+                Bad(message) => { main_err = message; 0 },
+            }
+        }
+        fs_close(fd) else |_| {
+            fs_remove(tmp_path) else |_| {}
+            return Bad("cannot write {p.output}")
+        }
+        if main_err.len != 0 {
+            fs_remove(tmp_path) else |_| {}
+            return Bad(main_err)
+        }
+        if worker_err.len != 0 {
+            fs_remove(tmp_path) else |_| {}
+            return Bad(worker_err)
+        }
+        if written.failed {
+            fs_remove(tmp_path) else |_| {}
+            return Bad("cannot write {p.output}")
+        }
+        if written.at != total {
+            fs_remove(tmp_path) else |_| {}
+            return Bad("output file write outside reserved span")
+        }
+        fs_set_mode(tmp_path, 493) else |_| {
+            fs_remove(tmp_path) else |_| {}
+            return Bad("cannot mark {p.output} executable")
+        }
+        fs_rename(tmp_path, p.output) else |_| {
+            fs_remove(tmp_path) else |_| {}
+            return Bad("cannot write {p.output}")
+        }
+        return
+    }
     let symtab = l.outputs.len
     // --strip-all writes no symbol table (and is refused where provenance would need one).
     var indices = List[int]()
@@ -939,120 +1467,28 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
         side_digest = sha256.finish(mut both.whole)
         l.outputs[note_index].data = provenance.note(total, both.at, 0, 1)?
     }
-    var phdrs = List[byte]()
-    if l.kernel {
-        for group in 1..4 {
-            let fileoff = l.outputs[group].fileoff
-            let size = l.outputs[group].size
-            let end = if group == 3 then l.data_mem_end else layout.align(fileoff + size, 4096)
-            let fileend = if group == 3 then l.data_file_end else fileoff + size
-            append(
-                mut phdrs,
-                ph(
-                    1,
-                    if group == 1 then 5 else if group == 2 then 4 else 6,
-                    fileoff,
-                    l.outputs[group].address,
-                    fileend - fileoff,
-                    end - fileoff,
-                    4096,
-                )?,
-            )
-        }
-    } else {
-        append(mut phdrs, ph(1, 5, 0, 2097152, l.text_end, l.text_end, 4096)?)
-        append(
-            mut phdrs,
-            ph(
-                1,
-                6,
-                l.data_start,
-                (2097152 + l.data_start) as u64,
-                l.data_file_end - l.data_start,
-                l.data_mem_end - l.data_start,
-                4096,
-            )?,
-        )
-        if l.tls_address != 0 {
-            append(
-                mut phdrs,
-                ph(
-                    7,
-                    4,
-                    l.tls_address as int - 2097152,
-                    l.tls_address,
-                    l.tls_file,
-                    l.tls_size,
-                    l.tls_align,
-                )?,
-            )
-        }
-    }
-    append(mut phdrs, ph(1685382481, 6, 0, 0, 0, 0, 16)?)
+    let phdrs = build_phdrs(l)?
     let entryid = resolve.global(s, "_start")
     if entryid < 0 { return Bad("undefined entry _start") }
     let entry = layout.address(l, s, entryid, false)?
-    var header: List[byte] = [
-        127 as byte,
-        69 as byte,
-        76 as byte,
-        70 as byte,
-        2 as byte,
-        1 as byte,
-        1 as byte,
-        0 as byte,
-        0 as byte,
-        0 as byte,
-        0 as byte,
-        0 as byte,
-        0 as byte,
-        0 as byte,
-        0 as byte,
-        0 as byte,
-    ]
-    append(
-        mut header,
-        binary.encode(
-            [
-                2,
-                l.machine as u64,
-                1,
-                entry as u64,
-                64,
-                shoff as u64,
-                0,
-                64,
-                56,
-                (phdrs.len / 56) as u64,
-                64,
-                l.outputs.len as u64,
-                shstr as u64,
-            ],
-            [2, 2, 4, 8, 8, 8, 4, 2, 2, 2, 2, 2, 2],
-        )?,
-    )
+    let header = build_header(l.machine, entry, shoff, phdrs.len / 56, l.outputs.len, shstr)?
     var shdrs = List[byte]()
     (mut shdrs).reserve(l.outputs.len * 64)
     for _ in 0..64 { (mut shdrs).push(0 as byte) }
     for j in 1..l.outputs.len {
-        append(
+        push_shdr(
             mut shdrs,
-            binary.encode(
-                [
-                    name_offsets[j] as u64,
-                    l.outputs[j].kind as u64,
-                    l.outputs[j].flags,
-                    l.outputs[j].address as u64,
-                    l.outputs[j].fileoff as u64,
-                    l.outputs[j].size as u64,
-                    l.outputs[j].link as u64,
-                    l.outputs[j].info as u64,
-                    l.outputs[j].align as u64,
-                    l.outputs[j].entsize as u64,
-                ],
-                [4, 4, 8, 8, 8, 8, 4, 4, 8, 8],
-            )?,
-        )
+            name_offsets[j],
+            l.outputs[j].kind,
+            l.outputs[j].flags,
+            l.outputs[j].address,
+            l.outputs[j].fileoff,
+            l.outputs[j].size,
+            l.outputs[j].link,
+            l.outputs[j].info,
+            l.outputs[j].align,
+            l.outputs[j].entsize,
+        )?
     }
     // The seal: the file as it will be written, hashed with both digest slots zero; then the
     // digests go into the note and the same walk writes the file. Without provenance there is
@@ -1084,187 +1520,32 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
             l.outputs[note_index].data[76 + i] = whole_digest[i]
         }
     }
-    let stream_deferred = !recording && l.deferred_obj.len > 0
-    if !stream_deferred {
-        let fd = fs_create(p.output) else |_| { return Bad("cannot write {p.output}") }
-        var written = sink(false, fd)
-        file(
-            mut written,
-            l,
-            s,
-            cache,
-            tls_end,
-            no_worker,
-            header,
-            phdrs,
-            shdrs,
-            shoff,
-            members,
-            m,
-            table,
-        ) else |e| match e {
-            Bad(message) => {
-                fs_close(fd) else |_| {}
-                return Bad(message)
-            },
-        }
-        fs_close(fd) else |_| { return Bad("cannot write {p.output}") }
-        if written.failed { return Bad("cannot write {p.output}") }
-        if written.at != total { return Bad("output file write outside reserved span") }
-        fs_set_mode(p.output, 493) else |_| { return Bad("cannot mark {p.output} executable") }
-        return
-    }
-    // Validate any zero-size or non-live deferred atoms that `content` will skip.
-    for k in 0..l.deferred_obj.len {
-        let ai = l.deferred_atom[k]
-        if l.deferred_sec_of[ai] >= 0 && (!l.atoms[ai].live || l.atoms[ai].size == 0) {
-            var vfail = List[str]()
-            region vchk {
-                let _ = relocate.patch_deferred_atom(
-                    l,
-                    s,
-                    cache,
-                    ai,
-                    l.deferred_sec[k],
-                    tls_end,
-                ) else |e| match e {
-                    Bad(why) => { (mut vfail).push(copy why); List[byte]() },
-                }
-            }
-            if vfail.len > 0 { return Bad(vfail[0]) }
-        }
-    }
-    var total_def_work: int = 0
-    for k in 0..l.deferred_obj.len {
-        let ai = l.deferred_atom[k]
-        if l.deferred_sec_of[ai] < 0 || !l.atoms[ai].live || l.atoms[ai].size == 0 { continue }
-        let oi = l.deferred_obj[k]
-        total_def_work += l.atoms[ai].size +
-            s.objects[oi].image.sections[l.deferred_sec[k]].size * 2
-    }
-    // Write to a sibling temp path so an invalid deferred debug relocation never touches an
-    // existing output sentinel, then rename atomically once both halves succeed.
-    let tmp_path = "{p.output}.ligature.tmp"
-    let fd = fs_create(tmp_path) else |_| { return Bad("cannot write {p.output}") }
-    var worker_owned = List[bool]()
-    var w_atoms = List[int]()
-    var w_relas = List[int]()
-    var w_offs = List[int]()
-    var fd2: int = -1
-    if l.deferred_obj.len >= 4 && total_def_work >= 262144 {
-        fd2 = fs_open_mode(tmp_path, 3) else |_| -1
-        if fd2 >= 0 {
-            (mut worker_owned).reserve(l.atoms.len)
-            for _ in 0..l.atoms.len { (mut worker_owned).push(false) }
-            let target_w = total_def_work * 88 / 100
-            var cur_w: int = 0
-            // Order output sections by file offset so the worker's writes advance monotonically.
-            var sec_done = List[bool]()
-            for _ in 0..l.outputs.len { (mut sec_done).push(false) }
-            loop {
-                var next: int = 0
-                for j in 1..l.outputs.len {
-                    if l.outputs[j].kind == 8 || l.outputs[j].size == 0 || sec_done[j] { continue }
-                    if next == 0 || l.outputs[j].fileoff < l.outputs[next].fileoff { next = j }
-                }
-                if next == 0 { break }
-                sec_done[next] = true
-                if l.outputs[next].flags & 2 != 0 { continue }
-                let base_off = l.outputs[next].fileoff
-                for ai in members[next] {
-                    if cur_w >= target_w { break }
-                    if l.atoms[ai].size < 4096 || l.deferred_sec_of[ai] < 0 { continue }
-                    let rsec = l.deferred_sec_of[ai]
-                    let oi = l.atoms[ai].object
-                    worker_owned[ai] = true
-                    (mut w_atoms).push(ai)
-                    (mut w_relas).push(rsec)
-                    (mut w_offs).push(base_off + l.atoms[ai].offset)
-                    cur_w += l.atoms[ai].size + s.objects[oi].image.sections[rsec].size * 2
-                }
-            }
-            if w_atoms.len == 0 {
-                fs_close(fd2) else |_| {}
-                fd2 = -1
-            }
-        }
-    }
+    let fd = fs_create(p.output) else |_| { return Bad("cannot write {p.output}") }
     var written = sink(false, fd)
-    var main_err = ""
-    var worker_err = ""
-    if fd2 >= 0 {
-        let done_ch = channel[str](1)
-        scope par {
-            par.spawn(fn() {
-                run_deferred_worker(fd2, l, s, cache, w_atoms, w_relas, w_offs, tls_end, done_ch)
-            })
-            file(
-                mut written,
-                l,
-                s,
-                cache,
-                tls_end,
-                worker_owned,
-                header,
-                phdrs,
-                shdrs,
-                shoff,
-                members,
-                m,
-                table,
-            ) else |e| match e {
-                Bad(message) => { main_err = message },
-            }
-        }
-        worker_err = done_ch.recv() else |_| ""
-        fs_close(fd2) else |_| {}
-    } else {
-        file(
-            mut written,
-            l,
-            s,
-            cache,
-            tls_end,
-            no_worker,
-            header,
-            phdrs,
-            shdrs,
-            shoff,
-            members,
-            m,
-            table,
-        ) else |e| match e {
-            Bad(message) => { main_err = message },
-        }
+    file(
+        mut written,
+        l,
+        s,
+        cache,
+        tls_end,
+        no_worker,
+        header,
+        phdrs,
+        shdrs,
+        shoff,
+        members,
+        m,
+        table,
+    ) else |e| match e {
+        Bad(message) => {
+            fs_close(fd) else |_| {}
+            return Bad(message)
+        },
     }
-    fs_close(fd) else |_| {
-        fs_remove(tmp_path) else |_| {}
-        return Bad("cannot write {p.output}")
-    }
-    if main_err.len != 0 {
-        fs_remove(tmp_path) else |_| {}
-        return Bad(main_err)
-    }
-    if worker_err.len != 0 {
-        fs_remove(tmp_path) else |_| {}
-        return Bad(worker_err)
-    }
-    if written.failed {
-        fs_remove(tmp_path) else |_| {}
-        return Bad("cannot write {p.output}")
-    }
-    if written.at != total {
-        fs_remove(tmp_path) else |_| {}
-        return Bad("output file write outside reserved span")
-    }
-    fs_set_mode(tmp_path, 493) else |_| {
-        fs_remove(tmp_path) else |_| {}
-        return Bad("cannot mark {p.output} executable")
-    }
-    fs_rename(tmp_path, p.output) else |_| {
-        fs_remove(tmp_path) else |_| {}
-        return Bad("cannot write {p.output}")
-    }
+    fs_close(fd) else |_| { return Bad("cannot write {p.output}") }
+    if written.failed { return Bad("cannot write {p.output}") }
+    if written.at != total { return Bad("output file write outside reserved span") }
+    fs_set_mode(p.output, 493) else |_| { return Bad("cannot mark {p.output} executable") }
 }
 
 /// Re-read a written executable with ligature's own reader and verify it: headers, tables,

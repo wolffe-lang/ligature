@@ -476,7 +476,12 @@ fn apply_groups(
 fn copy_span(mut dst: List[byte], dpos: int, src: List[byte], spos: int, n: int) {
     if n <= 0 || spos < 0 || spos > src.len - n { return }
     if dpos >= 0 && dpos <= dst.len - n {
-        for i in 0..n { dst[dpos + i] = src[spos + i] }
+        let db = dpos as wrapping[int]
+        let sb = spos as wrapping[int]
+        for i in 0..n {
+            let iw = i as wrapping[int]
+            dst[(db + iw) as int] = src[(sb + iw) as int]
+        }
         return
     }
     let head = if dpos >= 0 && dpos < dst.len then dst.len - dpos else 0
