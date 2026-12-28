@@ -1,0 +1,324 @@
+//! member: false
+
+use front
+use resolve
+use writer
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+fn push_sym(
+    mut out: List[byte],
+    name: int,
+    info: int,
+    other: int,
+    shndx: int,
+    value: u64,
+    size: u64,
+) {
+    push_le(mut out, name as u64, 4)
+    (mut out).push(info as byte)
+    (mut out).push(other as byte)
+    push_le(mut out, shndx as u64, 2)
+    push_le(mut out, value, 8)
+    push_le(mut out, size, 8)
+}
+
+fn push_rela(mut out: List[byte], off: u64, sym: u64, kind: u64, addend: u64) {
+    push_le(mut out, off, 8)
+    push_le(mut out, sym << 32 | kind, 8)
+    push_le(mut out, addend, 8)
+}
+
+// Write an ET_REL object with a live `_start` (optional), a dead `.text.dead` section (placed
+// before `.text` when `dead_first` is true so error ordering can be tested), and optional
+// `pad_bytes` between `.rela.text.dead` and the trailing tables so large-object disk streaming
+// is exercised without byte-by-byte loops.
+fn write_dead_reloc_obj(
+    path: str,
+    dead_size: int,
+    dead_off: u64,
+    dead_sym: u64,
+    dead_kind: u64,
+    live_sym: u64,
+    live_kind: u64,
+    with_start: bool,
+    dead_first: bool,
+    pad_bytes: int,
+) -> () ! {Bad(str)} {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let nm_text = shstr.len
+    push_bytes(mut shstr, ".text")
+    (mut shstr).push(0 as byte)
+    let nm_rtext = shstr.len
+    push_bytes(mut shstr, ".rela.text")
+    (mut shstr).push(0 as byte)
+    let nm_dead = shstr.len
+    push_bytes(mut shstr, ".text.dead")
+    (mut shstr).push(0 as byte)
+    let nm_rdead = shstr.len
+    push_bytes(mut shstr, ".rela.text.dead")
+    (mut shstr).push(0 as byte)
+    let nm_pad = shstr.len
+    push_bytes(mut shstr, ".rodata.pad")
+    (mut shstr).push(0 as byte)
+    let nm_shstr = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let nm_sym = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let nm_str = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    // Sections:
+    // 0: NULL
+    // 1: .text.dead (if dead_first) else .text
+    // 2: .rela.text.dead (if dead_first) else .rela.text
+    // 3: .text (if dead_first) else .text.dead
+    // 4: .rela.text (if dead_first) else .rela.text.dead
+    // 5: .rodata.pad
+    // 6: .shstrtab
+    // 7: .symtab
+    // 8: .strtab
+    let text_sec = if dead_first then 3 else 1
+    let dead_sec = if dead_first then 1 else 3
+    let shstr_idx: int = 6
+    let sym_idx: int = 7
+    let str_idx: int = 8
+    let shnum: int = 9
+
+    // 8-byte .text: call rel32 + ret + nop + nop
+    let text_bytes: List[byte] = [
+        232 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        195 as byte,
+        144 as byte,
+        144 as byte,
+    ]
+    var dead_bytes = List[byte]()
+    for _ in 0..dead_size { (mut dead_bytes).push(144 as byte) }
+
+    var rtext = List[byte]()
+    push_rela(mut rtext, 1, live_sym, live_kind, 18446744073709551612)
+    var rdead = List[byte]()
+    push_rela(mut rdead, dead_off, dead_sym, dead_kind, 0)
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    let s_start = strtab.len
+    push_bytes(mut strtab, if with_start then "_start" else "not_start")
+    (mut strtab).push(0 as byte)
+
+    var symtab = List[byte]()
+    push_sym(mut symtab, 0, 0, 0, 0, 0, 0)
+    push_sym(mut symtab, s_start, 18, 0, text_sec, 0, text_bytes.len as u64)
+
+    // File layout:
+    // 0..64: ELF header
+    // 64..72: .text
+    // 72..72+dead_size (aligned to 8): .text.dead
+    // rdead_off: .rela.text.dead (24 B)
+    // rtext_off: .rela.text (24 B)
+    // pad_off: .rodata.pad (pad_bytes B) -- keeps .rela.text.dead outside object_tail when large
+    // shstr_off, sym_off, str_off, shoff
+    let text_off: int = 64
+    let dead_off_file: int = 72
+    let rdead_off = (dead_off_file + dead_size + 7) / 8 * 8
+    let rtext_off = rdead_off + rtext.len
+    let pad_off = rtext_off + rdead.len
+    let shstr_off = pad_off + pad_bytes
+    let sym_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let str_off = sym_off + symtab.len
+    let shoff = (str_off + strtab.len + 7) / 8 * 8
+
+    var head = List[byte]()
+    (mut head).push(127 as byte)
+    push_bytes(mut head, "ELF")
+    (mut head).push(2 as byte)
+    (mut head).push(1 as byte)
+    (mut head).push(1 as byte)
+    for _ in 0..9 { (mut head).push(0 as byte) }
+    push_le(mut head, 1, 2)
+    push_le(mut head, 62, 2)
+    push_le(mut head, 1, 4)
+    push_le(mut head, 0, 8)
+    push_le(mut head, 0, 8)
+    push_le(mut head, shoff as u64, 8)
+    push_le(mut head, 0, 4)
+    push_le(mut head, 64, 2)
+    push_le(mut head, 0, 2)
+    push_le(mut head, 0, 2)
+    push_le(mut head, 64, 2)
+    push_le(mut head, shnum as u64, 2)
+    push_le(mut head, shstr_idx as u64, 2)
+    for b in text_bytes { (mut head).push(b) }
+    for b in dead_bytes { (mut head).push(b) }
+    while head.len < rdead_off { (mut head).push(0 as byte) }
+    for b in rdead { (mut head).push(b) }
+    for b in rtext { (mut head).push(b) }
+
+    var tail = List[byte]()
+    for b in shstr { (mut tail).push(b) }
+    while shstr_off + tail.len < sym_off { (mut tail).push(0 as byte) }
+    for b in symtab { (mut tail).push(b) }
+    for b in strtab { (mut tail).push(b) }
+    while shstr_off + tail.len < shoff { (mut tail).push(0 as byte) }
+
+    push_shdr(mut tail, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    if dead_first {
+        push_shdr(mut tail, nm_dead, 1, 6, dead_off_file, dead_size, 0, 0, 16, 0)
+        push_shdr(mut tail, nm_rdead, 4, 0, rdead_off, rdead.len, sym_idx, 1, 8, 24)
+        push_shdr(mut tail, nm_text, 1, 6, text_off, text_bytes.len, 0, 0, 16, 0)
+        push_shdr(mut tail, nm_rtext, 4, 0, rtext_off, rtext.len, sym_idx, 3, 8, 24)
+    } else {
+        push_shdr(mut tail, nm_text, 1, 6, text_off, text_bytes.len, 0, 0, 16, 0)
+        push_shdr(mut tail, nm_rtext, 4, 0, rtext_off, rtext.len, sym_idx, 1, 8, 24)
+        push_shdr(mut tail, nm_dead, 1, 6, dead_off_file, dead_size, 0, 0, 16, 0)
+        push_shdr(mut tail, nm_rdead, 4, 0, rdead_off, rdead.len, sym_idx, 3, 8, 24)
+    }
+    push_shdr(mut tail, nm_pad, 1, 2, pad_off, pad_bytes, 0, 0, 16, 0)
+    push_shdr(mut tail, nm_shstr, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut tail, nm_sym, 2, 0, sym_off, symtab.len, str_idx, 1, 8, 24)
+    push_shdr(mut tail, nm_str, 3, 0, str_off, strtab.len, 0, 0, 1, 0)
+
+    let fd = fs_create(path) else |_| { return Bad("cannot create fixture") }
+    defer fs_close(fd) else |_| {}
+    fs_write_chunk(fd, head) else |_| { return Bad("cannot write head") }
+    if pad_bytes > 0 {
+        let zeros = "\0".repeat(pad_bytes).bytes()
+        fs_write_chunk(fd, zeros) else |_| { return Bad("cannot write pad") }
+    }
+    fs_write_chunk(fd, tail) else |_| { return Bad("cannot write tail") }
+}
+
+fn attempt_link(args: List[str]) -> str {
+    let plan = front.parse(args) else |e| match e {
+        Bad(why) => { return why },
+    }
+    copy region linking {
+        var msg = ""
+        for _ in 0..1 {
+            var state = resolve.empty()
+            defer resolve.finish(state)
+            resolve.run_link_in(mut state, plan, linking) else |e| match e {
+                Bad(why) => { msg = why; break },
+            }
+            resolve.settle(mut state)
+            if plan.strip != "all" { resolve.visibility(mut state) }
+            writer.link_in(state, plan, "ligature test", linking) else |e| match e {
+                Bad(why) => { msg = why; break },
+            }
+        }
+        msg
+    }
+}
+
+fn expect_refused(obj_path: str, out_path: str, strip: bool, want: str) -> () ! {Bad(str)} {
+    let sentinel: List[byte] = [83 as byte, 69 as byte, 78 as byte, 84 as byte]
+    fs_write_bytes(out_path, sentinel) else |_| { return Bad("cannot write sentinel") }
+    var args: List[str] = ["-nostdlib", "--gc-sections"]
+    if strip { (mut args).push("--strip-all") }
+    (mut args).push("-o")
+    (mut args).push(out_path)
+    (mut args).push(obj_path)
+    let got = attempt_link(args)
+    if got != want { eprint("got: {got}; want: {want}") }
+    assert(got == want)
+    let after = fs_read_bytes(out_path) else |_| { return Bad("cannot read sentinel") }
+    assert(after.len == sentinel.len)
+    for i in 0..sentinel.len { assert(after[i] == sentinel[i]) }
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let obj = "target/gc-discarded-reloc.o"
+    let out = "target/gc-discarded-reloc.elf"
+    defer fs_remove(obj) else |_| {}
+    defer fs_remove(out) else |_| {}
+
+    // 1. Unsupported relocation types (0, 41, 255) in GC-discarded .text.dead.
+    for bad_kind in [0, 41, 255] {
+        write_dead_reloc_obj(obj, 8, 0, 0, bad_kind as u64, 1, 4, true, false, 0)?
+        let want = "unsupported R_X86_64 relocation {bad_kind} (AMD64 psABI table 4.9)"
+        expect_refused(obj, out, false, want)?
+        expect_refused(obj, out, true, want)?
+    }
+
+    // 2. Symbol index outside .symtab in GC-discarded .text.dead.
+    write_dead_reloc_obj(obj, 8, 0, 99, 4, 1, 4, true, false, 0)?
+    expect_refused(obj, out, false, "relocation symbol index outside table")?
+    expect_refused(obj, out, true, "relocation symbol index outside table")?
+
+    // 3. Relocation offset past section end in GC-discarded .text.dead.
+    write_dead_reloc_obj(obj, 8, 16, 1, 4, 1, 4, true, false, 0)?
+    expect_refused(obj, out, false, "offset exceeds input (gABI ch.4)")?
+    expect_refused(obj, out, true, "offset exceeds input (gABI ch.4)")?
+
+    // 4. Relocation width extending past section end (4-byte PC32 at offset 6 of 8-byte section,
+    //    and 8-byte R_X86_64_64 at offset 4 of 8-byte section) in GC-discarded .text.dead.
+    write_dead_reloc_obj(obj, 8, 6, 1, 2, 1, 4, true, false, 0)?
+    expect_refused(obj, out, false, "relocation extends past section")?
+    expect_refused(obj, out, true, "relocation extends past section")?
+
+    write_dead_reloc_obj(obj, 8, 4, 1, 1, 1, 4, true, false, 0)?
+    expect_refused(obj, out, false, "relocation extends past section")?
+    expect_refused(obj, out, true, "relocation extends past section")?
+
+    // 5. Error-order check: dead section appears before live section and _start is absent;
+    //    base refuses the dead section's bad relocation in layout.read before collect checks
+    //    _start or visits the later live section's bad symbol index.
+    write_dead_reloc_obj(obj, 8, 0, 0, 0, 99, 4, false, true, 0)?
+    expect_refused(obj, out, false, "unsupported R_X86_64 relocation 0 (AMD64 psABI table 4.9)")?
+    expect_refused(obj, out, true, "unsupported R_X86_64 relocation 0 (AMD64 psABI table 4.9)")?
+
+    // 6. Large object (> 128 KiB) whose dead .rela.text.dead lies outside both object_raw and
+    //    object_tail (forces disk-span validation during layout.read_plan_gc).
+    write_dead_reloc_obj(obj, 8, 0, 0, 0, 1, 4, true, false, 131072)?
+    expect_refused(obj, out, false, "unsupported R_X86_64 relocation 0 (AMD64 psABI table 4.9)")?
+    expect_refused(obj, out, true, "unsupported R_X86_64 relocation 0 (AMD64 psABI table 4.9)")?
+
+    print("gc-discarded-reloc: all discarded-section relocation refusal rows passed; 0 SKIP")
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
