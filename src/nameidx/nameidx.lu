@@ -46,6 +46,52 @@ pub fn lookup_hashed(n: Names, key: str, h: int) -> int {
     -1
 }
 
+/// The stable entry index stored for key with precomputed hash `h`, or -1 when the key is absent.
+pub fn lookup_slot_hashed(n: Names, key: str, h: int) -> int {
+    let mask = n.slots.len - 1
+    var at = h & mask
+    for _ in 0..n.slots.len {
+        let slot = n.slots[at]
+        if slot == 0 { return -1 }
+        if slot >> 32 == h {
+            let idx = (slot & 4294967295) - 1
+            if n.keys[idx] == key { return idx }
+        }
+        at = at + 1 & mask
+    }
+    -1
+}
+
+/// Return the stable entry index for key with precomputed hash `h`, inserting `default_value`
+/// when absent so callers can read or update the entry without probing a second time.
+pub fn slot_or_insert_hashed(mut n: Names, key: str, h: int, default_value: int) -> int {
+    if (n.keys.len + 1) * 2 > n.slots.len { grow_to(mut n, n.slots.len * 2) }
+    let mask = n.slots.len - 1
+    var at = h & mask
+    loop {
+        let slot = n.slots[at]
+        if slot == 0 {
+            (mut n.keys).push(key)
+            (mut n.values).push(default_value)
+            n.slots[at] = h << 32 | n.keys.len
+            return n.keys.len - 1
+        }
+        if slot >> 32 == h {
+            let idx = (slot & 4294967295) - 1
+            if n.keys[idx] == key { return idx }
+        }
+        at = at + 1 & mask
+    }
+}
+
+/// Read the value at a stable entry index returned by `lookup_slot_hashed` or
+/// `slot_or_insert_hashed`.
+pub fn value_at(n: Names, idx: int) -> int { n.values[idx] }
+
+/// Update the value at a stable entry index returned by `lookup_slot_hashed` or
+/// `slot_or_insert_hashed`.
+pub fn set_at(mut n: Names, idx: int, value: int) { n.values[idx] = value }
+
 /// The value stored for key, or -1 when the key is absent.
 pub fn lookup(n: Names, key: str) -> int { lookup_hashed(n, key, hash_key(key)) }
 

@@ -74,7 +74,10 @@ pub struct State {
     object_tail_off: List[int],
     object_tail: List[List[byte]],
     symbols: List[Symbol],
+    sym_slot: List[int],
     sym_cap: int,
+    last_need_hash: int,
+    last_need_parent: int,
     skip_local_names: bool,
     canonical_sections: bool,
     strip_debug: bool,
@@ -109,7 +112,10 @@ pub fn empty() -> State {
         object_tail_off: List[int](),
         object_tail: List[List[byte]](),
         symbols: List[Symbol](),
+        sym_slot: List[int](),
         sym_cap: 0,
+        last_need_hash: 0,
+        last_need_parent: -1,
         skip_local_names: false,
         canonical_sections: false,
         strip_debug: false,
@@ -201,23 +207,36 @@ fn define_step(mut s: State, id: int) -> int ! {Bad(str)} {
     }
     let section = s.symbols[id].section
     let obj = s.symbols[id].object
+    let h = nameidx.hash_key(name)
     if section == 0 {
         if binding == 1 {
-            let h = nameidx.hash_key(name)
-            if nameidx.insert_if_absent_hashed(mut s.demanders, name, h, obj + 1) {
-                (mut s.demands).push(name)
+            let prev_dem = nameidx.count(s.demanders)
+            let dslot = nameidx.slot_or_insert_hashed(mut s.demanders, name, h, obj + 1)
+            if nameidx.count(s.demanders) > prev_dem { (mut s.demands).push(name) }
+            let gslot = nameidx.slot_or_insert_hashed(mut s.globals, name, h, -1)
+            s.sym_slot[id] = gslot
+            if nameidx.value_at(s.globals, gslot) < 0 {
+                s.last_need_hash = h
+                s.last_need_parent = nameidx.value_at(s.demanders, dslot) - 1
+                return id
             }
-            if nameidx.lookup_hashed(s.globals, name, h) < 0 { return id }
+            return -1
         }
+        s.sym_slot[id] = nameidx.slot_or_insert_hashed(mut s.globals, name, h, -1)
         return -1
     }
-    if section < 65280 && s.objects[obj].discarded[section] { return -1 }
-    let h = nameidx.hash_key(name)
-    let old = nameidx.lookup_hashed(s.globals, name, h)
-    if old < 0 { nameidx.set_hashed(mut s.globals, name, h, id); return -1 }
+    if section < 65280 && s.objects[obj].discarded[section] {
+        s.sym_slot[id] = nameidx.slot_or_insert_hashed(mut s.globals, name, h, -1)
+        return -1
+    }
+    let gslot = nameidx.slot_or_insert_hashed(mut s.globals, name, h, id)
+    s.sym_slot[id] = gslot
+    let old = nameidx.value_at(s.globals, gslot)
+    if old == id { return -1 }
+    if old < 0 { nameidx.set_at(mut s.globals, gslot, id); return -1 }
     let prev_binding = s.symbols[old].binding
     if binding == 2 { return -1 }
-    if prev_binding == 2 { nameidx.set_hashed(mut s.globals, name, h, id); return -1 }
+    if prev_binding == 2 { nameidx.set_at(mut s.globals, gslot, id); return -1 }
     let prev_section = s.symbols[old].section
     if section == 65522 && prev_section == 65522 {
         if s.symbols[id].size > s.symbols[old].size { s.symbols[old].size = s.symbols[id].size }
@@ -227,7 +246,7 @@ fn define_step(mut s: State, id: int) -> int ! {Bad(str)} {
         return -1
     }
     if section == 65522 { return -1 }
-    if prev_section == 65522 { nameidx.set_hashed(mut s.globals, name, h, id); return -1 }
+    if prev_section == 65522 { nameidx.set_at(mut s.globals, gslot, id); return -1 }
     return Bad(
         "duplicate strong symbol {name}: {s.objects[s.symbols[old].object].label} and {s.objects[obj].label} (gABI Symbol Table)",
     )
@@ -455,6 +474,7 @@ fn reserve_symbols(mut s: State, need: int) {
     if need <= s.sym_cap { return }
     if s.sym_cap == 0 && s.objects.len == 0 {
         (mut s.symbols).reserve(need)
+        (mut s.sym_slot).reserve(need)
         s.sym_cap = need
         return
     }
@@ -469,6 +489,7 @@ fn reserve_symbols(mut s: State, need: int) {
         }
     }
     (mut s.symbols).reserve(cap)
+    (mut s.sym_slot).reserve(cap)
     s.sym_cap = cap
 }
 
@@ -889,39 +910,38 @@ fn parse_object_large(
                                 }
                             }
                             if ascii {
-                                if n > 0 && sym_raw.len < n * 24 {
-                                    (mut parse_fail).push("truncated range (gABI ch.4)")
-                                    break
-                                }
-                                var p: wrapping[int] = 0
+                                var p: int = 0
                                 for k in 0..n {
+                                    if p < 0 || p > sym_raw.len - 24 {
+                                        (mut parse_fail).push("truncated range (gABI ch.4)")
+                                        break
+                                    }
                                     let ni = (
-                                        sym_raw[p as int] as int as u64 |
-                                            sym_raw[(p + 1) as int] as int as u64 << 8 |
-                                            sym_raw[(p + 2) as int] as int as u64 << 16 |
-                                            sym_raw[(p + 3) as int] as int as u64 << 24
+                                        sym_raw[p] as int as u64 |
+                                            sym_raw[p + 1] as int as u64 << 8 |
+                                            sym_raw[p + 2] as int as u64 << 16 |
+                                            sym_raw[p + 3] as int as u64 << 24
                                     ) as int
-                                    let info = sym_raw[(p + 4) as int] as int
-                                    let other = sym_raw[(p + 5) as int] as int
-                                    let sh = sym_raw[(p + 6) as int] as int |
-                                        sym_raw[(p + 7) as int] as int << 8
-                                    let val = sym_raw[(p + 8) as int] as int as u64 |
-                                        sym_raw[(p + 9) as int] as int as u64 << 8 |
-                                        sym_raw[(p + 10) as int] as int as u64 << 16 |
-                                        sym_raw[(p + 11) as int] as int as u64 << 24 |
-                                        sym_raw[(p + 12) as int] as int as u64 << 32 |
-                                        sym_raw[(p + 13) as int] as int as u64 << 40 |
-                                        sym_raw[(p + 14) as int] as int as u64 << 48 |
-                                        sym_raw[(p + 15) as int] as int as u64 << 56
-                                    let sz = sym_raw[(p + 16) as int] as int as u64 |
-                                        sym_raw[(p + 17) as int] as int as u64 << 8 |
-                                        sym_raw[(p + 18) as int] as int as u64 << 16 |
-                                        sym_raw[(p + 19) as int] as int as u64 << 24 |
-                                        sym_raw[(p + 20) as int] as int as u64 << 32 |
-                                        sym_raw[(p + 21) as int] as int as u64 << 40 |
-                                        sym_raw[(p + 22) as int] as int as u64 << 48 |
-                                        sym_raw[(p + 23) as int] as int as u64 << 56
-                                    p = p + 24
+                                    let info = sym_raw[p + 4] as int
+                                    let other = sym_raw[p + 5] as int
+                                    let sh = sym_raw[p + 6] as int | sym_raw[p + 7] as int << 8
+                                    let val = sym_raw[p + 8] as int as u64 |
+                                        sym_raw[p + 9] as int as u64 << 8 |
+                                        sym_raw[p + 10] as int as u64 << 16 |
+                                        sym_raw[p + 11] as int as u64 << 24 |
+                                        sym_raw[p + 12] as int as u64 << 32 |
+                                        sym_raw[p + 13] as int as u64 << 40 |
+                                        sym_raw[p + 14] as int as u64 << 48 |
+                                        sym_raw[p + 15] as int as u64 << 56
+                                    let sz = sym_raw[p + 16] as int as u64 |
+                                        sym_raw[p + 17] as int as u64 << 8 |
+                                        sym_raw[p + 18] as int as u64 << 16 |
+                                        sym_raw[p + 19] as int as u64 << 24 |
+                                        sym_raw[p + 20] as int as u64 << 32 |
+                                        sym_raw[p + 21] as int as u64 << 40 |
+                                        sym_raw[p + 22] as int as u64 << 48 |
+                                        sym_raw[p + 23] as int as u64 << 56
+                                    p += 24
                                     if sh >= nsec && sh != 65521 && sh != 65522 {
                                         (mut parse_fail).push(
                                             copy "{label}: unsupported symbol section {sh} (gABI Symbol Table)",
@@ -1123,6 +1143,7 @@ fn parse_object_large(
         (mut s.object_tail_off).push(0)
         (mut s.object_tail).push(take etail)
     }
+    for _ in first..s.symbols.len { (mut s.sym_slot).push(-1) }
     first
 }
 
@@ -1188,7 +1209,7 @@ fn parse_object_entry(
                     break
                 }
                 let large_lib = ar_nmem > 0 && f.size / ar_nmem >= 32768
-                let probe_cap = if large_lib then 124 else 10240
+                let probe_cap = if large_lib then 124 else 8192
                 let probe_len = if avail < probe_cap then avail else probe_cap
                 let probe = binary.read(f, ar_header, probe_len) else |e| match e {
                     Bad(why) => { (mut failure).push(copy why); break },
@@ -1410,39 +1431,39 @@ fn parse_object_entry(
                         !has_grp &&
                         slen > 0 &&
                         str_raw[slen - 1] == 0 as byte
-                    if count > 0 && (sec.off < 0 || sec.off > whole.len - count * 24) {
-                        (mut failure).push("truncated range (gABI ch.4)")
-                        sym_failed = true
-                        break
-                    }
-                    var p = sec.off as wrapping[int]
+                    var p = sec.off
                     for i in 0..count {
+                        if p < 0 || p > whole.len - 24 {
+                            (mut failure).push("truncated range (gABI ch.4)")
+                            sym_failed = true
+                            break
+                        }
                         let ni = (
-                            whole[p as int] as int as u64 |
-                                whole[(p + 1) as int] as int as u64 << 8 |
-                                whole[(p + 2) as int] as int as u64 << 16 |
-                                whole[(p + 3) as int] as int as u64 << 24
+                            whole[p] as int as u64 |
+                                whole[p + 1] as int as u64 << 8 |
+                                whole[p + 2] as int as u64 << 16 |
+                                whole[p + 3] as int as u64 << 24
                         ) as int
-                        let info = whole[(p + 4) as int] as int
-                        let other = whole[(p + 5) as int] as int
-                        let sh = whole[(p + 6) as int] as int | whole[(p + 7) as int] as int << 8
-                        let val = whole[(p + 8) as int] as int as u64 |
-                            whole[(p + 9) as int] as int as u64 << 8 |
-                            whole[(p + 10) as int] as int as u64 << 16 |
-                            whole[(p + 11) as int] as int as u64 << 24 |
-                            whole[(p + 12) as int] as int as u64 << 32 |
-                            whole[(p + 13) as int] as int as u64 << 40 |
-                            whole[(p + 14) as int] as int as u64 << 48 |
-                            whole[(p + 15) as int] as int as u64 << 56
-                        let sz = whole[(p + 16) as int] as int as u64 |
-                            whole[(p + 17) as int] as int as u64 << 8 |
-                            whole[(p + 18) as int] as int as u64 << 16 |
-                            whole[(p + 19) as int] as int as u64 << 24 |
-                            whole[(p + 20) as int] as int as u64 << 32 |
-                            whole[(p + 21) as int] as int as u64 << 40 |
-                            whole[(p + 22) as int] as int as u64 << 48 |
-                            whole[(p + 23) as int] as int as u64 << 56
-                        p = p + 24
+                        let info = whole[p + 4] as int
+                        let other = whole[p + 5] as int
+                        let sh = whole[p + 6] as int | whole[p + 7] as int << 8
+                        let val = whole[p + 8] as int as u64 |
+                            whole[p + 9] as int as u64 << 8 |
+                            whole[p + 10] as int as u64 << 16 |
+                            whole[p + 11] as int as u64 << 24 |
+                            whole[p + 12] as int as u64 << 32 |
+                            whole[p + 13] as int as u64 << 40 |
+                            whole[p + 14] as int as u64 << 48 |
+                            whole[p + 15] as int as u64 << 56
+                        let sz = whole[p + 16] as int as u64 |
+                            whole[p + 17] as int as u64 << 8 |
+                            whole[p + 18] as int as u64 << 16 |
+                            whole[p + 19] as int as u64 << 24 |
+                            whole[p + 20] as int as u64 << 32 |
+                            whole[p + 21] as int as u64 << 40 |
+                            whole[p + 22] as int as u64 << 48 |
+                            whole[p + 23] as int as u64 << 56
+                        p += 24
                         if sh >= nsec && sh != 65521 && sh != 65522 {
                             (mut failure).push(
                                 copy "{obj_label}: unsupported symbol section {sh} (gABI Symbol Table)",
@@ -1686,6 +1707,7 @@ fn parse_object_entry(
         let etail = List[byte]()
         (mut s.object_tail).push(take etail)
     }
+    for _ in first..s.symbols.len { (mut s.sym_slot).push(-1) }
     first
 }
 
@@ -2178,17 +2200,13 @@ fn publish_one(mut sc: ArchiveScratch, s: State, lib: int, pi: int) -> int {
 }
 
 fn pick_lazy_sym(mut sc: ArchiveScratch, s: State, id: int) -> int {
-    let name = s.symbols[id].name
-    let h = nameidx.hash_key(name)
-    let demander = nameidx.lookup_hashed(s.demanders, name, h)
-    if demander < 0 || nameidx.lookup_hashed(s.globals, name, h) >= 0 { return -1 }
-    let entry = nameidx.lookup_hashed(sc.lazy, name, h)
+    let entry = nameidx.lookup_hashed(sc.lazy, s.symbols[id].name, s.last_need_hash)
     if entry < 0 { return -1 }
     let lib = sc.lazy_entries[entry].library
     let member = sc.lazy_entries[entry].member
     if sc.libraries[lib].selected[member] { return -1 }
     sc.libraries[lib].selected[member] = true
-    sc.last_parent = demander - 1
+    sc.last_parent = s.last_need_parent
     entry
 }
 
@@ -2624,9 +2642,23 @@ pub fn settle(mut s: State) {
     let acyclic = aliases_acyclic(s)
     s.aliases_acyclic = acyclic
     if !acyclic { return }
-    (mut s.winners).reserve(s.symbols.len)
+    let nsyms = s.symbols.len
+    (mut s.winners).reserve(nsyms)
+    let use_slots = s.sym_slot.len == nsyms
     if s.alias_names.len == 0 {
-        for i in 0..s.symbols.len {
+        if use_slots {
+            for i in 0..nsyms {
+                let sl = s.sym_slot[i]
+                if sl < 0 {
+                    (mut s.winners).push(i)
+                } else {
+                    let w = nameidx.value_at(s.globals, sl)
+                    (mut s.winners).push(if w < 0 then i else w)
+                }
+            }
+            return
+        }
+        for i in 0..nsyms {
             (mut s.winners).push(
                 if s.symbols[i].binding == 0 then i else global_or(s, s.symbols[i].name, i),
             )
@@ -2635,7 +2667,26 @@ pub fn settle(mut s: State) {
         let alias_from = s.alias_names[0]
         let alias_to = s.aliases[alias_from] else alias_from
         let alias_winner = global(s, alias_to)
-        for i in 0..s.symbols.len {
+        if use_slots {
+            let alias_slot = nameidx.lookup_slot_hashed(
+                s.globals,
+                alias_from,
+                nameidx.hash_key(alias_from),
+            )
+            for i in 0..nsyms {
+                let sl = s.sym_slot[i]
+                if sl < 0 {
+                    (mut s.winners).push(i)
+                } else if sl == alias_slot {
+                    (mut s.winners).push(if alias_winner < 0 then i else alias_winner)
+                } else {
+                    let w = nameidx.value_at(s.globals, sl)
+                    (mut s.winners).push(if w < 0 then i else w)
+                }
+            }
+            return
+        }
+        for i in 0..nsyms {
             if s.symbols[i].binding == 0 {
                 (mut s.winners).push(i)
             } else if s.symbols[i].name == alias_from {
@@ -2645,7 +2696,7 @@ pub fn settle(mut s: State) {
             }
         }
     } else {
-        for i in 0..s.symbols.len {
+        for i in 0..nsyms {
             if s.symbols[i].binding == 0 {
                 (mut s.winners).push(i)
             } else {
@@ -2668,19 +2719,25 @@ pub fn winner(s: State, id: int) -> int {
 
 /// Propagate the most constraining visibility from declarations and definitions.
 pub fn visibility(mut s: State) {
-    let use_winners = s.alias_names.len == 0 && s.winners.len == s.symbols.len
-    for i in 0..s.symbols.len {
+    let nsyms = s.symbols.len
+    let use_slots = s.sym_slot.len == nsyms
+    let use_winners = s.alias_names.len == 0 && s.winners.len == nsyms
+    for i in 0..nsyms {
         if s.symbols[i].binding == 0 { continue }
         let v = s.symbols[i].other & 3
         if v == 0 { continue }
-        let w = if use_winners {
+        let w = if use_slots {
+            let sl = s.sym_slot[i]
+            if sl < 0 { continue }
+            nameidx.value_at(s.globals, sl)
+        } else if use_winners {
             let candidate = s.winners[i]
             if candidate == i { continue }
             candidate
         } else {
             global(s, s.symbols[i].name)
         }
-        if w < 0 { continue }
+        if w < 0 || w == i { continue }
         let old = s.symbols[w].other & 3
         if visibility_rank(v) > visibility_rank(old) {
             s.symbols[w].other = s.symbols[w].other & 252 | v

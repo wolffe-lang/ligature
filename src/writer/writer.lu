@@ -426,6 +426,7 @@ struct Sink {
     zeros: List[byte],
     staged: List[byte],
     staged_len: int,
+    direct_cap: int,
     at: int,
     seek_needed: bool,
     failed: bool,
@@ -448,6 +449,7 @@ fn sink(hashing: bool, fd: int) -> Sink {
         zeros: zeros,
         staged: staged,
         staged_len: 0,
+        direct_cap: 4096,
         at: 0,
         seek_needed: false,
         failed: false,
@@ -512,7 +514,7 @@ fn put(mut k: Sink, data: List[byte], manifest: bool) {
         if manifest { sha256.absorb(mut k.content, data, 0, data.len) }
     }
     if k.fd >= 0 {
-        if data.len >= 16384 {
+        if data.len >= k.direct_cap {
             flush(mut k)
             sync_seek(mut k, k.at)
             if !write_all(k.fd, data) { k.failed = true }
@@ -1149,7 +1151,8 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
 
 /// Build and write a static ET_EXEC; when `old_path` is non-empty and an existing output is
 /// replaced on the streamed deferred path, rename the previous output to `old_path` and return
-/// `true` so the caller can unlink it concurrently with region teardown and verification.
+/// `true` so the caller can unlink it concurrently with closing input descriptors and output
+/// verification (before freeing the link region).
 pub fn link_keep_old(s: resolve.State, p: front.Plan, linker: str, old_path: str) -> bool ! {
     Bad(str),
 } {
@@ -1275,13 +1278,15 @@ fn link_body(s: resolve.State, p: front.Plan, linker: str, old_path: str) -> boo
             if fd2 >= 0 {
                 (mut worker_owned).reserve(l.atoms.len)
                 for _ in 0..l.atoms.len { (mut worker_owned).push(false) }
-                let w_pct = if l.data_file_end > 1048576 then 88 else 82
-                let target_w = total_def_work * w_pct / 100
+                let target_w = total_def_work * 76 / 100
                 var cur_w: int = 0
-                // Order output sections by file offset so the worker's writes advance monotonically.
+                // Order output sections by file offset so the worker's writes advance monotonically
+                // across contiguous deferred spans (including < 4 KiB atoms) while balancing the
+                // tail against main's symbol table build and non-deferred writes.
                 var sec_done = List[bool]()
                 for _ in 0..l.outputs.len { (mut sec_done).push(false) }
                 loop {
+                    if cur_w >= target_w { break }
                     var next: int = 0
                     for j in 1..l.outputs.len {
                         if l.outputs[j].kind == 8 || l.outputs[j].size == 0 || sec_done[j] {
@@ -1295,7 +1300,12 @@ fn link_body(s: resolve.State, p: front.Plan, linker: str, old_path: str) -> boo
                     let base_off = l.outputs[next].fileoff
                     for ai in members[next] {
                         if cur_w >= target_w { break }
-                        if l.atoms[ai].size < 4096 || l.deferred_sec_of[ai] < 0 { continue }
+                        if l.atoms[ai].kind == 8 ||
+                            l.atoms[ai].size == 0 ||
+                            l.deferred_sec_of[ai] < 0 ||
+                            l.atoms[ai].data.len != 0 {
+                            continue
+                        }
                         let rsec = l.deferred_sec_of[ai]
                         let oi = l.atoms[ai].object
                         worker_owned[ai] = true
@@ -1312,6 +1322,7 @@ fn link_body(s: resolve.State, p: front.Plan, linker: str, old_path: str) -> boo
             }
         }
         var written = sink(false, fd)
+        if fd2 >= 0 { written.direct_cap = 32768 }
         var main_err = ""
         var worker_err = ""
         var total: int = 0

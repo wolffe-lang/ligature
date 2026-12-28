@@ -38,10 +38,11 @@ fn put4(mut bytes: List[byte], at: int, bits: u64) -> () ! {Bad(str)} {
         return Bad("patch outside output section")
     }
     let o = at as wrapping[int]
-    bytes[(o + 3) as int] = (bits >> 24 & 255) as int as byte
-    bytes[(o + 2) as int] = (bits >> 16 & 255) as int as byte
-    bytes[(o + 1) as int] = (bits >> 8 & 255) as int as byte
+    let _ = bytes[(o + 3) as int]
     bytes[o as int] = (bits & 255) as int as byte
+    bytes[(o + 1) as int] = (bits >> 8 & 255) as int as byte
+    bytes[(o + 2) as int] = (bits >> 16 & 255) as int as byte
+    bytes[(o + 3) as int] = (bits >> 24 & 255) as int as byte
 }
 
 fn put8(mut bytes: List[byte], at: int, bits: u64) -> () ! {Bad(str)} {
@@ -49,14 +50,15 @@ fn put8(mut bytes: List[byte], at: int, bits: u64) -> () ! {Bad(str)} {
         return Bad("patch outside output section")
     }
     let o = at as wrapping[int]
-    bytes[(o + 7) as int] = (bits >> 56 & 255) as int as byte
-    bytes[(o + 6) as int] = (bits >> 48 & 255) as int as byte
-    bytes[(o + 5) as int] = (bits >> 40 & 255) as int as byte
-    bytes[(o + 4) as int] = (bits >> 32 & 255) as int as byte
-    bytes[(o + 3) as int] = (bits >> 24 & 255) as int as byte
-    bytes[(o + 2) as int] = (bits >> 16 & 255) as int as byte
-    bytes[(o + 1) as int] = (bits >> 8 & 255) as int as byte
+    let _ = bytes[(o + 7) as int]
     bytes[o as int] = (bits & 255) as int as byte
+    bytes[(o + 1) as int] = (bits >> 8 & 255) as int as byte
+    bytes[(o + 2) as int] = (bits >> 16 & 255) as int as byte
+    bytes[(o + 3) as int] = (bits >> 24 & 255) as int as byte
+    bytes[(o + 4) as int] = (bits >> 32 & 255) as int as byte
+    bytes[(o + 5) as int] = (bits >> 40 & 255) as int as byte
+    bytes[(o + 6) as int] = (bits >> 48 & 255) as int as byte
+    bytes[(o + 7) as int] = (bits >> 56 & 255) as int as byte
 }
 
 // Register-friendly hot loop for contiguous relocations targeting one live atom: keeps
@@ -81,8 +83,6 @@ fn reloc_atom_fast(
     if dlen < 4 || lo < 0 || hi > relocs.len || atom_off < 0 { return lo }
     if out_addr >= 9223372036854775808 - atom_off as u64 { return lo }
     let base_addr = out_addr + atom_off as u64
-    let dlim4 = dlen - 4
-    let dlim8 = dlen - 8
     let max_flag = if tombstone then 1 as byte else 0 as byte
     let nsyms = if flags.len < addrs.len then flags.len else addrs.len
     let got_ok = got_base != 0 && winners.len >= nsyms
@@ -95,7 +95,7 @@ fn reloc_atom_fast(
         if rkind == 2 || rkind == 4 {
             let fv = addrs[rsym]
             if roff < 0 ||
-                roff > dlim4 ||
+                roff > data.len - 4 ||
                 fv >= 9223372036854775808 ||
                 base_addr >= 9223372036854775808 - roff as u64 ||
                 radd < -2147483648 ||
@@ -109,14 +109,15 @@ fn reloc_atom_fast(
             if v < -2147483648 || v > 2147483647 { return ri }
             let bits = (v & 4294967295) as u64
             let o = roff as wrapping[int]
-            data[(o + 3) as int] = (bits >> 24 & 255) as int as byte
-            data[(o + 2) as int] = (bits >> 16 & 255) as int as byte
-            data[(o + 1) as int] = (bits >> 8 & 255) as int as byte
+            let _ = data[(o + 3) as int]
             data[o as int] = (bits & 255) as int as byte
+            data[(o + 1) as int] = (bits >> 8 & 255) as int as byte
+            data[(o + 2) as int] = (bits >> 16 & 255) as int as byte
+            data[(o + 3) as int] = (bits >> 24 & 255) as int as byte
         } else if rkind == 9 {
             if !got_ok ||
                 roff < 0 ||
-                roff > dlim4 ||
+                roff > data.len - 4 ||
                 base_addr >= 9223372036854775808 - roff as u64 ||
                 radd < -2147483648 ||
                 radd > 2147483647 {
@@ -135,28 +136,30 @@ fn reloc_atom_fast(
             if v < -2147483648 || v > 2147483647 { return ri }
             let bits = (v & 4294967295) as u64
             let o = roff as wrapping[int]
-            data[(o + 3) as int] = (bits >> 24 & 255) as int as byte
-            data[(o + 2) as int] = (bits >> 16 & 255) as int as byte
-            data[(o + 1) as int] = (bits >> 8 & 255) as int as byte
+            let _ = data[(o + 3) as int]
             data[o as int] = (bits & 255) as int as byte
+            data[(o + 1) as int] = (bits >> 8 & 255) as int as byte
+            data[(o + 2) as int] = (bits >> 16 & 255) as int as byte
+            data[(o + 3) as int] = (bits >> 24 & 255) as int as byte
         } else if rkind == 1 {
             let fv = addrs[rsym]
-            if roff < 0 || roff > dlim8 { return ri }
+            if roff < 0 || roff > data.len - 8 { return ri }
             let add_u = if radd >= 0 then radd as u64 else 18446744073709551615 - (-1 - radd) as u64
             let uval = (fv as wrapping[u64] + add_u as wrapping[u64]) as u64
             if (radd < 0) != (uval < fv) { return ri }
             let o = roff as wrapping[int]
-            data[(o + 7) as int] = (uval >> 56 & 255) as int as byte
-            data[(o + 6) as int] = (uval >> 48 & 255) as int as byte
-            data[(o + 5) as int] = (uval >> 40 & 255) as int as byte
-            data[(o + 4) as int] = (uval >> 32 & 255) as int as byte
-            data[(o + 3) as int] = (uval >> 24 & 255) as int as byte
-            data[(o + 2) as int] = (uval >> 16 & 255) as int as byte
-            data[(o + 1) as int] = (uval >> 8 & 255) as int as byte
+            let _ = data[(o + 7) as int]
             data[o as int] = (uval & 255) as int as byte
+            data[(o + 1) as int] = (uval >> 8 & 255) as int as byte
+            data[(o + 2) as int] = (uval >> 16 & 255) as int as byte
+            data[(o + 3) as int] = (uval >> 24 & 255) as int as byte
+            data[(o + 4) as int] = (uval >> 32 & 255) as int as byte
+            data[(o + 5) as int] = (uval >> 40 & 255) as int as byte
+            data[(o + 6) as int] = (uval >> 48 & 255) as int as byte
+            data[(o + 7) as int] = (uval >> 56 & 255) as int as byte
         } else if rkind == 10 || rkind == 11 {
             let fv = addrs[rsym]
-            if roff < 0 || roff > dlim4 { return ri }
+            if roff < 0 || roff > data.len - 4 { return ri }
             let add_u = if radd >= 0 then radd as u64 else 18446744073709551615 - (-1 - radd) as u64
             let uval = (fv as wrapping[u64] + add_u as wrapping[u64]) as u64
             if (radd < 0) != (uval < fv) { return ri }
@@ -166,10 +169,11 @@ fn reloc_atom_fast(
                 return ri
             }
             let o = roff as wrapping[int]
-            data[(o + 3) as int] = (uval >> 24 & 255) as int as byte
-            data[(o + 2) as int] = (uval >> 16 & 255) as int as byte
-            data[(o + 1) as int] = (uval >> 8 & 255) as int as byte
+            let _ = data[(o + 3) as int]
             data[o as int] = (uval & 255) as int as byte
+            data[(o + 1) as int] = (uval >> 8 & 255) as int as byte
+            data[(o + 2) as int] = (uval >> 16 & 255) as int as byte
+            data[(o + 3) as int] = (uval >> 24 & 255) as int as byte
         } else {
             return ri
         }
@@ -350,11 +354,10 @@ pub fn object_fast(
                     let v = diff + radd
                     if v >= -2147483648 && v <= 2147483647 {
                         let bits = (v & 4294967295) as u64
-                        let o = roff as wrapping[int]
-                        l.atoms[atom].data[(o + 3) as int] = (bits >> 24 & 255) as int as byte
-                        l.atoms[atom].data[(o + 2) as int] = (bits >> 16 & 255) as int as byte
-                        l.atoms[atom].data[(o + 1) as int] = (bits >> 8 & 255) as int as byte
-                        l.atoms[atom].data[o as int] = (bits & 255) as int as byte
+                        l.atoms[atom].data[roff + 3] = (bits >> 24 & 255) as int as byte
+                        l.atoms[atom].data[roff + 2] = (bits >> 16 & 255) as int as byte
+                        l.atoms[atom].data[roff + 1] = (bits >> 8 & 255) as int as byte
+                        l.atoms[atom].data[roff] = (bits & 255) as int as byte
                         continue
                     }
                 }
@@ -574,9 +577,10 @@ fn apply_deferred_hot(
     var max_sidx = sym_limit
     if fl_rem < max_sidx { max_sidx = fl_rem }
     if ad_rem < max_sidx { max_sidx = ad_rem }
+    let end_p = count * 24
     var p: int = 0
-    for i in 0..count {
-        if p < 0 || p > raw.len - 24 { return i }
+    while p < end_p {
+        if p < 0 || p > raw.len - 24 { return p / 24 }
         let off_u = raw[p] as int as u64 |
             raw[p + 1] as int as u64 << 8 |
             raw[p + 2] as int as u64 << 16 |
@@ -601,36 +605,32 @@ fn apply_deferred_hot(
             raw[p + 21] as int as u64 << 40 |
             raw[p + 22] as int as u64 << 48 |
             raw[p + 23] as int as u64 << 56
-        p += 24
-        if off_u > lim { return i }
+        if off_u > lim { return p / 24 }
         let sidx = info >> 32
-        if sidx >= max_sidx { return i }
-        let sym = sym_base + sidx as int
-        if flags[sym] > 1 as byte { return i }
+        if sidx >= max_sidx { return p / 24 }
+        let sym = (sym_base as wrapping[int] + sidx as int as wrapping[int]) as int
+        if flags[sym] > 1 as byte { return p / 24 }
         let fv = addrs[sym]
         let uval = (fv as wrapping[u64] + add_u as wrapping[u64]) as u64
         let neg = add_u >= 9223372036854775808
-        if neg != (uval < fv) { return i }
+        if neg != (uval < fv) { return p / 24 }
         let kind = (info & 4294967295) as int
+        if kind != 10 && kind != 1 { return p / 24 }
+        if kind == 10 && uval > 4294967295 { return p / 24 }
         let o = off_u as int as wrapping[int]
-        if kind == 10 {
-            if uval > 4294967295 { return i }
-            data[(o + 3) as int] = (uval >> 24 & 255) as int as byte
-            data[(o + 2) as int] = (uval >> 16 & 255) as int as byte
-            data[(o + 1) as int] = (uval >> 8 & 255) as int as byte
-            data[o as int] = (uval & 255) as int as byte
-        } else if kind == 1 {
-            data[(o + 7) as int] = (uval >> 56 & 255) as int as byte
-            data[(o + 6) as int] = (uval >> 48 & 255) as int as byte
-            data[(o + 5) as int] = (uval >> 40 & 255) as int as byte
-            data[(o + 4) as int] = (uval >> 32 & 255) as int as byte
-            data[(o + 3) as int] = (uval >> 24 & 255) as int as byte
-            data[(o + 2) as int] = (uval >> 16 & 255) as int as byte
-            data[(o + 1) as int] = (uval >> 8 & 255) as int as byte
-            data[o as int] = (uval & 255) as int as byte
-        } else {
-            return i
+        let _ = data[(o + 7) as int]
+        data[o as int] = (uval & 255) as int as byte
+        data[(o + 1) as int] = (uval >> 8 & 255) as int as byte
+        data[(o + 2) as int] = (uval >> 16 & 255) as int as byte
+        data[(o + 3) as int] = (uval >> 24 & 255) as int as byte
+        if kind == 1 {
+            let hi = uval >> 32
+            data[(o + 4) as int] = (hi & 255) as int as byte
+            data[(o + 5) as int] = (hi >> 8 & 255) as int as byte
+            data[(o + 6) as int] = (hi >> 16 & 255) as int as byte
+            data[(o + 7) as int] = (hi >> 24 & 255) as int as byte
         }
+        p += 24
     }
     -1
 }
@@ -655,37 +655,34 @@ fn apply_deferred_entries(
     tls_end: int,
 ) -> int ! {Bad(str)} {
     if atom_live && data.len < atom_size { return Bad("patch outside output section") }
-    if base_off < 0 || count < 0 || count * 24 > raw.len - base_off {
-        return Bad("truncated range (gABI ch.4)")
-    }
-    var pos = base_off as wrapping[int]
+    var p = base_off
     for i in 0..count {
-        let p = pos as int
+        if p < 0 || p > raw.len - 24 { return Bad("truncated range (gABI ch.4)") }
         let off_u = raw[p] as int as u64 |
-            raw[(pos + 1) as int] as int as u64 << 8 |
-            raw[(pos + 2) as int] as int as u64 << 16 |
-            raw[(pos + 3) as int] as int as u64 << 24 |
-            raw[(pos + 4) as int] as int as u64 << 32 |
-            raw[(pos + 5) as int] as int as u64 << 40 |
-            raw[(pos + 6) as int] as int as u64 << 48 |
-            raw[(pos + 7) as int] as int as u64 << 56
-        let info = raw[(pos + 8) as int] as int as u64 |
-            raw[(pos + 9) as int] as int as u64 << 8 |
-            raw[(pos + 10) as int] as int as u64 << 16 |
-            raw[(pos + 11) as int] as int as u64 << 24 |
-            raw[(pos + 12) as int] as int as u64 << 32 |
-            raw[(pos + 13) as int] as int as u64 << 40 |
-            raw[(pos + 14) as int] as int as u64 << 48 |
-            raw[(pos + 15) as int] as int as u64 << 56
-        let addend_u = raw[(pos + 16) as int] as int as u64 |
-            raw[(pos + 17) as int] as int as u64 << 8 |
-            raw[(pos + 18) as int] as int as u64 << 16 |
-            raw[(pos + 19) as int] as int as u64 << 24 |
-            raw[(pos + 20) as int] as int as u64 << 32 |
-            raw[(pos + 21) as int] as int as u64 << 40 |
-            raw[(pos + 22) as int] as int as u64 << 48 |
-            raw[(pos + 23) as int] as int as u64 << 56
-        pos = pos + 24
+            raw[p + 1] as int as u64 << 8 |
+            raw[p + 2] as int as u64 << 16 |
+            raw[p + 3] as int as u64 << 24 |
+            raw[p + 4] as int as u64 << 32 |
+            raw[p + 5] as int as u64 << 40 |
+            raw[p + 6] as int as u64 << 48 |
+            raw[p + 7] as int as u64 << 56
+        let info = raw[p + 8] as int as u64 |
+            raw[p + 9] as int as u64 << 8 |
+            raw[p + 10] as int as u64 << 16 |
+            raw[p + 11] as int as u64 << 24 |
+            raw[p + 12] as int as u64 << 32 |
+            raw[p + 13] as int as u64 << 40 |
+            raw[p + 14] as int as u64 << 48 |
+            raw[p + 15] as int as u64 << 56
+        let addend_u = raw[p + 16] as int as u64 |
+            raw[p + 17] as int as u64 << 8 |
+            raw[p + 18] as int as u64 << 16 |
+            raw[p + 19] as int as u64 << 24 |
+            raw[p + 20] as int as u64 << 32 |
+            raw[p + 21] as int as u64 << 40 |
+            raw[p + 22] as int as u64 << 48 |
+            raw[p + 23] as int as u64 << 56
+        p += 24
         let kind = (info & 4294967295) as int
         let sidx = info >> 32
         if kind == 1 || kind == 10 {
@@ -709,16 +706,16 @@ fn apply_deferred_entries(
             } else {
                 uval = absolute64(fullvalue, signed_u64(addend_u))?
             }
-            let o = off as wrapping[int]
             if kind == 1 {
-                data[o as int] = (uval & 255) as int as byte
-                data[(o + 1) as int] = (uval >> 8 & 255) as int as byte
-                data[(o + 2) as int] = (uval >> 16 & 255) as int as byte
-                data[(o + 3) as int] = (uval >> 24 & 255) as int as byte
-                data[(o + 4) as int] = (uval >> 32 & 255) as int as byte
-                data[(o + 5) as int] = (uval >> 40 & 255) as int as byte
-                data[(o + 6) as int] = (uval >> 48 & 255) as int as byte
-                data[(o + 7) as int] = (uval >> 56 & 255) as int as byte
+                if off < 0 || off > data.len - 8 { return Bad("patch outside output section") }
+                data[off] = (uval & 255) as int as byte
+                data[off + 1] = (uval >> 8 & 255) as int as byte
+                data[off + 2] = (uval >> 16 & 255) as int as byte
+                data[off + 3] = (uval >> 24 & 255) as int as byte
+                data[off + 4] = (uval >> 32 & 255) as int as byte
+                data[off + 5] = (uval >> 40 & 255) as int as byte
+                data[off + 6] = (uval >> 48 & 255) as int as byte
+                data[off + 7] = (uval >> 56 & 255) as int as byte
             } else {
                 if uval > 4294967295 {
                     let sa = signed_u64(uval)
@@ -726,10 +723,11 @@ fn apply_deferred_entries(
                         "relocation overflow at {deferred_site_names(obj_label, atom_name, off, kind)}: {sa} does not fit 32 bits (AMD64 psABI table 4.9)",
                     )
                 }
-                data[o as int] = (uval & 255) as int as byte
-                data[(o + 1) as int] = (uval >> 8 & 255) as int as byte
-                data[(o + 2) as int] = (uval >> 16 & 255) as int as byte
-                data[(o + 3) as int] = (uval >> 24 & 255) as int as byte
+                if off < 0 || off > data.len - 4 { return Bad("patch outside output section") }
+                data[off] = (uval & 255) as int as byte
+                data[off + 1] = (uval >> 8 & 255) as int as byte
+                data[off + 2] = (uval >> 16 & 255) as int as byte
+                data[off + 3] = (uval >> 24 & 255) as int as byte
             }
             continue
         }

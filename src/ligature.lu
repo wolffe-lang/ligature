@@ -53,32 +53,22 @@ fn execute(args: List[str]) -> () ! {Bad(str)} {
         resolve.emit(state)
         return
     }
-    // The whole link lives in one region; only its refusal, if any, leaves it. The output is
-    // then re-read and verified with the link's memory already freed. On unstripped
-    // non-provenance links, open a scope around the link region (which does not start the task
-    // pool until spawn) and spawn removal of any replaced output only after writing completes,
-    // overlapping unlink with region teardown and output verification.
+    // The whole link lives in one region; only its refusal, if any, leaves it. On unstripped
+    // non-provenance links that replace an existing output, unlink the displaced file
+    // concurrently with closing input descriptors and verifying the new executable — joining
+    // before the link region frees its mappings so region teardown runs single-threaded.
     if plan.strip == "none" && plan.provenance == "none" {
         let old_path = "{plan.output}.ligature.old"
-        var problem = ""
-        scope clean {
-            problem = copy region linking {
-                var err = ""
-                let has_old = linked_keep_old(plan, linking, old_path) else |e| match e {
-                    Bad(message) => { err = message; false },
-                }
-                if err.len == 0 && has_old {
-                    clean.spawn(fn() { fs_remove(old_path) else |_| {} })
-                }
-                err
+        var verified = false
+        let problem = copy region linking {
+            var err = ""
+            verified = linked_and_verify(plan, linking, old_path) else |e| match e {
+                Bad(message) => { err = message; false },
             }
-            if problem.len == 0 {
-                writer.verify_output(plan.output) else |e| match e {
-                    Bad(message) => { problem = message },
-                }
-            }
+            err
         }
         if problem.len != 0 { return Bad(problem) }
+        if !verified { writer.verify_output(plan.output)? }
         return
     }
     let problem = copy region linking { attempt(plan, linking) }
@@ -141,13 +131,26 @@ fn linked(plan: front.Plan, out_reg: region) -> () ! {Bad(str)} {
     writer.link(state, plan, "ligature {VERSION}")?
 }
 
-fn linked_keep_old(plan: front.Plan, out_reg: region, old_path: str) -> bool ! {Bad(str)} {
+fn linked_and_verify(plan: front.Plan, out_reg: region, old_path: str) -> bool ! {Bad(str)} {
     var state = resolve.empty()
-    defer resolve.finish(state)
+    var closed = false
+    defer if !closed { resolve.finish(state) }
     resolve.run_link_in(mut state, plan, out_reg)?
     resolve.settle(mut state)
     resolve.visibility(mut state)
-    writer.link_keep_old(state, plan, "ligature {VERSION}", old_path)?
+    let has_old = writer.link_keep_old(state, plan, "ligature {VERSION}", old_path)?
+    if !has_old { return false }
+    var ver_err = ""
+    scope clean {
+        clean.spawn(fn() { fs_remove(old_path) else |_| {} })
+        resolve.finish(state)
+        closed = true
+        writer.verify_output(plan.output) else |e| match e {
+            Bad(message) => { ver_err = message },
+        }
+    }
+    if ver_err.len != 0 { return Bad(ver_err) }
+    true
 }
 
 // The link's refusal as a value, or "" when it wrote its output.

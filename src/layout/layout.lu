@@ -348,39 +348,57 @@ pub fn read_plan_gc(
     (mut l.outputs).push(take out0)
     var atom_est: int = 1
     var entries: int = 0
-    for o in s.objects {
-        for si in 1..o.image.sections.len {
-            let sk = o.image.sections[si].kind
-            if sk == 4 {
-                if o.image.sections[si].entsize != 24 { continue }
-                let ti = o.image.sections[si].info
-                if ti <= 0 || ti >= o.image.sections.len || o.discarded[ti] { continue }
-                let tname = o.names[ti]
-                if kernel && script.discards(tname) ||
-                    strip_debug && debug_section(tname) ||
-                    tname == ".note.GNU-stack" {
+    if lazy_gc {
+        var total_secs: int = 0
+        for o in s.objects { total_secs += o.image.sections.len }
+        atom_est = if total_secs <= 4096 {
+            total_secs
+        } else if strip_debug {
+            total_secs * 55 / 100 + 256
+        } else {
+            total_secs * 65 / 100 + 256
+        }
+        entries = if total_secs <= 2048 {
+            64
+        } else if total_secs / 16 < 2048 {
+            total_secs / 16
+        } else {
+            2048
+        }
+    } else {
+        for o in s.objects {
+            for si in 1..o.image.sections.len {
+                let sk = o.image.sections[si].kind
+                if sk == 4 {
+                    if o.image.sections[si].entsize != 24 { continue }
+                    let ti = o.image.sections[si].info
+                    if ti <= 0 || ti >= o.image.sections.len || o.discarded[ti] { continue }
+                    let tname = o.names[ti]
+                    if kernel && script.discards(tname) ||
+                        strip_debug && debug_section(tname) ||
+                        tname == ".note.GNU-stack" {
+                        continue
+                    }
+                    let tk = o.image.sections[ti].kind
+                    if tk == 2 || tk == 3 || tk == 4 || tk == 17 { continue }
+                    if defer_debug &&
+                        machine == 62 &&
+                        o.image.sections[ti].flags & 2 == 0 &&
+                        debug_section(tname) {
+                        continue
+                    }
+                    entries += o.image.sections[si].size / 24
                     continue
                 }
-                let tk = o.image.sections[ti].kind
-                if tk == 2 || tk == 3 || tk == 4 || tk == 17 { continue }
-                if defer_debug &&
-                    machine == 62 &&
-                    o.image.sections[ti].flags & 2 == 0 &&
-                    debug_section(tname) {
+                if sk == 2 || sk == 3 || sk == 17 || o.discarded[si] { continue }
+                let name = o.names[si]
+                if kernel && script.discards(name) ||
+                    strip_debug && debug_section(name) ||
+                    name == ".note.GNU-stack" {
                     continue
                 }
-                if lazy_gc && !(tname.len == 9 && tname == ".eh_frame") { continue }
-                entries += o.image.sections[si].size / 24
-                continue
+                atom_est += 1
             }
-            if sk == 2 || sk == 3 || sk == 17 || o.discarded[si] { continue }
-            let name = o.names[si]
-            if kernel && script.discards(name) ||
-                strip_debug && debug_section(name) ||
-                name == ".note.GNU-stack" {
-                continue
-            }
-            atom_est += 1
         }
     }
     // Reserve small lists first so they pack into the current 1 MiB region chunk, then reserve the
@@ -770,19 +788,17 @@ fn rela_records_slice(
         0
     }
     let x86_mask: u64 = 4398062898710
-    if count > 0 && (base < 0 || base > raw.len - count * 24) {
-        return Bad("truncated range (gABI ch.4)")
-    }
-    var p = base as wrapping[int]
+    var p = base
     for _ in 0..count {
-        let info = raw[(p + 8) as int] as int as u64 |
-            raw[(p + 9) as int] as int as u64 << 8 |
-            raw[(p + 10) as int] as int as u64 << 16 |
-            raw[(p + 11) as int] as int as u64 << 24 |
-            raw[(p + 12) as int] as int as u64 << 32 |
-            raw[(p + 13) as int] as int as u64 << 40 |
-            raw[(p + 14) as int] as int as u64 << 48 |
-            raw[(p + 15) as int] as int as u64 << 56
+        if p < 0 || p > raw.len - 24 { return Bad("truncated range (gABI ch.4)") }
+        let info = raw[p + 8] as int as u64 |
+            raw[p + 9] as int as u64 << 8 |
+            raw[p + 10] as int as u64 << 16 |
+            raw[p + 11] as int as u64 << 24 |
+            raw[p + 12] as int as u64 << 32 |
+            raw[p + 13] as int as u64 << 40 |
+            raw[p + 14] as int as u64 << 48 |
+            raw[p + 15] as int as u64 << 56
         let kind = (info & 4294967295) as int
         if !(machine == 62 && kind >= 0 && kind <= 42 && x86_mask >> kind as u64 & 1 != 0) &&
             !supported(machine, kind) {
@@ -797,25 +813,25 @@ fn rela_records_slice(
         }
         let symbol = sym_base + sidx as int
         let width = if kind == 1 || kind == 17 || kind == 257 then 8 else 4
-        let off_u = raw[p as int] as int as u64 |
-            raw[(p + 1) as int] as int as u64 << 8 |
-            raw[(p + 2) as int] as int as u64 << 16 |
-            raw[(p + 3) as int] as int as u64 << 24 |
-            raw[(p + 4) as int] as int as u64 << 32 |
-            raw[(p + 5) as int] as int as u64 << 40 |
-            raw[(p + 6) as int] as int as u64 << 48 |
-            raw[(p + 7) as int] as int as u64 << 56
+        let off_u = raw[p] as int as u64 |
+            raw[p + 1] as int as u64 << 8 |
+            raw[p + 2] as int as u64 << 16 |
+            raw[p + 3] as int as u64 << 24 |
+            raw[p + 4] as int as u64 << 32 |
+            raw[p + 5] as int as u64 << 40 |
+            raw[p + 6] as int as u64 << 48 |
+            raw[p + 7] as int as u64 << 56
         if off_u > atom_size as u64 { return Bad("offset exceeds input (gABI ch.4)") }
         let offset = off_u as int
         if width > atom_size - offset { return Bad("relocation extends past section") }
-        let add_u = raw[(p + 16) as int] as int as u64 |
-            raw[(p + 17) as int] as int as u64 << 8 |
-            raw[(p + 18) as int] as int as u64 << 16 |
-            raw[(p + 19) as int] as int as u64 << 24 |
-            raw[(p + 20) as int] as int as u64 << 32 |
-            raw[(p + 21) as int] as int as u64 << 40 |
-            raw[(p + 22) as int] as int as u64 << 48 |
-            raw[(p + 23) as int] as int as u64 << 56
+        let add_u = raw[p + 16] as int as u64 |
+            raw[p + 17] as int as u64 << 8 |
+            raw[p + 18] as int as u64 << 16 |
+            raw[p + 19] as int as u64 << 24 |
+            raw[p + 20] as int as u64 << 32 |
+            raw[p + 21] as int as u64 << 40 |
+            raw[p + 22] as int as u64 << 48 |
+            raw[p + 23] as int as u64 << 56
         let addend = if add_u <= 9223372036854775807 {
             add_u as int
         } else {
@@ -828,7 +844,7 @@ fn rela_records_slice(
             kind: kind,
             addend: addend,
         })
-        p = p + 24
+        p += 24
     }
 }
 
@@ -1020,16 +1036,14 @@ fn scan_rela_symbols(
     }
     if sym_base < 0 { return Bad("relocation symbol index outside table") }
     let sym_limit = (s.objects[oi].image.sections[link].size / 24) as u64
-    if count > 0 && (base < 0 || base > raw.len - count * 24) {
-        return Bad("truncated range (gABI ch.4)")
-    }
-    var p = base as wrapping[int]
+    var p = base
     for _ in 0..count {
-        let sidx = raw[(p + 12) as int] as int as u64 |
-            raw[(p + 13) as int] as int as u64 << 8 |
-            raw[(p + 14) as int] as int as u64 << 16 |
-            raw[(p + 15) as int] as int as u64 << 24
-        p = p + 24
+        if p < 0 || p > raw.len - 24 { return Bad("truncated range (gABI ch.4)") }
+        let sidx = raw[p + 12] as int as u64 |
+            raw[p + 13] as int as u64 << 8 |
+            raw[p + 14] as int as u64 << 16 |
+            raw[p + 15] as int as u64 << 24
+        p += 24
         if sidx >= sym_limit { return Bad("relocation symbol index outside table") }
         let rsym = sym_base + sidx as int
         let wid = if has_winners then s.winners[rsym] else target(s, rsym)?

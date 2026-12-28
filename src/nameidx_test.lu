@@ -15,6 +15,20 @@ fn main() -> int {
     nameidx.set(mut n, "_ZN4core3fmt42E", 1)
     assert(nameidx.lookup(n, "_ZN4core3fmt42E") == 1 && nameidx.count(n) == 5001)
     assert(nameidx.lookup(n, "") == 7)
-    print("nameidx: 5001 keys stored, found, replaced and refused, 0 SKIP")
+    // Stable slot indices survive updates and table growth.
+    let s42 = nameidx.lookup_slot_hashed(n, "_ZN4core3fmt42E", nameidx.hash_key("_ZN4core3fmt42E"))
+    assert(s42 >= 0 && nameidx.value_at(n, s42) == 1)
+    let sph = nameidx.slot_or_insert_hashed(
+        mut n,
+        "placeholder_sym",
+        nameidx.hash_key("placeholder_sym"),
+        -1,
+    )
+    assert(sph >= 0 && nameidx.value_at(n, sph) == -1 && !nameidx.has(n, "placeholder_sym"))
+    for i in 5000..9000 { nameidx.set(mut n, "_ZN4core3fmt{i}E", i * 2) }
+    assert(nameidx.value_at(n, s42) == 1)
+    nameidx.set_at(mut n, sph, 777)
+    assert(nameidx.value_at(n, sph) == 777 && nameidx.lookup(n, "placeholder_sym") == 777)
+    print("nameidx: 9002 keys stored, found, replaced and slot-indexed, 0 SKIP")
     0
 }
