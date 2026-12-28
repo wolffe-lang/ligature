@@ -566,6 +566,7 @@ fn run_deferred_worker(
     done: channel[str],
 ) {
     var err = ""
+    var cur_off: int = -1
     for i in 0..atoms.len {
         var failure = List[str]()
         region item {
@@ -580,14 +581,18 @@ fn run_deferred_worker(
                 ) else |e| match e {
                     Bad(why) => { (mut failure).push(copy why); break },
                 }
-                let _pos = fs_seek(fd, offs[i], 0) else |_| {
-                    (mut failure).push("cannot seek output for deferred section")
-                    break
+                if offs[i] != cur_off {
+                    let _pos = fs_seek(fd, offs[i], 0) else |_| {
+                        (mut failure).push("cannot seek output for deferred section")
+                        break
+                    }
+                    cur_off = offs[i]
                 }
                 if !write_all(fd, patched) {
                     (mut failure).push("cannot write deferred section")
                     break
                 }
+                cur_off += patched.len
             }
         }
         if failure.len > 0 { err = failure[0]; break }
@@ -637,10 +642,17 @@ fn content(
                 stream_deferred_atom(mut k, l, s, cache, ai, l.deferred_sec_of[ai], tls_end)?
             } else {
                 let obj = l.atoms[ai].object
-                let src_fd = s.objects[obj].file.fd
-                let src_off = s.objects[obj].file.base +
-                    s.objects[obj].image.sections[l.atoms[ai].index].off
-                copy_from(mut k, src_fd, src_off, l.atoms[ai].size)?
+                let sec_off = s.objects[obj].image.sections[l.atoms[ai].index].off
+                if s.object_raw.len == s.objects.len &&
+                    s.object_raw[obj].len == s.objects[obj].file.size {
+                    region cached_piece {
+                        put(mut k, s.object_raw[obj][sec_off..sec_off + l.atoms[ai].size], false)
+                    }
+                } else {
+                    let src_fd = s.objects[obj].file.fd
+                    let src_off = s.objects[obj].file.base + sec_off
+                    copy_from(mut k, src_fd, src_off, l.atoms[ai].size)?
+                }
             }
         }
         if j == l.got_output && l.got_data.len != 0 {

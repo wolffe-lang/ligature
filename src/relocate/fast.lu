@@ -536,8 +536,14 @@ pub fn patch_deferred_atom(
     let oi = l.atoms[atom].object
     let atom_size = l.atoms[atom].size
     let sec_off = s.objects[oi].image.sections[l.atoms[atom].index].off
+    let has_raw = s.object_raw.len == s.objects.len &&
+        s.object_raw[oi].len == s.objects[oi].file.size
     var data = if atom_size > 0 && l.atoms[atom].live {
-        binary.read(s.objects[oi].file, sec_off, atom_size)?
+        if has_raw {
+            s.object_raw[oi][sec_off..sec_off + atom_size]
+        } else {
+            binary.read(s.objects[oi].file, sec_off, atom_size)?
+        }
     } else {
         List[byte]()
     }
@@ -545,6 +551,22 @@ pub fn patch_deferred_atom(
     let rsize = s.objects[oi].image.sections[rela_sec].size
     let rlink = s.objects[oi].image.sections[rela_sec].link
     let total_entries = rsize / 24
+    if has_raw {
+        apply_deferred_buf(
+            mut data,
+            l,
+            s,
+            cache,
+            oi,
+            atom,
+            rlink,
+            s.object_raw[oi],
+            roff,
+            total_entries,
+            tls_end,
+        )?
+        return data
+    }
     var done: int = 0
     var failure = List[str]()
     while done < total_entries {

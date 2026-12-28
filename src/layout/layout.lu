@@ -378,6 +378,8 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
         (mut here).reserve(nsec)
         for _ in 0..nsec { (mut here).push(0) }
         (mut l.locations).push(here)
+        let has_raw = s.object_raw.len == s.objects.len &&
+            s.object_raw[oi].len == s.objects[oi].file.size
         var rela_secs = List[int]()
         for si in 1..nsec {
             let sk = s.objects[oi].image.sections[si].kind
@@ -413,7 +415,11 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
             if name.len == 9 && name == ".eh_frame" {
                 if sk != 8 {
                     let soff = s.objects[oi].image.sections[si].off
-                    data = binary.read(s.objects[oi].file, soff, ssize)?
+                    data = if has_raw {
+                        s.object_raw[oi][soff..soff + ssize]
+                    } else {
+                        binary.read(s.objects[oi].file, soff, ssize)?
+                    }
                 }
                 var off: int = 0
                 while off < data.len {
@@ -475,7 +481,23 @@ pub fn read_plan(s: resolve.State, kernel: bool, strip_debug: bool, defer_debug:
             (mut pending_sec).push(si)
             (mut pending_atom).push(atom)
         }
-        // Coalesce contiguous RELA tables of object oi into bounded positional reads.
+        // Decode RELA tables from cached object bytes when present, or coalesce positional reads.
+        if has_raw {
+            for k in 0..pending_sec.len {
+                let si = pending_sec[k]
+                rela_records_slice(
+                    mut l,
+                    s,
+                    oi,
+                    pending_atom[k],
+                    s.objects[oi].image.sections[si].link,
+                    s.object_raw[oi],
+                    s.objects[oi].image.sections[si].off,
+                    s.objects[oi].image.sections[si].size,
+                )?
+            }
+            continue
+        }
         var p: int = 0
         while p < pending_sec.len {
             let p_si = pending_sec[p]
@@ -813,9 +835,15 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
     let has_group_hint = s.has_group.len == s.objects.len
     for oi in 0..s.objects.len {
         if has_group_hint && !s.has_group[oi] { continue }
+        let has_raw = s.object_raw.len == s.objects.len &&
+            s.object_raw[oi].len == s.objects[oi].file.size
         for sec in s.objects[oi].image.sections {
             if sec.kind != 17 { continue }
-            let raw = binary.read(s.objects[oi].file, sec.off, sec.size)?
+            let raw = if has_raw {
+                s.object_raw[oi][sec.off..sec.off + sec.size]
+            } else {
+                binary.read(s.objects[oi].file, sec.off, sec.size)?
+            }
             let g = group_members.len
             var members = List[int]()
             for j in 1..sec.size / 4 {
@@ -1058,6 +1086,18 @@ pub fn load_plan(mut l: Layout, s: resolve.State, skip_unreloc: bool) -> () ! {B
             }
             if skip_unreloc && has_def_info && l.deferred_sec_of[a] >= 0 { continue }
             (mut todo).push(a)
+        }
+        if todo.len == 0 { continue }
+        let has_raw = s.object_raw.len == s.objects.len &&
+            s.object_raw[oi].len == s.objects[oi].file.size
+        if has_raw {
+            for a in todo {
+                let si = l.atoms[a].index
+                let soff = s.objects[oi].image.sections[si].off
+                let ssz = s.objects[oi].image.sections[si].size
+                l.atoms[a].data = s.object_raw[oi][soff..soff + ssz]
+            }
+            continue
         }
         let file = copy s.objects[oi].file
         var p: int = 0
