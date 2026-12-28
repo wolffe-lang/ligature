@@ -1,0 +1,326 @@
+//! member: false
+
+use binary
+use front
+use resolve
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_be32(mut out: List[byte], value: int) {
+    (mut out).push((value >> 24 & 255) as byte)
+    (mut out).push((value >> 16 & 255) as byte)
+    (mut out).push((value >> 8 & 255) as byte)
+    (mut out).push((value & 255) as byte)
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+fn build_obj(def_name: str, def_global: bool, undef_name: str) -> List[byte] {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let text_name = shstr.len
+    push_bytes(mut shstr, ".text")
+    (mut shstr).push(0 as byte)
+    let shstr_name = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let symtab_name = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let strtab_name = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    var symtab = List[byte]()
+    for _ in 0..24 { (mut symtab).push(0 as byte) }
+    var first_global: int = 1
+    if def_name.len > 0 {
+        let ni = strtab.len
+        push_bytes(mut strtab, def_name)
+        (mut strtab).push(0 as byte)
+        push_le(mut symtab, ni as u64, 4)
+        push_le(mut symtab, if def_global then 18 else 2, 1)
+        push_le(mut symtab, 0, 1)
+        push_le(mut symtab, 1, 2)
+        push_le(mut symtab, 0, 8)
+        push_le(mut symtab, 1, 8)
+        if !def_global { first_global = 2 }
+    }
+    if undef_name.len > 0 {
+        let ni = strtab.len
+        push_bytes(mut strtab, undef_name)
+        (mut strtab).push(0 as byte)
+        push_le(mut symtab, ni as u64, 4)
+        push_le(mut symtab, 16, 1)
+        push_le(mut symtab, 0, 1)
+        push_le(mut symtab, 0, 2)
+        push_le(mut symtab, 0, 8)
+        push_le(mut symtab, 0, 8)
+    }
+
+    let text_off: int = 64
+    let shstr_off: int = 72
+    let symtab_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let strtab_off = symtab_off + symtab.len
+    let shoff = (strtab_off + strtab.len + 7) / 8 * 8
+
+    var out = List[byte]()
+    (mut out).reserve(shoff + 5 * 64)
+    (mut out).push(127 as byte)
+    (mut out).push(69 as byte)
+    (mut out).push(76 as byte)
+    (mut out).push(70 as byte)
+    (mut out).push(2 as byte)
+    (mut out).push(1 as byte)
+    (mut out).push(1 as byte)
+    for _ in 0..9 { (mut out).push(0 as byte) }
+    push_le(mut out, 1, 2)
+    push_le(mut out, 62, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, 0, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, shoff as u64, 8)
+    push_le(mut out, 0, 4)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 5, 2)
+    push_le(mut out, 2, 2)
+    (mut out).push(195 as byte)
+    while out.len < shstr_off { (mut out).push(0 as byte) }
+    for b in shstr { (mut out).push(b) }
+    while out.len < symtab_off { (mut out).push(0 as byte) }
+    for b in symtab { (mut out).push(b) }
+    for b in strtab { (mut out).push(b) }
+    while out.len < shoff { (mut out).push(0 as byte) }
+
+    push_shdr(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut out, text_name, 1, 6, text_off, 1, 0, 0, 1, 0)
+    push_shdr(mut out, shstr_name, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut out, symtab_name, 2, 0, symtab_off, symtab.len, 4, first_global, 8, 24)
+    push_shdr(mut out, strtab_name, 3, 0, strtab_off, strtab.len, 0, 0, 1, 0)
+    out
+}
+
+fn push_padded(mut out: List[byte], text: str, width: int) {
+    push_bytes(mut out, text)
+    for _ in text.len..width { (mut out).push(32 as byte) }
+}
+
+fn push_ar_header(mut out: List[byte], name: str, size: int) {
+    push_padded(mut out, name, 16)
+    push_padded(mut out, "0", 12)
+    push_padded(mut out, "0", 6)
+    push_padded(mut out, "0", 6)
+    push_padded(mut out, "100644", 8)
+    push_padded(mut out, "{size}", 10)
+    (mut out).push(96 as byte)
+    (mut out).push(10 as byte)
+}
+
+fn append_bytes(mut out: List[byte], data: List[byte]) {
+    for b in data { (mut out).push(b) }
+    if data.len % 2 != 0 { (mut out).push(10 as byte) }
+}
+
+fn build_lazy_archive(
+    wanted: List[byte],
+    long_obj: List[byte],
+    unused: List[byte],
+    extra: int,
+) -> List[byte] {
+    let long_name_table = "very_long_archive_member_name_00001.o/\n"
+    let idx_size = 4 + 2 * 4 + "wanted_fn".len + 1 + "long_fn".len + 1
+    let idx_padded = idx_size + idx_size % 2
+    let ext_padded = long_name_table.len + long_name_table.len % 2
+    let wanted_hdr = 8 + 60 + idx_padded + 60 + ext_padded
+    let long_hdr = wanted_hdr + 60 + wanted.len + wanted.len % 2
+
+    var idx = List[byte]()
+    push_be32(mut idx, 2)
+    push_be32(mut idx, wanted_hdr)
+    push_be32(mut idx, long_hdr)
+    push_bytes(mut idx, "wanted_fn")
+    (mut idx).push(0 as byte)
+    push_bytes(mut idx, "long_fn")
+    (mut idx).push(0 as byte)
+
+    var out = List[byte]()
+    push_bytes(mut out, "!<arch>\n")
+    push_ar_header(mut out, "/", idx.len)
+    append_bytes(mut out, idx)
+    push_ar_header(mut out, "//", long_name_table.len)
+    append_bytes(mut out, long_name_table.bytes())
+    assert(out.len == wanted_hdr)
+    push_ar_header(mut out, "wanted.o/", wanted.len)
+    append_bytes(mut out, wanted)
+    assert(out.len == long_hdr)
+    push_ar_header(mut out, "/0", long_obj.len)
+    append_bytes(mut out, long_obj)
+    for i in 0..extra {
+        push_ar_header(mut out, "u{i}.o/", unused.len)
+        append_bytes(mut out, unused)
+    }
+    out
+}
+
+fn measure_resolve(entry_path: str, ar_path: str) -> int ! {Bad(str)} {
+    let plan = front.parse(["-nostdlib", entry_path, ar_path])?
+    var used: int = 0
+    var failure = List[str]()
+    region res_r {
+        var state = resolve.empty()
+        defer resolve.finish(state)
+        for _ in 0..1 {
+            resolve.run(mut state, plan) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            assert(state.objects.len == 3)
+            assert(resolve.global(state, "wanted_fn") >= 0)
+            assert(resolve.global(state, "long_fn") >= 0)
+            assert(state.pulls.len == 2)
+            assert(state.objects[1].label.contains("wanted.o@"))
+            assert(state.objects[2].label.contains("very_long_archive_member_name_00001.o@"))
+            used = region_bytes(res_r)
+        }
+    }
+    if failure.len > 0 { return Bad(failure[0]) }
+    used
+}
+
+fn check_ascii() {
+    assert(binary.is_ascii(List[byte]()))
+    assert(binary.is_ascii("abc".bytes()))
+    assert(binary.is_ascii("01234567".bytes()))
+    assert(binary.is_ascii("0123456789abcdefXYZ".bytes()))
+    var bad = "0123456789abcdefXYZ".bytes()
+    for pos in [0, 1, 7, 8, 15, 18] {
+        bad[pos] = 128 as byte
+        assert(!binary.is_ascii(bad))
+        bad[pos] = 65 as byte
+    }
+    assert(binary.is_ascii(bad))
+}
+
+fn witness() -> () ! {Bad(str)} {
+    check_ascii()
+    fs_create_dir_all("target") else |_| {}
+    let entry_path = "target/ar-lazy-entry.o"
+    let ar16_path = "target/ar-lazy-16.a"
+    let ar512_path = "target/ar-lazy-512.a"
+    let noidx_path = "target/ar-lazy-noidx.a"
+    let dup_path = "target/ar-lazy-dup.a"
+
+    let entry = build_obj("_start", true, "wanted_fn")
+    let wanted = build_obj("wanted_fn", true, "long_fn")
+    let long_obj = build_obj("long_fn", true, "")
+    let unused = build_obj("local_only", false, "")
+
+    fs_write_bytes(entry_path, entry) else |_| { return Bad("cannot write entry fixture") }
+    defer fs_remove(entry_path) else |_| {}
+    fs_write_bytes(ar16_path, build_lazy_archive(wanted, long_obj, unused, 16)) else |_| {
+        return Bad("cannot write ar16 fixture")
+    }
+    defer fs_remove(ar16_path) else |_| {}
+    fs_write_bytes(ar512_path, build_lazy_archive(wanted, long_obj, unused, 512)) else |_| {
+        return Bad("cannot write ar512 fixture")
+    }
+    defer fs_remove(ar512_path) else |_| {}
+
+    let bytes16 = measure_resolve(entry_path, ar16_path)?
+    let bytes512 = measure_resolve(entry_path, ar512_path)?
+    let growth = bytes512 - bytes16
+
+    // Duplicate member names at distinct header offsets must both be selectable.
+    let dup_idx_size = 4 + 2 * 4 + "wanted_fn".len + 1 + "long_fn".len + 1
+    let dup_idx_pad = dup_idx_size + dup_idx_size % 2
+    let h1 = 8 + 60 + dup_idx_pad
+    let h2 = h1 + 60 + wanted.len + wanted.len % 2
+    var dup_idx = List[byte]()
+    push_be32(mut dup_idx, 2)
+    push_be32(mut dup_idx, h1)
+    push_be32(mut dup_idx, h2)
+    push_bytes(mut dup_idx, "wanted_fn")
+    (mut dup_idx).push(0 as byte)
+    push_bytes(mut dup_idx, "long_fn")
+    (mut dup_idx).push(0 as byte)
+    var dup_ar = List[byte]()
+    push_bytes(mut dup_ar, "!<arch>\n")
+    push_ar_header(mut dup_ar, "/", dup_idx.len)
+    append_bytes(mut dup_ar, dup_idx)
+    push_ar_header(mut dup_ar, "same.o/", wanted.len)
+    append_bytes(mut dup_ar, wanted)
+    push_ar_header(mut dup_ar, "same.o/", long_obj.len)
+    append_bytes(mut dup_ar, long_obj)
+    fs_write_bytes(dup_path, dup_ar) else |_| { return Bad("cannot write dup fixture") }
+    defer fs_remove(dup_path) else |_| {}
+    let dup_plan = front.parse(["-nostdlib", entry_path, dup_path])?
+    var dup_state = resolve.empty()
+    defer resolve.finish(dup_state)
+    resolve.run(mut dup_state, dup_plan)?
+    assert(dup_state.objects.len == 3 && dup_state.pulls.len == 2)
+
+    // Archives lacking a SysV symbol index must still be refused.
+    var noidx = List[byte]()
+    push_bytes(mut noidx, "!<arch>\n")
+    push_ar_header(mut noidx, "wanted.o/", wanted.len)
+    append_bytes(mut noidx, wanted)
+    fs_write_bytes(noidx_path, noidx) else |_| { return Bad("cannot write noidx fixture") }
+    defer fs_remove(noidx_path) else |_| {}
+    let noidx_plan = front.parse(["-nostdlib", entry_path, noidx_path])?
+    var noidx_state = resolve.empty()
+    defer resolve.finish(noidx_state)
+    var refused = false
+    resolve.run(mut noidx_state, noidx_plan) else |e| match e {
+        Bad(why) => {
+            assert(why.contains("missing archive symbol index"))
+            refused = true
+        },
+    }
+    assert(refused)
+
+    // Lazy archive indexing must not retain per-member metadata for unextracted members.
+    assert(growth < 4096)
+    print(
+        "archive-lazy-work: unextracted archive member growth within budget ({growth} bytes, {bytes16} vs {bytes512}); 0 SKIP",
+    )
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
