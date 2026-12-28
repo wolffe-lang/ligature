@@ -659,18 +659,6 @@ fn read_rela_span(
         let atom_size = atoms[a].size
         if base == 0 {
             rela_records_zero(mut dst, machine, atom_size, s, oi, a, link, raw, size)?
-        } else if size >= 96 {
-            rela_records_zero(
-                mut dst,
-                machine,
-                atom_size,
-                s,
-                oi,
-                a,
-                link,
-                raw[base..base + size],
-                size,
-            )?
         } else {
             rela_records_slice(mut dst, machine, atom_size, s, oi, a, link, raw, base, size)?
         }
@@ -1622,24 +1610,6 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
                                         win_raw[wi],
                                         rsize,
                                     )?
-                                } else if rsize >= 96 {
-                                    var dfail = List[str]()
-                                    region dec_tmp {
-                                        rela_records_zero(
-                                            mut l.relocs,
-                                            l.machine,
-                                            l.atoms[a].size,
-                                            s,
-                                            oi,
-                                            a,
-                                            link,
-                                            win_raw[wi][base..base + rsize],
-                                            rsize,
-                                        ) else |e| match e {
-                                            Bad(why) => { (mut dfail).push(copy why) },
-                                        }
-                                    }
-                                    if dfail.len > 0 { return Bad(dfail[0]) }
                                 } else {
                                     rela_records_slice(
                                         mut l.relocs,

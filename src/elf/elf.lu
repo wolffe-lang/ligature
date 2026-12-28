@@ -276,39 +276,43 @@ fn parse_programs(f: binary.Input, phoff: int, phnum: int, mut programs: List[Pr
     decode_programs_from(phraw, 0, f, phnum, mut programs)?
 }
 
-/// Parse ELF64 headers from `raw` into caller-owned lists `sections`, `programs`, and `meta`.
-pub fn parse_from_into(
+/// Parse ELF64 headers starting at `base` inside `raw` into caller-owned lists `sections`,
+/// `programs`, and `meta`, avoiding a slice copy when the object sits inside a larger buffer.
+pub fn parse_from_at_into(
     raw: List[byte],
+    base: int,
     f: binary.Input,
     mut sections: List[Section],
     mut programs: List[Program],
     mut meta: List[u64],
 ) -> () ! {Bad(str)} {
-    if raw.len < 64 { return Bad("truncated range (gABI ch.4)") }
-    if raw[0] != 127 as byte ||
-        raw[1] != 69 as byte ||
-        raw[2] != 76 as byte ||
-        raw[3] != 70 as byte {
+    if base < 0 || base > raw.len || f.size < 64 || f.size > raw.len - base {
+        return Bad("truncated range (gABI ch.4)")
+    }
+    if raw[base] != 127 as byte ||
+        raw[base + 1] != 69 as byte ||
+        raw[base + 2] != 76 as byte ||
+        raw[base + 3] != 70 as byte {
         return Bad("not ELF (gABI ch.4 ELF Header)")
     }
-    if raw[4] != 2 as byte { return Bad("ELFCLASS32 refused; ELF64 required (gABI ch.4)") }
-    if raw[5] != 1 as byte {
+    if raw[base + 4] != 2 as byte { return Bad("ELFCLASS32 refused; ELF64 required (gABI ch.4)") }
+    if raw[base + 5] != 1 as byte {
         return Bad("ELFDATA2MSB refused; little-endian required (gABI ch.4)")
     }
-    if raw[6] != 1 as byte { return Bad("unsupported ELF identification version") }
-    let kind = u16_le(raw, 16) as int
-    let machine = u16_le(raw, 18) as int
-    let version = u32_le(raw, 20)
-    let entry = u64_le(raw, 24)
-    let phoff_u = u64_le(raw, 32)
-    let shoff_u = u64_le(raw, 40)
-    let flags = u32_le(raw, 48)
-    let ehsize = u16_le(raw, 52)
-    let phentsize = u16_le(raw, 54)
-    let phnum = u16_le(raw, 56) as int
-    let shentsize = u16_le(raw, 58)
-    let shnum = u16_le(raw, 60) as int
-    let names = u16_le(raw, 62) as int
+    if raw[base + 6] != 1 as byte { return Bad("unsupported ELF identification version") }
+    let kind = u16_le(raw, base + 16) as int
+    let machine = u16_le(raw, base + 18) as int
+    let version = u32_le(raw, base + 20)
+    let entry = u64_le(raw, base + 24)
+    let phoff_u = u64_le(raw, base + 32)
+    let shoff_u = u64_le(raw, base + 40)
+    let flags = u32_le(raw, base + 48)
+    let ehsize = u16_le(raw, base + 52)
+    let phentsize = u16_le(raw, base + 54)
+    let phnum = u16_le(raw, base + 56) as int
+    let shentsize = u16_le(raw, base + 58)
+    let shnum = u16_le(raw, base + 60) as int
+    let names = u16_le(raw, base + 62) as int
     if kind < 1 || kind > 3 { return Bad("unsupported ELF type {kind} (gABI ch.4)") }
     if machine != 62 && machine != 183 { return Bad("unsupported e_machine {machine} (gABI ch.4)") }
     if version != 1 || ehsize != 64 { return Bad("ELF header version/size inconsistent") }
@@ -325,7 +329,7 @@ pub fn parse_from_into(
     if names >= shnum && names != 0 { return Bad("e_shstrndx outside section table") }
     if shnum > 0 {
         (mut sections).reserve(shnum)
-        decode_sections_from(raw, shoff, f, shnum, mut sections)?
+        decode_sections_from(raw, base + shoff, f, shnum, mut sections)?
     }
     if shnum > 0 && sections[0].kind != 0 { return Bad("section zero is not SHT_NULL") }
     if names != 0 && sections[names].kind != 3 { return Bad("e_shstrndx is not SHT_STRTAB") }
@@ -341,19 +345,30 @@ pub fn parse_from_into(
         }
         validate_addrsig_slice(
             raw,
-            sec.off,
-            sec.off + sec.size,
+            base + sec.off,
+            base + sec.off + sec.size,
             (sections[sec.link].size / 24) as u64,
         )?
     }
     if phnum > 0 {
         (mut programs).reserve(phnum)
-        decode_programs_from(raw, phoff, f, phnum, mut programs)?
+        decode_programs_from(raw, base + phoff, f, phnum, mut programs)?
     }
     (mut meta).push(kind as u64)
     (mut meta).push(machine as u64)
     (mut meta).push(entry)
     (mut meta).push(names as u64)
+}
+
+/// Parse ELF64 headers from `raw` into caller-owned lists `sections`, `programs`, and `meta`.
+pub fn parse_from_into(
+    raw: List[byte],
+    f: binary.Input,
+    mut sections: List[Section],
+    mut programs: List[Program],
+    mut meta: List[u64],
+) -> () ! {Bad(str)} {
+    parse_from_at_into(raw, 0, f, mut sections, mut programs, mut meta)
 }
 
 /// Parse ELF64 headers directly from a complete file buffer `raw` (length `f.size`).

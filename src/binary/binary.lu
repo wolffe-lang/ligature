@@ -104,33 +104,63 @@ pub fn u64_at(bytes: List[byte], off: int) -> u64 {
 /// True when every byte in `bytes[start..start + len]` is 7-bit ASCII.
 pub fn is_ascii_range(bytes: List[byte], start: int, len: int) -> bool {
     if start < 0 || len < 0 || start > bytes.len || len > bytes.len - start { return false }
-    if start == 0 && len == bytes.len { return is_ascii(bytes) }
     let end = start + len
-    var acc: int = 0
-    var i = start as wrapping[int]
-    if len >= 4 {
-        let limit = end - 4
-        while i as int <= limit {
-            acc = acc |
-                bytes[i as int] as int |
-                bytes[(i + 1) as int] as int |
-                bytes[(i + 2) as int] as int |
-                bytes[(i + 3) as int] as int
-            i = i + 4
+    var acc: u64 = 0
+    var i = start
+    if len >= 32 {
+        let limit = end - 32
+        while i <= limit {
+            if i < 0 { return false }
+            if i > bytes.len - 32 { return false }
+            let w0 = bytes[i] as int as u64 |
+                bytes[i + 1] as int as u64 << 8 |
+                bytes[i + 2] as int as u64 << 16 |
+                bytes[i + 3] as int as u64 << 24 |
+                bytes[i + 4] as int as u64 << 32 |
+                bytes[i + 5] as int as u64 << 40 |
+                bytes[i + 6] as int as u64 << 48 |
+                bytes[i + 7] as int as u64 << 56
+            let w1 = bytes[i + 8] as int as u64 |
+                bytes[i + 9] as int as u64 << 8 |
+                bytes[i + 10] as int as u64 << 16 |
+                bytes[i + 11] as int as u64 << 24 |
+                bytes[i + 12] as int as u64 << 32 |
+                bytes[i + 13] as int as u64 << 40 |
+                bytes[i + 14] as int as u64 << 48 |
+                bytes[i + 15] as int as u64 << 56
+            let w2 = bytes[i + 16] as int as u64 |
+                bytes[i + 17] as int as u64 << 8 |
+                bytes[i + 18] as int as u64 << 16 |
+                bytes[i + 19] as int as u64 << 24 |
+                bytes[i + 20] as int as u64 << 32 |
+                bytes[i + 21] as int as u64 << 40 |
+                bytes[i + 22] as int as u64 << 48 |
+                bytes[i + 23] as int as u64 << 56
+            let w3 = bytes[i + 24] as int as u64 |
+                bytes[i + 25] as int as u64 << 8 |
+                bytes[i + 26] as int as u64 << 16 |
+                bytes[i + 27] as int as u64 << 24 |
+                bytes[i + 28] as int as u64 << 32 |
+                bytes[i + 29] as int as u64 << 40 |
+                bytes[i + 30] as int as u64 << 48 |
+                bytes[i + 31] as int as u64 << 56
+            acc = acc | w0 | w1 | w2 | w3
+            i += 32
         }
     }
-    while i as int < end {
-        acc = acc | bytes[i as int] as int
-        i = i + 1
+    var tail: int = 0
+    while i < end {
+        if i < 0 { return false }
+        if i >= bytes.len { return false }
+        tail = tail | bytes[i] as int
+        i += 1
     }
-    acc < 128
+    tail < 128 && acc & 9259542123273814144 == 0
 }
 
 /// True when every byte in `bytes` is 7-bit ASCII.
 pub fn is_ascii(bytes: List[byte]) -> bool {
-    var acc: int = 0
-    for b in bytes { acc = acc | b as int }
-    acc < 128
+    is_ascii_range(bytes, 0, bytes.len)
 }
 
 /// Serialize unsigned fields without narrowing; Bad names a shape or width mismatch.
