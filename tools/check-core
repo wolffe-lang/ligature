@@ -48,5 +48,6 @@ python3 -I tests/placement-oracles.py
 python3 -I tests/provenance-default.py
 python3 -I tests/strip.py
 python3 -I tests/strip-oracles.py
+python3 -I tests/archive-many-symbols-edge.py
 # Read the public runtime too; it is glibc-targeted, not the PAX runtime.
 tools/check-runtime
