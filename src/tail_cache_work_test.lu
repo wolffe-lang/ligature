@@ -1,0 +1,244 @@
+//! member: false
+
+use front
+use resolve
+use writer
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+// Small object matching the GCC/musl libc.a layout: .text ahead of 6 KiB of .debug_info, then
+// .comment, .symtab, .strtab, and .rela.text sitting AFTER .debug_info but BEFORE 2 KiB of
+// .rela.debug_info. Returns (bytes, rela_text_off, rela_text_end).
+fn build_split_debug_object() -> (List[byte], int, int) {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let text_name = shstr.len
+    push_bytes(mut shstr, ".text")
+    (mut shstr).push(0 as byte)
+    let ro_name = shstr.len
+    push_bytes(mut shstr, ".rodata")
+    (mut shstr).push(0 as byte)
+    let dbg_name = shstr.len
+    push_bytes(mut shstr, ".debug_info")
+    (mut shstr).push(0 as byte)
+    let cmt_name = shstr.len
+    push_bytes(mut shstr, ".comment")
+    (mut shstr).push(0 as byte)
+    let symtab_name = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let strtab_name = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+    let rela_text_name = shstr.len
+    push_bytes(mut shstr, ".rela.text")
+    (mut shstr).push(0 as byte)
+    let rela_dbg_name = shstr.len
+    push_bytes(mut shstr, ".rela.debug_info")
+    (mut shstr).push(0 as byte)
+    let shstr_name = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+
+    // .text: lea rax, [rip+disp32] + ret
+    let code: List[byte] = [
+        72 as byte,
+        141 as byte,
+        5 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        195 as byte,
+    ]
+    let rodata: List[byte] = [
+        7 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+    ]
+    var dbg = List[byte]()
+    for _ in 0..6144 { (mut dbg).push(0 as byte) }
+    var comment = List[byte]()
+    push_bytes(mut comment, "split-debug-test")
+    (mut comment).push(0 as byte)
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    let start_name = strtab.len
+    push_bytes(mut strtab, "_start")
+    (mut strtab).push(0 as byte)
+    let val_name = strtab.len
+    push_bytes(mut strtab, "val")
+    (mut strtab).push(0 as byte)
+
+    // sym 0: NULL, sym 1: local section .rodata (sec 2), sym 2: global _start (sec 1), sym 3: global val (sec 2)
+    var symtab = List[byte]()
+    for _ in 0..24 { (mut symtab).push(0 as byte) }
+    push_le(mut symtab, 0, 4)
+    (mut symtab).push(3 as byte)
+    (mut symtab).push(0 as byte)
+    push_le(mut symtab, 2, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, start_name as u64, 4)
+    (mut symtab).push(18 as byte)
+    (mut symtab).push(0 as byte)
+    push_le(mut symtab, 1, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, code.len as u64, 8)
+    push_le(mut symtab, val_name as u64, 4)
+    (mut symtab).push(17 as byte)
+    (mut symtab).push(0 as byte)
+    push_le(mut symtab, 2, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, rodata.len as u64, 8)
+
+    // .rela.text: R_X86_64_PC32 at +3 -> val (sym 3), addend -4
+    var rela_text = List[byte]()
+    push_le(mut rela_text, 3, 8)
+    push_le(mut rela_text, 3 << 32 | 2, 8)
+    push_le(mut rela_text, 18446744073709551612, 8)
+
+    // .rela.debug_info: 96 entries (2304 bytes) of R_X86_64_64 pointing at _start
+    var rela_dbg = List[byte]()
+    for i in 0..96 {
+        push_le(mut rela_dbg, (i * 8) as u64, 8)
+        push_le(mut rela_dbg, 2 << 32 | 1, 8)
+        push_le(mut rela_dbg, 0, 8)
+    }
+
+    let code_off = 64
+    let ro_off = code_off + code.len
+    let dbg_off = ro_off + rodata.len
+    let cmt_off = dbg_off + dbg.len
+    let symtab_off = (cmt_off + comment.len + 7) / 8 * 8
+    let strtab_off = symtab_off + symtab.len
+    let rela_text_off = (strtab_off + strtab.len + 7) / 8 * 8
+    let rela_dbg_off = rela_text_off + rela_text.len
+    let shstr_off = rela_dbg_off + rela_dbg.len
+    let shoff = (shstr_off + shstr.len + 7) / 8 * 8
+
+    var out = List[byte]()
+    (mut out).push(127 as byte)
+    push_bytes(mut out, "ELF")
+    (mut out).push(2 as byte)
+    (mut out).push(1 as byte)
+    (mut out).push(1 as byte)
+    for _ in 0..9 { (mut out).push(0 as byte) }
+    push_le(mut out, 1, 2)
+    push_le(mut out, 62, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, 0, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, shoff as u64, 8)
+    push_le(mut out, 0, 4)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 10, 2)
+    push_le(mut out, 9, 2)
+
+    for b in code { (mut out).push(b) }
+    for b in rodata { (mut out).push(b) }
+    for b in dbg { (mut out).push(b) }
+    for b in comment { (mut out).push(b) }
+    while out.len < symtab_off { (mut out).push(0 as byte) }
+    for b in symtab { (mut out).push(b) }
+    for b in strtab { (mut out).push(b) }
+    while out.len < rela_text_off { (mut out).push(0 as byte) }
+    for b in rela_text { (mut out).push(b) }
+    for b in rela_dbg { (mut out).push(b) }
+    for b in shstr { (mut out).push(b) }
+    while out.len < shoff { (mut out).push(0 as byte) }
+
+    // 0: NULL, 1: .text, 2: .rodata, 3: .debug_info, 4: .comment, 5: .symtab, 6: .strtab,
+    // 7: .rela.text, 8: .rela.debug_info, 9: .shstrtab
+    push_shdr(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut out, text_name, 1, 6, code_off, code.len, 0, 0, 16, 0)
+    push_shdr(mut out, ro_name, 1, 2, ro_off, rodata.len, 0, 0, 8, 0)
+    push_shdr(mut out, dbg_name, 1, 0, dbg_off, dbg.len, 0, 0, 1, 0)
+    push_shdr(mut out, cmt_name, 1, 48, cmt_off, comment.len, 0, 0, 1, 1)
+    push_shdr(mut out, symtab_name, 2, 0, symtab_off, symtab.len, 6, 2, 8, 24)
+    push_shdr(mut out, strtab_name, 3, 0, strtab_off, strtab.len, 0, 0, 1, 0)
+    push_shdr(mut out, rela_text_name, 4, 0, rela_text_off, rela_text.len, 5, 1, 8, 24)
+    push_shdr(mut out, rela_dbg_name, 4, 0, rela_dbg_off, rela_dbg.len, 5, 3, 8, 24)
+    push_shdr(mut out, shstr_name, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    (out, rela_text_off, rela_text_off + rela_text.len)
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let obj_path = "target/tail-cache-work.o"
+    let out_path = "target/tail-cache-work.elf"
+    let (raw, rela_off, rela_end) = build_split_debug_object()
+    fs_write_bytes(obj_path, raw) else |_| { return Bad("cannot write split-debug fixture") }
+    defer fs_remove(obj_path) else |_| {}
+    defer fs_remove(out_path) else |_| {}
+
+    let plan = front.parse(["-nostdlib", "--gc-sections", "--strip-all", "-o", out_path, obj_path])?
+    var state = resolve.empty()
+    defer resolve.finish(state)
+    resolve.run_link(mut state, plan)?
+    resolve.settle(mut state)
+
+    // Non-debug prefix must stay ahead of the 6 KiB .debug_info.
+    assert(state.object_raw.len == 1)
+    assert(state.object_raw[0].len >= 80 && state.object_raw[0].len < 256)
+
+    // Post-debug tail cache must capture .comment..rela.text even when .rela.debug_info sits
+    // later in the file, while excluding both the 6 KiB .debug_info and 2.3 KiB .rela.debug_info.
+    assert(state.object_tail.len == 1)
+    assert(state.object_tail[0].len > 0 && state.object_tail[0].len < 1024)
+    assert(state.object_tail_off[0] <= rela_off)
+    assert(state.object_tail_off[0] + state.object_tail[0].len >= rela_end)
+
+    writer.link(state, plan, "ligature test")?
+    writer.verify_output(out_path)?
+    print(
+        "tail-cache-work: cached prefix {state.object_raw[0].len}B + tail {state.object_tail[0].len}B@{state.object_tail_off[0]} (omitting 6 KiB .debug_info and 2.3 KiB .rela.debug_info); 0 SKIP",
+    )
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
