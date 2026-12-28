@@ -1,0 +1,369 @@
+//! member: false
+
+use ar
+use binary
+use front
+use resolve
+use writer
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_be32(mut out: List[byte], value: int) {
+    (mut out).push((value >> 24 & 255) as byte)
+    (mut out).push((value >> 16 & 255) as byte)
+    (mut out).push((value >> 8 & 255) as byte)
+    (mut out).push((value & 255) as byte)
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+fn build_obj(def_name: str, undef_name: str, odd_pad: bool) -> List[byte] {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let text_name = shstr.len
+    push_bytes(mut shstr, ".text")
+    (mut shstr).push(0 as byte)
+    let shstr_name = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let symtab_name = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let strtab_name = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    var symtab = List[byte]()
+    for _ in 0..24 { (mut symtab).push(0 as byte) }
+    if def_name.len > 0 {
+        let ni = strtab.len
+        push_bytes(mut strtab, def_name)
+        (mut strtab).push(0 as byte)
+        push_le(mut symtab, ni as u64, 4)
+        push_le(mut symtab, 18, 1)
+        push_le(mut symtab, 0, 1)
+        push_le(mut symtab, 1, 2)
+        push_le(mut symtab, 0, 8)
+        push_le(mut symtab, 1, 8)
+    }
+    if undef_name.len > 0 {
+        let ni = strtab.len
+        push_bytes(mut strtab, undef_name)
+        (mut strtab).push(0 as byte)
+        push_le(mut symtab, ni as u64, 4)
+        push_le(mut symtab, 16, 1)
+        push_le(mut symtab, 0, 1)
+        push_le(mut symtab, 0, 2)
+        push_le(mut symtab, 0, 8)
+        push_le(mut symtab, 0, 8)
+    }
+
+    let text_off: int = 64
+    let shstr_off: int = 72
+    let symtab_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let strtab_off = symtab_off + symtab.len
+    let shoff = (strtab_off + strtab.len + 7) / 8 * 8
+
+    var out = List[byte]()
+    (mut out).reserve(shoff + 5 * 64 + 1)
+    (mut out).push(127 as byte)
+    (mut out).push(69 as byte)
+    (mut out).push(76 as byte)
+    (mut out).push(70 as byte)
+    (mut out).push(2 as byte)
+    (mut out).push(1 as byte)
+    (mut out).push(1 as byte)
+    for _ in 0..9 { (mut out).push(0 as byte) }
+    push_le(mut out, 1, 2)
+    push_le(mut out, 62, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, 0, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, shoff as u64, 8)
+    push_le(mut out, 0, 4)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 5, 2)
+    push_le(mut out, 2, 2)
+    (mut out).push(195 as byte)
+    while out.len < shstr_off { (mut out).push(0 as byte) }
+    for b in shstr { (mut out).push(b) }
+    while out.len < symtab_off { (mut out).push(0 as byte) }
+    for b in symtab { (mut out).push(b) }
+    for b in strtab { (mut out).push(b) }
+    while out.len < shoff { (mut out).push(0 as byte) }
+
+    push_shdr(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut out, text_name, 1, 6, text_off, 1, 0, 0, 1, 0)
+    push_shdr(mut out, shstr_name, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut out, symtab_name, 2, 0, symtab_off, symtab.len, 4, 1, 8, 24)
+    push_shdr(mut out, strtab_name, 3, 0, strtab_off, strtab.len, 0, 0, 1, 0)
+    if odd_pad && out.len % 2 == 0 { (mut out).push(0 as byte) }
+    out
+}
+
+fn push_padded(mut out: List[byte], text: str, width: int) {
+    push_bytes(mut out, text)
+    for _ in text.len..width { (mut out).push(32 as byte) }
+}
+
+fn push_ar_header(mut out: List[byte], name: str, size: int) {
+    push_padded(mut out, name, 16)
+    push_padded(mut out, "0", 12)
+    push_padded(mut out, "0", 6)
+    push_padded(mut out, "0", 6)
+    push_padded(mut out, "100644", 8)
+    push_padded(mut out, "{size}", 10)
+    (mut out).push(96 as byte)
+    (mut out).push(10 as byte)
+}
+
+fn append_bytes(mut out: List[byte], data: List[byte]) {
+    for b in data { (mut out).push(b) }
+    if data.len % 2 != 0 { (mut out).push(10 as byte) }
+}
+
+fn run_link_expect_err(entry_path: str, ar_path: str, out_path: str, needle: str) {
+    let sentinel = "existing output sentinel\n".bytes()
+    fs_write_bytes(out_path, sentinel) else |_| { assert(false) }
+    let plan = front.parse(
+        ["-static", "-nostdlib", "--gc-sections", entry_path, ar_path, "-o", out_path],
+    ) else |_| {
+        assert(false)
+        return
+    }
+    // Check resolve.run_link_in (default / strip link path)
+    var refused_link = false
+    region link_r {
+        var state = resolve.empty()
+        defer resolve.finish(state)
+        resolve.run_link_in(mut state, plan, link_r) else |e| match e {
+            Bad(why) => {
+                assert(why.contains(needle))
+                refused_link = true
+            },
+        }
+        if !refused_link {
+            resolve.settle(mut state)
+            resolve.visibility(mut state)
+            writer.link(state, plan, "ligature test") else |e| match e {
+                Bad(why) => {
+                    assert(why.contains(needle))
+                    refused_link = true
+                },
+            }
+        }
+    }
+    assert(refused_link)
+    let after = fs_read_bytes(out_path) else |_| List[byte]()
+    assert(after.len == sentinel.len)
+    for i in 0..sentinel.len { assert(after[i] == sentinel[i]) }
+    // Check resolve.run (--resolve-only path)
+    var refused_res = false
+    var rstate = resolve.empty()
+    defer resolve.finish(rstate)
+    resolve.run(mut rstate, plan) else |e| match e {
+        Bad(why) => {
+            assert(why.contains(needle))
+            refused_res = true
+        },
+    }
+    assert(refused_res)
+}
+
+fn build_two_member_archive(
+    used: List[byte],
+    unused: List[byte],
+    idx_off0_delta: int,
+    idx_off1_override: int,
+    unused_name: str,
+    long_sym: bool,
+) -> List[byte] {
+    let sym0 = "validation_used"
+    let sym1 = if long_sym then "z".repeat(120000) else "validation_unused"
+    let idx_size = 4 + 2 * 4 + sym0.len + 1 + sym1.len + 1
+    let idx_padded = idx_size + idx_size % 2
+    let used_hdr = 8 + 60 + idx_padded
+    let unused_hdr = used_hdr + 60 + used.len + used.len % 2
+
+    var idx = List[byte]()
+    (mut idx).reserve(idx_size)
+    push_be32(mut idx, 2)
+    push_be32(mut idx, used_hdr + idx_off0_delta)
+    push_be32(mut idx, if idx_off1_override >= 0 then idx_off1_override else unused_hdr)
+    push_bytes(mut idx, sym0)
+    (mut idx).push(0 as byte)
+    push_bytes(mut idx, sym1)
+    (mut idx).push(0 as byte)
+
+    var out = List[byte]()
+    (mut out).reserve(unused_hdr + 60 + unused.len + 2)
+    push_bytes(mut out, "!<arch>\n")
+    push_ar_header(mut out, "/", idx.len)
+    append_bytes(mut out, idx)
+    assert(out.len == used_hdr)
+    push_ar_header(mut out, "used.o/", used.len)
+    append_bytes(mut out, used)
+    assert(out.len == unused_hdr)
+    push_ar_header(mut out, unused_name, unused.len)
+    append_bytes(mut out, unused)
+    out
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let entry_path = "target/ar-val-entry.o"
+    let ar_path = "target/ar-val.a"
+    let out_path = "target/ar-val.out"
+
+    let entry = build_obj("_start", "validation_used", false)
+    let used = build_obj("validation_used", "", false)
+    let unused = build_obj("validation_unused", "", false)
+    let unused_odd = build_obj("validation_unused", "", true)
+
+    fs_write_bytes(entry_path, entry) else |_| { return Bad("cannot write entry") }
+    defer fs_remove(entry_path) else |_| {}
+    defer fs_remove(ar_path) else |_| {}
+    defer fs_remove(out_path) else |_| {}
+
+    // 1. Valid two-member archive links cleanly.
+    let valid_ar = build_two_member_archive(used, unused, 0, -1, "unused.o/", false)
+    fs_write_bytes(ar_path, valid_ar) else |_| { return Bad("cannot write valid archive") }
+    let valid_plan = front.parse(
+        ["-static", "-nostdlib", "--gc-sections", entry_path, ar_path, "-o", out_path],
+    )?
+    region ok_r {
+        var st = resolve.empty()
+        defer resolve.finish(st)
+        resolve.run_link_in(mut st, valid_plan, ok_r)?
+        resolve.settle(mut st)
+        resolve.visibility(mut st)
+        writer.link(st, valid_plan, "ligature test")?
+    }
+    writer.verify_output(out_path)?
+
+    // 2. Corrupted header trailer on an UNUSED member must be refused identically to inspect,
+    //    leaving an existing destination file untouched.
+    var bad_trailer = copy valid_ar
+    let idx_size = 4 + 8 + "validation_used".len + 1 + "validation_unused".len + 1
+    let used_hdr = 8 + 60 + idx_size + idx_size % 2
+    let unused_hdr = used_hdr + 60 + used.len + used.len % 2
+    assert(bad_trailer[unused_hdr + 58] == 96 as byte)
+    bad_trailer[unused_hdr + 58] = 63 as byte
+    fs_write_bytes(ar_path, bad_trailer) else |_| { return Bad("cannot write bad trailer archive") }
+    // Verify ar.parse (inspect) and resolve/link agree on the exact refusal.
+    let ar_fd = fs_open(ar_path) else |_| { return Bad("cannot open bad trailer archive") }
+    var inspect_refused = false
+    let ar_in = binary.Input { fd: ar_fd, base: 0, size: bad_trailer.len }
+    let _ = ar.parse(ar_in) else |e| match e {
+        Bad(why) => {
+            assert(why.contains("invalid ar member trailer"))
+            inspect_refused = true
+            ar.Archive { members: List[ar.Member](), index_off: 0, index_size: 0 }
+        },
+    }
+    fs_close(ar_fd) else |_| {}
+    assert(inspect_refused)
+    run_link_expect_err(entry_path, ar_path, out_path, "invalid ar member trailer")
+
+    // 3. Index offset pointing INSIDE a member payload (not at a member header) must be refused.
+    let interior_ar = build_two_member_archive(used, unused, 0, used_hdr + 64, "unused.o/", false)
+    fs_write_bytes(ar_path, interior_ar) else |_| { return Bad("cannot write interior archive") }
+    run_link_expect_err(entry_path, ar_path, out_path, "archive index target is not a member")
+
+    // 4. Index offset pointing at the "/" symbol-index header itself must be refused.
+    let self_idx_ar = build_two_member_archive(used, unused, 0, 8, "unused.o/", false)
+    fs_write_bytes(ar_path, self_idx_ar) else |_| { return Bad("cannot write self index archive") }
+    run_link_expect_err(entry_path, ar_path, out_path, "archive index target is not a member")
+
+    // 5. Malformed unused member: plain/BSD name without SysV trailing slash.
+    let bsd_unused_ar = build_two_member_archive(used, unused, 0, -1, "unused.o", false)
+    fs_write_bytes(ar_path, bsd_unused_ar) else |_| { return Bad("cannot write bsd archive") }
+    run_link_expect_err(entry_path, ar_path, out_path, "BSD/plain ar names refused")
+
+    // 6. Malformed unused member: invalid alignment padding after an odd-sized unused member.
+    var bad_pad = build_two_member_archive(used, unused_odd, 0, -1, "unused.o/", false)
+    assert(bad_pad[bad_pad.len - 1] == 10 as byte)
+    bad_pad[bad_pad.len - 1] = 32 as byte
+    fs_write_bytes(ar_path, bad_pad) else |_| { return Bad("cannot write bad pad archive") }
+    run_link_expect_err(entry_path, ar_path, out_path, "invalid ar alignment padding")
+
+    // 7. Malformed unused member: trailing garbage bytes after the last member.
+    var trailing = copy valid_ar
+    (mut trailing).push(1 as byte)
+    (mut trailing).push(2 as byte)
+    fs_write_bytes(ar_path, trailing) else |_| { return Bad("cannot write trailing archive") }
+    run_link_expect_err(entry_path, ar_path, out_path, "truncated range (gABI ch.4)")
+
+    // 8. Large (> 112 KiB) archive index with a 120,000-byte symbol name (driving the long-name
+    //    fallback past the 112 KiB chunk edge): valid archive links cleanly, while an interior
+    //    index offset on the > 112 KiB path is still refused.
+    let big_valid = build_two_member_archive(used, unused, 0, -1, "unused.o/", true)
+    fs_write_bytes(ar_path, big_valid) else |_| { return Bad("cannot write big valid archive") }
+    region big_ok_r {
+        var st = resolve.empty()
+        defer resolve.finish(st)
+        resolve.run_link_in(mut st, valid_plan, big_ok_r)?
+        resolve.settle(mut st)
+        resolve.visibility(mut st)
+        writer.link(st, valid_plan, "ligature test")?
+    }
+    writer.verify_output(out_path)?
+
+    let big_idx_size = 4 + 8 + "validation_used".len + 1 + 120000 + 1
+    let big_used_hdr = 8 + 60 + big_idx_size + big_idx_size % 2
+    let big_interior = build_two_member_archive(
+        used,
+        unused,
+        0,
+        big_used_hdr + 64,
+        "unused.o/",
+        true,
+    )
+    fs_write_bytes(ar_path, big_interior) else |_| { return Bad("cannot write big interior") }
+    run_link_expect_err(entry_path, ar_path, out_path, "archive index target is not a member")
+
+    print(
+        "archive-validation-work: unused headers, interior index offsets, and >112KiB fallback ok, 0 SKIP",
+    )
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
