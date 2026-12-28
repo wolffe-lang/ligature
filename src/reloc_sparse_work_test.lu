@@ -1,0 +1,237 @@
+//! member: false
+
+use front
+use layout
+use relocate
+use resolve
+use writer
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+fn build_sparse_relax_object(count: int) -> List[byte] {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    var sec_offs = List[int]()
+    (mut sec_offs).push(0)
+    for i in 0..count {
+        (mut sec_offs).push(shstr.len)
+        push_bytes(mut shstr, ".text.f{i}")
+        (mut shstr).push(0 as byte)
+    }
+    let data_name = shstr.len
+    push_bytes(mut shstr, ".data")
+    (mut shstr).push(0 as byte)
+    let rela_name = shstr.len
+    push_bytes(mut shstr, ".rela.text.f0")
+    (mut shstr).push(0 as byte)
+    let shstr_name = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let symtab_name = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let strtab_name = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    // .text.f0: mov rax, [rip + disp32] (48 8b 05 00 00 00 00) + ret (c3)
+    var code0: List[byte] = [
+        72 as byte,
+        139 as byte,
+        5 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        195 as byte,
+    ]
+    // Other .text.f{i}: ret (c3)
+    var ret1: List[byte] = [195 as byte]
+    var data8: List[byte] = [
+        1 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+    ]
+
+    let data_sec = count + 1
+    let rela_sec = count + 2
+    let shstr_sec = count + 3
+    let symtab_sec = count + 4
+    let strtab_sec = count + 5
+    let shnum = count + 6
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    var symtab = List[byte]()
+    for _ in 0..24 { (mut symtab).push(0 as byte) }
+    // Global symbol _start in section 1 (.text.f0), sym index 1.
+    let start_ni = strtab.len
+    push_bytes(mut strtab, "_start")
+    (mut strtab).push(0 as byte)
+    push_le(mut symtab, start_ni as u64, 4)
+    push_le(mut symtab, 18, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, 1, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, 8, 8)
+    // Global symbol target_val in .data, sym index 2.
+    let target_ni = strtab.len
+    push_bytes(mut strtab, "target_val")
+    (mut strtab).push(0 as byte)
+    push_le(mut symtab, target_ni as u64, 4)
+    push_le(mut symtab, 17, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, data_sec as u64, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, 8, 8)
+
+    // One R_X86_64_REX_GOTPCRELX (type 42) at offset 3 against sym 2, addend -4.
+    var rela = List[byte]()
+    push_le(mut rela, 3, 8)
+    push_le(mut rela, 2 << 32 | 42, 8)
+    push_le(mut rela, 18446744073709551612, 8)
+
+    let code0_off: int = 64
+    let ret_off: int = 72
+    let data_off: int = 80
+    let rela_off: int = 88
+    let shstr_off = rela_off + rela.len
+    let symtab_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let strtab_off = symtab_off + symtab.len
+    let shoff = (strtab_off + strtab.len + 7) / 8 * 8
+
+    var out = List[byte]()
+    (mut out).reserve(shoff + shnum * 64)
+    (mut out).push(127 as byte)
+    (mut out).push(69 as byte)
+    (mut out).push(76 as byte)
+    (mut out).push(70 as byte)
+    (mut out).push(2 as byte)
+    (mut out).push(1 as byte)
+    (mut out).push(1 as byte)
+    for _ in 0..9 { (mut out).push(0 as byte) }
+    push_le(mut out, 1, 2)
+    push_le(mut out, 62, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, 0, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, shoff as u64, 8)
+    push_le(mut out, 0, 4)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 64, 2)
+    push_le(mut out, shnum as u64, 2)
+    push_le(mut out, shstr_sec as u64, 2)
+
+    for b in code0 { (mut out).push(b) }
+    for b in ret1 { (mut out).push(b) }
+    while out.len < data_off { (mut out).push(0 as byte) }
+    for b in data8 { (mut out).push(b) }
+    for b in rela { (mut out).push(b) }
+    for b in shstr { (mut out).push(b) }
+    while out.len < symtab_off { (mut out).push(0 as byte) }
+    for b in symtab { (mut out).push(b) }
+    for b in strtab { (mut out).push(b) }
+    while out.len < shoff { (mut out).push(0 as byte) }
+
+    push_shdr(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut out, sec_offs[1], 1, 6, code0_off, code0.len, 0, 0, 16, 0)
+    for i in 1..count { push_shdr(mut out, sec_offs[i + 1], 1, 6, ret_off, 1, 0, 0, 1, 0) }
+    push_shdr(mut out, data_name, 1, 3, data_off, data8.len, 0, 0, 8, 0)
+    push_shdr(mut out, rela_name, 4, 0, rela_off, rela.len, symtab_sec, 1, 8, 24)
+    push_shdr(mut out, shstr_name, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut out, symtab_name, 2, 0, symtab_off, symtab.len, strtab_sec, 1, 8, 24)
+    push_shdr(mut out, strtab_name, 3, 0, strtab_off, strtab.len, 0, 0, 1, 0)
+    out
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let path = "target/reloc-sparse-work.o"
+    let out_path = "target/reloc-sparse-work.elf"
+    let count: int = 512
+    fs_write_bytes(path, build_sparse_relax_object(count)) else |_| {
+        return Bad("cannot write sparse relax fixture")
+    }
+    defer fs_remove(path) else |_| {}
+    defer fs_remove(out_path) else |_| {}
+
+    let plan = front.parse(["-nostdlib", "--strip-all", "-o", out_path, path])?
+    var state = resolve.empty()
+    defer resolve.finish(state)
+    resolve.run_link(mut state, plan)?
+    resolve.settle(mut state)
+
+    var l = layout.read_plan(state, false, true, false)?
+    layout.collect(mut l, state, plan)?
+    layout.load_plan(mut l, state, true)?
+    layout.place(mut l, state)?
+    relocate.prepare(l, state)?
+    let cache = layout.sym_cache(l, state)
+
+    var rel_bytes: int = 0
+    var failure = List[str]()
+    region rel_r {
+        for _ in 0..1 {
+            relocate.object_fast(mut l, state, 0, cache) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            rel_bytes = region_bytes(rel_r)
+        }
+    }
+    if failure.len > 0 { return Bad(failure[0]) }
+
+    writer.link(state, plan, "ligature test")?
+    writer.verify_output(out_path)?
+
+    // An object with 512 live atoms and only 1 relaxable relocation must not allocate a dense
+    // per-atom List[byte] table inside object_fast's relocation region.
+    assert(rel_bytes < 16384)
+    print(
+        "reloc-sparse-work: sparse relax scratch {rel_bytes} bytes for {count} atoms (1 relax site); 0 SKIP",
+    )
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
