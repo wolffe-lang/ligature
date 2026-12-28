@@ -2028,7 +2028,7 @@ fn library_load(mut sc: ArchiveScratch, f: binary.Input, path: str, ar_reg: regi
                     (mut local_members).reserve(n)
                     var last_off: int = -1
                     var last_member: int = -1
-                    var bad_target = false
+                    var bad_member_i: int = -1
                     for i in 0..n {
                         let a = 4 + i * 4
                         let off = raw[a] as int << 24 |
@@ -2041,19 +2041,35 @@ fn library_load(mut sc: ArchiveScratch, f: binary.Input, path: str, ar_reg: regi
                                 member = last_member + 1
                             } else {
                                 member = find_member_offset(index.member_offs, off)
-                                if member < 0 {
-                                    (mut failure).push("archive index target is not a member")
-                                    bad_target = true
-                                    break
-                                }
+                                if member < 0 { bad_member_i = i; break }
                             }
                             last_off = off
                             last_member = member
                         }
                         (mut local_members).push(member)
                     }
-                    if bad_target { break }
+                    let str_limit = if bad_member_i >= 0 then bad_member_i else n
                     let str_len = raw.len - str_start
+                    if bad_member_i >= 0 {
+                        var at: int = 0
+                        var bad_str = false
+                        for _ in 0..str_limit {
+                            if at >= str_len {
+                                (mut failure).push("string offset outside ELF table")
+                                bad_str = true
+                                break
+                            }
+                            let end = bytes_find(raw, 0 as byte, str_start + at) else |_| {
+                                (mut failure).push("unterminated ELF string")
+                                bad_str = true
+                                0
+                            }
+                            if bad_str { break }
+                            at = end - str_start + 1
+                        }
+                        if !bad_str { (mut failure).push("archive index target is not a member") }
+                        break
+                    }
                     if binary.is_ascii_range(raw, str_start, str_len) {
                         let str_bytes = raw[str_start..raw.len]
                         let tmp_s = in ar_reg { str_from_utf8(str_bytes) else "" }
@@ -2159,6 +2175,7 @@ fn library_load(mut sc: ArchiveScratch, f: binary.Input, path: str, ar_reg: regi
                 }
                 var last_off: int = -1
                 var last_member: int = -1
+                var bad_member_i: int = -1
                 var done: int = 0
                 region first_off_chunk {
                     for _ in 0..1 {
@@ -2192,10 +2209,7 @@ fn library_load(mut sc: ArchiveScratch, f: binary.Input, path: str, ar_reg: regi
                                     member = last_member + 1
                                 } else {
                                     member = find_member_offset(index.member_offs, off)
-                                    if member < 0 {
-                                        (mut failure).push("archive index target is not a member")
-                                        break
-                                    }
+                                    if member < 0 { bad_member_i = i; break }
                                 }
                                 last_off = off
                                 last_member = member
@@ -2205,7 +2219,7 @@ fn library_load(mut sc: ArchiveScratch, f: binary.Input, path: str, ar_reg: regi
                         done = take_n
                     }
                 }
-                while done < n && failure.len == 0 {
+                while done < n && failure.len == 0 && bad_member_i < 0 {
                     let take_n = if n - done > 28672 then 28672 else n - done
                     region off_chunk {
                         for _ in 0..1 {
@@ -2229,12 +2243,7 @@ fn library_load(mut sc: ArchiveScratch, f: binary.Input, path: str, ar_reg: regi
                                         member = last_member + 1
                                     } else {
                                         member = find_member_offset(index.member_offs, off)
-                                        if member < 0 {
-                                            (mut failure).push(
-                                                "archive index target is not a member",
-                                            )
-                                            break
-                                        }
+                                        if member < 0 { bad_member_i = done + i; break }
                                     }
                                     last_off = off
                                     last_member = member
@@ -2246,11 +2255,12 @@ fn library_load(mut sc: ArchiveScratch, f: binary.Input, path: str, ar_reg: regi
                     done += take_n
                 }
                 if failure.len == 0 {
+                    let str_limit = if bad_member_i >= 0 then bad_member_i else n
                     let str_start = 4 + n * 4
                     let str_total = index.index_size - str_start
                     var seen: int = 0
                     var pos: int = 0
-                    while seen < n && failure.len == 0 {
+                    while seen < str_limit && failure.len == 0 {
                         if pos >= str_total {
                             (mut failure).push("string offset outside ELF table")
                             break
@@ -2276,31 +2286,54 @@ fn library_load(mut sc: ArchiveScratch, f: binary.Input, path: str, ar_reg: regi
                                         str_total,
                                         pos,
                                     ) else |e| match e {
-                                        Bad(why) => { (mut failure).push(copy why); break },
+                                        Bad(why) => {
+                                            if why ==
+                                                "unterminated string table entry (gABI ch.4)" {
+                                                (mut failure).push("unterminated ELF string")
+                                            } else {
+                                                (mut failure).push(copy why)
+                                            }
+                                            break
+                                        },
                                     }
-                                    var one = ""
-                                    if binary.is_ascii(full) {
-                                        one = in ar_reg { str_from_utf8(full) else "" }
-                                    } else {
-                                        var with_nul = List[byte]()
-                                        (mut with_nul).reserve(full.len + 1)
-                                        for b in full { (mut with_nul).push(b) }
-                                        (mut with_nul).push(0 as byte)
-                                        let one_tmp = key(with_nul, 0) else |e| match e {
-                                            Bad(why) => { (mut failure).push(copy why); break },
+                                    if bad_member_i < 0 {
+                                        var one = ""
+                                        if binary.is_ascii(full) {
+                                            one = in ar_reg { str_from_utf8(full) else "" }
+                                        } else {
+                                            var with_nul = List[byte]()
+                                            (mut with_nul).reserve(full.len + 1)
+                                            for b in full { (mut with_nul).push(b) }
+                                            (mut with_nul).push(0 as byte)
+                                            let one_tmp = key(with_nul, 0) else |e| match e {
+                                                Bad(why) => { (mut failure).push(copy why); break },
+                                            }
+                                            one = in ar_reg { "{one_tmp}" }
                                         }
-                                        one = in ar_reg { "{one_tmp}" }
+                                        let h = nameidx.hash_key(one)
+                                        (mut sc.idx_holder).push(one)
+                                        let held = sc.idx_holder[sc.idx_holder.len - 1]
+                                        (mut sc.pub_names).push(held)
+                                        (mut sc.pub_members).push(local_members[seen])
+                                        (mut sc.pub_hashes).push(h)
                                     }
-                                    let h = nameidx.hash_key(one)
-                                    (mut sc.idx_holder).push(one)
-                                    (mut sc.pub_names).push(sc.idx_holder[sc.idx_holder.len - 1])
-                                    (mut sc.pub_members).push(local_members[seen])
-                                    (mut sc.pub_hashes).push(h)
                                     seen += 1
                                     pos += full.len + 1
                                     break
                                 }
-                                if binary.is_ascii_range(chunk, 0, chunk_end) {
+                                if bad_member_i >= 0 {
+                                    var at: int = 0
+                                    while at < chunk_end && seen < str_limit {
+                                        let end = bytes_find(chunk, 0 as byte, at) else |_| {
+                                            (mut failure).push("unterminated ELF string")
+                                            -1
+                                        }
+                                        if end < 0 { break }
+                                        seen += 1
+                                        at = end + 1
+                                    }
+                                    pos += at
+                                } else if binary.is_ascii_range(chunk, 0, chunk_end) {
                                     let cs = if chunk_end == chunk.len {
                                         in ar_reg { str_from_utf8(chunk) else "" }
                                     } else {
@@ -2310,7 +2343,7 @@ fn library_load(mut sc: ArchiveScratch, f: binary.Input, path: str, ar_reg: regi
                                     (mut sc.idx_holder).push(cs)
                                     let ctext = sc.idx_holder[sc.idx_holder.len - 1]
                                     var at: int = 0
-                                    while at < chunk_end && seen < n {
+                                    while at < chunk_end && seen < str_limit {
                                         let end = bytes_find(chunk, 0 as byte, at) else |_| {
                                             (mut failure).push("unterminated ELF string")
                                             -1
@@ -2326,7 +2359,7 @@ fn library_load(mut sc: ArchiveScratch, f: binary.Input, path: str, ar_reg: regi
                                     pos += at
                                 } else {
                                     var at: int = 0
-                                    while at < chunk_end && seen < n {
+                                    while at < chunk_end && seen < str_limit {
                                         let nm = key(chunk, at) else |e| match e {
                                             Bad(why) => { (mut failure).push(copy why); "" },
                                         }
@@ -2346,7 +2379,9 @@ fn library_load(mut sc: ArchiveScratch, f: binary.Input, path: str, ar_reg: regi
                             }
                         }
                     }
-                    if failure.len == 0 {
+                    if failure.len == 0 && bad_member_i >= 0 {
+                        (mut failure).push("archive index target is not a member")
+                    } else if failure.len == 0 {
                         let final_at = str_start + pos
                         if final_at != index.index_size {
                             if final_at % 2 != 1 || final_at + 1 != index.index_size {
