@@ -301,7 +301,13 @@ pub fn parse_index(f: binary.Input) -> Index ! {Bad(str)} {
             (mut failure).push("truncated range (gABI ch.4)")
             break
         }
-        let hint = if last_size < 32768 then 114688 else 64
+        let hint = if !checked_magic {
+            if f.size <= 1048576 then 114688 else 68
+        } else if f.size <= 1048576 && last_size < 32768 {
+            114688
+        } else {
+            64
+        }
         let want = if hint > min_need then (if avail < hint then avail else hint) else min_need
         var need_names_off: int = -1
         var need_names_size: int = 0
@@ -337,20 +343,98 @@ pub fn parse_index(f: binary.Input) -> Index ! {Bad(str)} {
                 }
                 while at < f.size && at + 60 <= buf_end {
                     let p = at - buf_off
+                    if p < 0 { (mut failure).push("truncated range (gABI ch.4)"); break }
+                    if p > buf.len - 60 { (mut failure).push("truncated range (gABI ch.4)"); break }
                     if buf[p + 58] != 96 as byte || buf[p + 59] != 10 as byte {
                         (mut failure).push("invalid ar member trailer")
                         break
                     }
-                    var name_ascii = true
-                    for k in p..p + 16 {
-                        if buf[k] as int >= 128 { name_ascii = false; break }
-                    }
+                    let name_or = buf[p] as int |
+                        buf[p + 1] as int |
+                        buf[p + 2] as int |
+                        buf[p + 3] as int |
+                        buf[p + 4] as int |
+                        buf[p + 5] as int |
+                        buf[p + 6] as int |
+                        buf[p + 7] as int |
+                        buf[p + 8] as int |
+                        buf[p + 9] as int |
+                        buf[p + 10] as int |
+                        buf[p + 11] as int |
+                        buf[p + 12] as int |
+                        buf[p + 13] as int |
+                        buf[p + 14] as int |
+                        buf[p + 15] as int
+                    let name_ascii = name_or < 128
                     var is_names = false
                     var is_index = false
                     var size: int = 0
                     if name_ascii {
-                        size = decimal_slice(buf, p + 48, p + 58) else |e| match e {
-                            Bad(why) => { (mut failure).push(copy why); break },
+                        let sz_or = buf[p + 48] as int |
+                            buf[p + 49] as int |
+                            buf[p + 50] as int |
+                            buf[p + 51] as int |
+                            buf[p + 52] as int |
+                            buf[p + 53] as int |
+                            buf[p + 54] as int |
+                            buf[p + 55] as int |
+                            buf[p + 56] as int |
+                            buf[p + 57] as int
+                        if sz_or < 128 {
+                            var slo = p + 48
+                            let send = p + 58
+                            while slo < send {
+                                let sb = buf[slo] as int
+                                if sb != 32 &&
+                                    sb != 9 &&
+                                    sb != 10 &&
+                                    sb != 11 &&
+                                    sb != 12 &&
+                                    sb != 13 {
+                                    break
+                                }
+                                slo += 1
+                            }
+                            var shi = send
+                            while shi > slo {
+                                let sb = buf[shi - 1] as int
+                                if sb != 32 &&
+                                    sb != 9 &&
+                                    sb != 10 &&
+                                    sb != 11 &&
+                                    sb != 12 &&
+                                    sb != 13 {
+                                    break
+                                }
+                                shi -= 1
+                            }
+                            if slo == shi {
+                                (mut failure).push("empty ar decimal field")
+                                break
+                            }
+                            var sn: int = 0
+                            var sbad = false
+                            for si in slo..shi {
+                                let sb = buf[si]
+                                if sb < 48 as byte || sb > 57 as byte {
+                                    (mut failure).push("invalid ar decimal field")
+                                    sbad = true
+                                    break
+                                }
+                                let sd = sb as int - 48
+                                if sn > (9223372036854775807 - sd) / 10 {
+                                    (mut failure).push("ar decimal overflow")
+                                    sbad = true
+                                    break
+                                }
+                                sn = sn * 10 + sd
+                            }
+                            if sbad { break }
+                            size = sn
+                        } else {
+                            size = decimal_slice(buf, p + 48, p + 58) else |e| match e {
+                                Bad(why) => { (mut failure).push(copy why); break },
+                            }
                         }
                         binary.range(f, at + 60, size) else |e| match e {
                             Bad(why) => { (mut failure).push(copy why); break },

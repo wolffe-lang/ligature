@@ -61,10 +61,13 @@ fn put8(mut bytes: List[byte], at: int, bits: u64) -> () ! {Bad(str)} {
     bytes[(o + 7) as int] = (bits >> 56 & 255) as int as byte
 }
 
+struct FastRun { next_i: int, pre_pos: int }
+
 // Register-friendly hot loop for contiguous relocations targeting one live atom: keeps
 // `data` header/ptr/len in registers and applies R_X86_64_PC32 (2), PLT32 (4), GOTPCREL (9),
-// 64 (1), 32 (10), and 32S (11) with inlined descending stores. Returns the first unhandled
-// index in `[lo, hi)`, or `hi` when every relocation in the run was applied.
+// REX_GOTPCRELX (42), 64 (1), 32 (10), and 32S (11) with inlined stores. Returns the first
+// unhandled index in `[lo, hi)` (or `hi` when every relocation in the run was applied) and
+// the updated `pre_bytes` cursor.
 fn reloc_atom_fast(
     mut data: List[byte],
     relocs: List[layout.Reloc],
@@ -78,17 +81,26 @@ fn reloc_atom_fast(
     winners: List[int],
     got_slot: List[int],
     got_base: u64,
-) -> int {
+    pre_bytes: List[byte],
+    pre_pos: int,
+) -> FastRun {
     let dlen = data.len
-    if dlen < 4 || lo < 0 || hi > relocs.len || atom_off < 0 { return lo }
-    if out_addr >= 9223372036854775808 - atom_off as u64 { return lo }
+    if dlen < 4 || lo < 0 || hi > relocs.len || atom_off < 0 {
+        return FastRun { next_i: lo, pre_pos: pre_pos }
+    }
+    if out_addr >= 9223372036854775808 - atom_off as u64 {
+        return FastRun { next_i: lo, pre_pos: pre_pos }
+    }
     let base_addr = out_addr + atom_off as u64
     let max_flag = if tombstone then 1 as byte else 0 as byte
     let nsyms = if flags.len < addrs.len then flags.len else addrs.len
     let got_ok = got_base != 0 && winners.len >= nsyms
+    var pp = pre_pos
     for ri in lo..hi {
         let rsym = relocs[ri].symbol
-        if rsym < 0 || rsym >= nsyms || flags[rsym] > max_flag { return ri }
+        if rsym < 0 || rsym >= nsyms || flags[rsym] > max_flag {
+            return FastRun { next_i: ri, pre_pos: pp }
+        }
         let rkind = relocs[ri].kind
         let roff = relocs[ri].offset
         let radd = relocs[ri].addend
@@ -100,13 +112,15 @@ fn reloc_atom_fast(
                 base_addr >= 9223372036854775808 - roff as u64 ||
                 radd < -2147483648 ||
                 radd > 2147483647 {
-                return ri
+                return FastRun { next_i: ri, pre_pos: pp }
             }
             let place_i = (base_addr + roff as u64) as int
             let diff = fv as int - place_i
-            if diff < -4294967296 || diff > 4294967296 { return ri }
+            if diff < -4294967296 || diff > 4294967296 {
+                return FastRun { next_i: ri, pre_pos: pp }
+            }
             let v = diff + radd
-            if v < -2147483648 || v > 2147483647 { return ri }
+            if v < -2147483648 || v > 2147483647 { return FastRun { next_i: ri, pre_pos: pp } }
             let bits = (v & 4294967295) as u64
             let o = roff as wrapping[int]
             let _ = data[(o + 3) as int]
@@ -121,19 +135,23 @@ fn reloc_atom_fast(
                 base_addr >= 9223372036854775808 - roff as u64 ||
                 radd < -2147483648 ||
                 radd > 2147483647 {
-                return ri
+                return FastRun { next_i: ri, pre_pos: pp }
             }
             let sym_w = winners[rsym]
             let gidx = sym_w * 2
-            if sym_w < 0 || gidx >= got_slot.len { return ri }
+            if sym_w < 0 || gidx >= got_slot.len { return FastRun { next_i: ri, pre_pos: pp } }
             let goff = got_slot[gidx]
-            if goff < 0 || got_base >= 9223372036854775808 - goff as u64 { return ri }
+            if goff < 0 || got_base >= 9223372036854775808 - goff as u64 {
+                return FastRun { next_i: ri, pre_pos: pp }
+            }
             let target_i = (got_base + goff as u64) as int
             let place_i = (base_addr + roff as u64) as int
             let diff = target_i - place_i
-            if diff < -4294967296 || diff > 4294967296 { return ri }
+            if diff < -4294967296 || diff > 4294967296 {
+                return FastRun { next_i: ri, pre_pos: pp }
+            }
             let v = diff + radd
-            if v < -2147483648 || v > 2147483647 { return ri }
+            if v < -2147483648 || v > 2147483647 { return FastRun { next_i: ri, pre_pos: pp } }
             let bits = (v & 4294967295) as u64
             let o = roff as wrapping[int]
             let _ = data[(o + 3) as int]
@@ -141,13 +159,77 @@ fn reloc_atom_fast(
             data[(o + 1) as int] = (bits >> 8 & 255) as int as byte
             data[(o + 2) as int] = (bits >> 16 & 255) as int as byte
             data[(o + 3) as int] = (bits >> 24 & 255) as int as byte
+        } else if rkind == 42 {
+            let fv = addrs[rsym]
+            if roff < 3 ||
+                roff > data.len - 4 ||
+                pp < 0 ||
+                pp > pre_bytes.len - 3 ||
+                fv >= 9223372036854775808 ||
+                base_addr >= 9223372036854775808 - roff as u64 {
+                return FastRun { next_i: ri, pre_pos: pp }
+            }
+            let rex = pre_bytes[pp] as int
+            let opcode = pre_bytes[pp + 1] as int
+            let modrm = pre_bytes[pp + 2] as int
+            let place_i = (base_addr + roff as u64) as int
+            var relaxed = false
+            if (rex == 72 || rex == 76) && opcode == 139 && modrm & 199 == 5 && radd == -4 {
+                let diff = fv as int - place_i
+                if diff >= -4294967296 && diff <= 4294967296 {
+                    let v = diff - 4
+                    if v >= -2147483648 && v <= 2147483647 {
+                        data[roff - 2] = 141 as byte
+                        let bits = (v & 4294967295) as u64
+                        let o = roff as wrapping[int]
+                        let _ = data[(o + 3) as int]
+                        data[o as int] = (bits & 255) as int as byte
+                        data[(o + 1) as int] = (bits >> 8 & 255) as int as byte
+                        data[(o + 2) as int] = (bits >> 16 & 255) as int as byte
+                        data[(o + 3) as int] = (bits >> 24 & 255) as int as byte
+                        pp += 3
+                        relaxed = true
+                    }
+                }
+            }
+            if !relaxed {
+                if !got_ok || radd < -2147483648 || radd > 2147483647 {
+                    return FastRun { next_i: ri, pre_pos: pp }
+                }
+                let sym_w = winners[rsym]
+                let gidx = sym_w * 2
+                if sym_w < 0 || gidx >= got_slot.len {
+                    return FastRun { next_i: ri, pre_pos: pp }
+                }
+                let goff = got_slot[gidx]
+                if goff < 0 || got_base >= 9223372036854775808 - goff as u64 {
+                    return FastRun { next_i: ri, pre_pos: pp }
+                }
+                let target_i = (got_base + goff as u64) as int
+                let diff = target_i - place_i
+                if diff < -4294967296 || diff > 4294967296 {
+                    return FastRun { next_i: ri, pre_pos: pp }
+                }
+                let v = diff + radd
+                if v < -2147483648 || v > 2147483647 {
+                    return FastRun { next_i: ri, pre_pos: pp }
+                }
+                let bits = (v & 4294967295) as u64
+                let o = roff as wrapping[int]
+                let _ = data[(o + 3) as int]
+                data[o as int] = (bits & 255) as int as byte
+                data[(o + 1) as int] = (bits >> 8 & 255) as int as byte
+                data[(o + 2) as int] = (bits >> 16 & 255) as int as byte
+                data[(o + 3) as int] = (bits >> 24 & 255) as int as byte
+                pp += 3
+            }
         } else if rkind == 1 {
             let fv = addrs[rsym]
-            if roff < 0 { return ri }
-            if roff > data.len - 8 { return ri }
+            if roff < 0 { return FastRun { next_i: ri, pre_pos: pp } }
+            if roff > data.len - 8 { return FastRun { next_i: ri, pre_pos: pp } }
             let add_u = if radd >= 0 then radd as u64 else 18446744073709551615 - (-1 - radd) as u64
             let uval = (fv as wrapping[u64] + add_u as wrapping[u64]) as u64
-            if (radd < 0) != (uval < fv) { return ri }
+            if (radd < 0) != (uval < fv) { return FastRun { next_i: ri, pre_pos: pp } }
             let o = roff as wrapping[int]
             let _ = data[(o + 7) as int]
             data[o as int] = (uval & 255) as int as byte
@@ -160,15 +242,15 @@ fn reloc_atom_fast(
             data[(o + 7) as int] = (uval >> 56 & 255) as int as byte
         } else if rkind == 10 || rkind == 11 {
             let fv = addrs[rsym]
-            if roff < 0 { return ri }
-            if roff > data.len - 4 { return ri }
+            if roff < 0 { return FastRun { next_i: ri, pre_pos: pp } }
+            if roff > data.len - 4 { return FastRun { next_i: ri, pre_pos: pp } }
             let add_u = if radd >= 0 then radd as u64 else 18446744073709551615 - (-1 - radd) as u64
             let uval = (fv as wrapping[u64] + add_u as wrapping[u64]) as u64
-            if (radd < 0) != (uval < fv) { return ri }
+            if (radd < 0) != (uval < fv) { return FastRun { next_i: ri, pre_pos: pp } }
             if rkind == 10 {
-                if uval > 4294967295 { return ri }
+                if uval > 4294967295 { return FastRun { next_i: ri, pre_pos: pp } }
             } else if uval > 2147483647 && uval < 18446744071562067968 {
-                return ri
+                return FastRun { next_i: ri, pre_pos: pp }
             }
             let o = roff as wrapping[int]
             let _ = data[(o + 3) as int]
@@ -177,10 +259,10 @@ fn reloc_atom_fast(
             data[(o + 2) as int] = (uval >> 16 & 255) as int as byte
             data[(o + 3) as int] = (uval >> 24 & 255) as int as byte
         } else {
-            return ri
+            return FastRun { next_i: ri, pre_pos: pp }
         }
     }
-    hi
+    FastRun { next_i: hi, pre_pos: pp }
 }
 
 /// Fast non-provenance relocation of object oi using a precomputed symbol-address cache.
@@ -286,7 +368,7 @@ pub fn object_fast(
                 while re < hi && l.relocs[re].atom == cur_atom { re += 1 }
                 last_run_end = re
             }
-            let next_i = reloc_atom_fast(
+            let fr = reloc_atom_fast(
                 mut l.atoms[cur_atom].data,
                 l.relocs,
                 cur_i,
@@ -299,9 +381,12 @@ pub fn object_fast(
                 s.winners,
                 l.got_slot,
                 got_base,
+                pre_bytes,
+                pre_pos,
             )
-            if next_i >= last_run_end { cur_i = last_run_end; continue }
-            cur_i = next_i
+            pre_pos = fr.pre_pos
+            if fr.next_i >= last_run_end { cur_i = last_run_end; continue }
+            cur_i = fr.next_i
         }
         let one_i = cur_i
         cur_i += 1

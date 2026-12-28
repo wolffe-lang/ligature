@@ -99,6 +99,8 @@ pub struct State {
     winners: List[int],
     aliases_acyclic: bool,
     has_group: List[bool],
+    has_common: bool,
+    has_cold_sec: bool,
     group_obj: List[int],
     group_starts: List[int],
     group_members: List[int],
@@ -137,6 +139,8 @@ pub fn empty() -> State {
         winners: List[int](),
         aliases_acyclic: false,
         has_group: List[bool](),
+        has_common: true,
+        has_cold_sec: true,
         group_obj: List[int](),
         group_starts: [0],
         group_members: List[int](),
@@ -229,6 +233,7 @@ fn define_step(mut s: State, id: int) -> int ! {Bad(str)} {
         s.sym_slot[id] = nameidx.slot_or_insert_hashed(mut s.globals, name, h, -1)
         return -1
     }
+    if section == 65522 { s.has_common = true }
     let gslot = nameidx.slot_or_insert_hashed(mut s.globals, name, h, id)
     s.sym_slot[id] = gslot
     let old = nameidx.value_at(s.globals, gslot)
@@ -762,7 +767,11 @@ fn parse_object_large(
                         }
                         if bad_sh { break }
                         if shared_text.len > 0 {
-                            (mut names).push(shared_text[sec_ni..end])
+                            let sn = shared_text[sec_ni..end]
+                            if sn.len > 11 && sn.starts_with(".wolf.cold.") {
+                                s.has_cold_sec = true
+                            }
+                            (mut names).push(sn)
                         } else {
                             let nlen = end - sec_ni
                             if nc_buf.len == 0 {
@@ -789,7 +798,11 @@ fn parse_object_large(
                         }
                         let nctext = strtabs[strtabs.len - 1]
                         for k in 0..nc_idx.len {
-                            names[nc_idx[k]] = nctext[nc_lo[k]..nc_hi[k]]
+                            let sn = nctext[nc_lo[k]..nc_hi[k]]
+                            if sn.len > 11 && sn.starts_with(".wolf.cold.") {
+                                s.has_cold_sec = true
+                            }
+                            names[nc_idx[k]] = sn
                         }
                     }
                 } else if sh_ascii {
@@ -821,7 +834,11 @@ fn parse_object_large(
                                 0
                             }
                             if bad_sh { break }
-                            (mut names).push(shared_text[ni..end])
+                            let sn = shared_text[ni..end]
+                            if sn.len > 11 && sn.starts_with(".wolf.cold.") {
+                                s.has_cold_sec = true
+                            }
+                            (mut names).push(sn)
                         }
                         (mut discarded).push(sec.flags & 2147483648 != 0)
                     }
@@ -846,6 +863,7 @@ fn parse_object_large(
                             },
                         }
                         if bad_sh { break }
+                        if nm.len > 11 && nm.starts_with(".wolf.cold.") { s.has_cold_sec = true }
                         (mut names).push(copy nm)
                         (mut discarded).push(sec.flags & 2147483648 != 0)
                     }
@@ -1573,9 +1591,15 @@ fn parse_object_entry(
                             let sub = whole[sh_base + ni..end]
                             if use_out_reg {
                                 let one = in out_reg { str_from_utf8(sub) else "" }
+                                if one.len > 11 && one.starts_with(".wolf.cold.") {
+                                    s.has_cold_sec = true
+                                }
                                 (mut names).push(one)
                             } else {
                                 let one = str_from_utf8(sub) else ""
+                                if one.len > 11 && one.starts_with(".wolf.cold.") {
+                                    s.has_cold_sec = true
+                                }
                                 (mut names).push(copy one)
                             }
                         } else {
@@ -1587,6 +1611,9 @@ fn parse_object_entry(
                                 },
                             }
                             if bad_sh { break }
+                            if nm.len > 11 && nm.starts_with(".wolf.cold.") {
+                                s.has_cold_sec = true
+                            }
                             (mut names).push(copy nm)
                         }
                     }
@@ -1624,7 +1651,11 @@ fn parse_object_entry(
                                 bad_sh = true
                                 break
                             }
-                            (mut names).push(shstr_text[ni..end - sh_base])
+                            let sn = shstr_text[ni..end - sh_base]
+                            if sn.len > 11 && sn.starts_with(".wolf.cold.") {
+                                s.has_cold_sec = true
+                            }
+                            (mut names).push(sn)
                         }
                         (mut discarded).push(sec.flags & 2147483648 != 0)
                     }
@@ -1650,6 +1681,7 @@ fn parse_object_entry(
                             },
                         }
                         if bad_sh { break }
+                        if nm.len > 11 && nm.starts_with(".wolf.cold.") { s.has_cold_sec = true }
                         (mut names).push(copy nm)
                         (mut discarded).push(sec.flags & 2147483648 != 0)
                     }
@@ -2504,6 +2536,8 @@ pub fn run_link_in(mut s: State, p: front.Plan, out_reg: region) -> () ! {Bad(st
 }
 
 fn run_inner_in(mut s: State, p: front.Plan, out_reg: region) -> () ! {Bad(str)} {
+    s.has_common = false
+    s.has_cold_sec = false
     in out_reg {
         if p.script.len != 0 {
             let file = opened(mut s, p.script)?
@@ -2773,6 +2807,8 @@ fn run_inner_in(mut s: State, p: front.Plan, out_reg: region) -> () ! {Bad(str)}
 }
 
 fn run_inner(mut s: State, p: front.Plan) -> () ! {Bad(str)} {
+    s.has_common = false
+    s.has_cold_sec = false
     if p.script.len != 0 {
         let file = opened(mut s, p.script)?
         script.validate_input(file)?

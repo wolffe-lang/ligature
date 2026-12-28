@@ -502,7 +502,7 @@ fn sink(hashing: bool, fd: int) -> Sink {
         zeros: zeros,
         staged: staged,
         staged_len: 0,
-        direct_cap: 4096,
+        direct_cap: 114688,
         at: 0,
         seek_needed: false,
         failed: false,
@@ -1164,6 +1164,24 @@ fn file_sections(
 ) -> () ! {Bad(str)} {
     put(mut k, header, false)
     put(mut k, phdrs, false)
+    var ordered = true
+    var prev_off: int = 0
+    for j in 1..l.outputs.len {
+        if l.outputs[j].kind == 8 || l.outputs[j].size == 0 { continue }
+        let fo = l.outputs[j].fileoff
+        if fo < prev_off { ordered = false; break }
+        prev_off = fo
+    }
+    if ordered {
+        for j in 1..l.outputs.len {
+            if l.outputs[j].kind == 8 || l.outputs[j].size == 0 { continue }
+            let fo = l.outputs[j].fileoff
+            if fo < k.at { return Bad("output file write outside reserved span") }
+            zeros(mut k, fo - k.at, false)
+            content(mut k, l, s, cache, tls_end, worker_owned, j, members, m, table)?
+        }
+        return
+    }
     var done = List[bool]()
     for _ in 0..l.outputs.len { (mut done).push(false) }
     loop {
@@ -1382,7 +1400,11 @@ fn link_body(s: resolve.State, p: front.Plan, linker: str, old_path: str) -> boo
     if l.kernel && l.machine != 62 { return Bad("PAX kernel profile requires EM_X86_64") }
     layout.collect(mut l, s, p)?
     layout.load_plan(mut l, s, !recording)?
-    if l.kernel { layout.kernel_place(mut l, s)? } else { layout.place(mut l, s)? }
+    if l.kernel {
+        layout.kernel_place(mut l, s)?
+    } else {
+        layout.place_plan(mut l, s, recording || l.machine == 183)?
+    }
     let stream_deferred = !recording && p.strip == "none" && l.deferred_obj.len > 0
     if stream_deferred {
         let cache = layout.sym_cache(l, s)

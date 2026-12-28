@@ -1906,7 +1906,14 @@ fn rank(o: Output) -> int {
 
 /// Assign merged output sections, reserve GOT and COMMON, then lay out RX/RW segments.
 pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
-    if l.page == 0 {
+    place_plan(mut l, s, true)
+}
+
+/// Assign merged output sections, reserve GOT and COMMON, then lay out RX/RW segments.
+/// When `populate_got_map` is false, GOT offsets are recorded only in flat `l.got_slot`
+/// (avoiding linear-scan `Map[str, int]` writes on non-provenance x86-64 links).
+pub fn place_plan(mut l: Layout, s: resolve.State, populate_got_map: bool) -> () ! {Bad(str)} {
+    if l.page == 0 && s.has_cold_sec {
         for i in 1..l.atoms.len {
             let an = l.atoms[i].name
             if an.len > 11 && an.starts_with(".wolf.cold.") {
@@ -2008,9 +2015,11 @@ pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
     let out_got = output(".got", 1, 3, 8)
     (mut l.outputs).push(take out_got)
     var common_needed = false
-    for i in 0..s.symbols.len {
-        if s.symbols[i].section == 65522 && resolve.global_or(s, s.symbols[i].name, 0) == i {
-            common_needed = true
+    if s.has_common {
+        for i in 0..s.symbols.len {
+            if s.symbols[i].section == 65522 && resolve.global_or(s, s.symbols[i].name, 0) == i {
+                common_needed = true
+            }
         }
     }
     if common_needed {
@@ -2021,25 +2030,30 @@ pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
             (mut l.outputs).push(take out_bss)
         }
     }
-    // Sort output indices by rank without copying Output structs during swaps.
+    // Stable O(N) counting sort of output indices by rank (15 discrete rank buckets).
     let nout = l.outputs.len
-    var ranks = List[int]()
-    var order = List[int]()
-    (mut ranks).reserve(nout)
-    (mut order).reserve(nout)
-    for j in 0..nout {
-        (mut ranks).push(rank(l.outputs[j]))
-        (mut order).push(j)
+    var buckets = List[int]()
+    (mut buckets).reserve(nout)
+    var counts = filled(15, 0)
+    (mut buckets).push(0)
+    for j in 1..nout {
+        let r = rank(l.outputs[j])
+        let b = if r <= 13 then r else 14
+        (mut buckets).push(b)
+        counts[b] += 1
     }
-    for i in 2..nout {
-        let key_idx = order[i]
-        let key_rank = ranks[key_idx]
-        var j = i
-        while j > 1 && key_rank < ranks[order[j - 1]] {
-            order[j] = order[j - 1]
-            j -= 1
-        }
-        order[j] = key_idx
+    var starts = filled(15, 0)
+    var acc: int = 1
+    for b in 0..15 {
+        starts[b] = acc
+        acc += counts[b]
+    }
+    var order = filled(nout, 0)
+    for j in 1..nout {
+        let b = buckets[j]
+        let pos = starts[b]
+        order[pos] = j
+        starts[b] = pos + 1
     }
     if l.hot || l.page != 0 {
         var rest = List[int]()
@@ -2177,7 +2191,7 @@ pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
         if got_slot[gidx] < 0 {
             let off = l.got_symbols.len * 8
             got_slot[gidx] = off
-            l.got["{id}:{tls}"] = off
+            if populate_got_map { l.got["{id}:{tls}"] = off }
             (mut l.got_symbols).push(id)
             (mut l.got_tls).push(tls)
         }
