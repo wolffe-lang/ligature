@@ -518,6 +518,79 @@ fn blit_bytes_at(mut dst: List[byte], dst_base: int, src: List[byte], src_base: 
     var dp = dst_base
     var sp = src_base
     let dst_end = dst_base + n
+    let dst_end32 = dst_end - 32
+    while dp <= dst_end32 {
+        if dp < 0 { return }
+        if dp > dst.len - 32 { return }
+        if sp < 0 { return }
+        if sp > src.len - 32 { return }
+        let a0 = src[sp] as int as u64 |
+            src[sp + 1] as int as u64 << 8 |
+            src[sp + 2] as int as u64 << 16 |
+            src[sp + 3] as int as u64 << 24
+        let a1 = src[sp + 4] as int as u64 |
+            src[sp + 5] as int as u64 << 8 |
+            src[sp + 6] as int as u64 << 16 |
+            src[sp + 7] as int as u64 << 24
+        let b0 = src[sp + 8] as int as u64 |
+            src[sp + 9] as int as u64 << 8 |
+            src[sp + 10] as int as u64 << 16 |
+            src[sp + 11] as int as u64 << 24
+        let b1 = src[sp + 12] as int as u64 |
+            src[sp + 13] as int as u64 << 8 |
+            src[sp + 14] as int as u64 << 16 |
+            src[sp + 15] as int as u64 << 24
+        let c0 = src[sp + 16] as int as u64 |
+            src[sp + 17] as int as u64 << 8 |
+            src[sp + 18] as int as u64 << 16 |
+            src[sp + 19] as int as u64 << 24
+        let c1 = src[sp + 20] as int as u64 |
+            src[sp + 21] as int as u64 << 8 |
+            src[sp + 22] as int as u64 << 16 |
+            src[sp + 23] as int as u64 << 24
+        let d0 = src[sp + 24] as int as u64 |
+            src[sp + 25] as int as u64 << 8 |
+            src[sp + 26] as int as u64 << 16 |
+            src[sp + 27] as int as u64 << 24
+        let d1 = src[sp + 28] as int as u64 |
+            src[sp + 29] as int as u64 << 8 |
+            src[sp + 30] as int as u64 << 16 |
+            src[sp + 31] as int as u64 << 24
+        dst[dp] = (a0 & 255) as int as byte
+        dst[dp + 1] = (a0 >> 8 & 255) as int as byte
+        dst[dp + 2] = (a0 >> 16 & 255) as int as byte
+        dst[dp + 3] = (a0 >> 24 & 255) as int as byte
+        dst[dp + 4] = (a1 & 255) as int as byte
+        dst[dp + 5] = (a1 >> 8 & 255) as int as byte
+        dst[dp + 6] = (a1 >> 16 & 255) as int as byte
+        dst[dp + 7] = (a1 >> 24 & 255) as int as byte
+        dst[dp + 8] = (b0 & 255) as int as byte
+        dst[dp + 9] = (b0 >> 8 & 255) as int as byte
+        dst[dp + 10] = (b0 >> 16 & 255) as int as byte
+        dst[dp + 11] = (b0 >> 24 & 255) as int as byte
+        dst[dp + 12] = (b1 & 255) as int as byte
+        dst[dp + 13] = (b1 >> 8 & 255) as int as byte
+        dst[dp + 14] = (b1 >> 16 & 255) as int as byte
+        dst[dp + 15] = (b1 >> 24 & 255) as int as byte
+        dst[dp + 16] = (c0 & 255) as int as byte
+        dst[dp + 17] = (c0 >> 8 & 255) as int as byte
+        dst[dp + 18] = (c0 >> 16 & 255) as int as byte
+        dst[dp + 19] = (c0 >> 24 & 255) as int as byte
+        dst[dp + 20] = (c1 & 255) as int as byte
+        dst[dp + 21] = (c1 >> 8 & 255) as int as byte
+        dst[dp + 22] = (c1 >> 16 & 255) as int as byte
+        dst[dp + 23] = (c1 >> 24 & 255) as int as byte
+        dst[dp + 24] = (d0 & 255) as int as byte
+        dst[dp + 25] = (d0 >> 8 & 255) as int as byte
+        dst[dp + 26] = (d0 >> 16 & 255) as int as byte
+        dst[dp + 27] = (d0 >> 24 & 255) as int as byte
+        dst[dp + 28] = (d1 & 255) as int as byte
+        dst[dp + 29] = (d1 >> 8 & 255) as int as byte
+        dst[dp + 30] = (d1 >> 16 & 255) as int as byte
+        dst[dp + 31] = (d1 >> 24 & 255) as int as byte
+        dp += 32
+        sp += 32
+    }
     let dst_end8 = dst_end - 8
     while dp <= dst_end8 {
         if dp < 0 { return }
@@ -888,7 +961,7 @@ fn content(
     s: resolve.State,
     cache: layout.SymCache,
     tls_end: int,
-    worker_owned: List[bool],
+    worker_owned: List[byte],
     j: int,
     members: List[List[int]],
     m: Manifest,
@@ -912,7 +985,7 @@ fn content(
             zeros(mut k, at - k.at, false)
             if l.atoms[ai].data.len != 0 {
                 put(mut k, l.atoms[ai].data, false)
-            } else if has_worker && worker_owned[ai] {
+            } else if has_worker && worker_owned[ai] != 0 as byte {
                 skip_written(mut k, l.atoms[ai].size)?
             } else if has_def && l.deferred_sec_of[ai] >= 0 {
                 stream_deferred_atom(mut k, l, s, cache, ai, l.deferred_sec_of[ai], tls_end)?
@@ -1082,7 +1155,7 @@ fn file_sections(
     s: resolve.State,
     cache: layout.SymCache,
     tls_end: int,
-    worker_owned: List[bool],
+    worker_owned: List[byte],
     header: List[byte],
     phdrs: List[byte],
     members: List[List[int]],
@@ -1115,7 +1188,7 @@ fn file(
     s: resolve.State,
     cache: layout.SymCache,
     tls_end: int,
-    worker_owned: List[bool],
+    worker_owned: List[byte],
     header: List[byte],
     phdrs: List[byte],
     shdrs: List[byte],
@@ -1142,7 +1215,7 @@ fn write_streamed_main(
     entry: u64,
     pre_cursor: int,
     tls_end: int,
-    worker_owned: List[bool],
+    worker_owned: List[byte],
     members: List[List[int]],
     table: provenance.Patches,
 ) -> int ! {Bad(str)} {
@@ -1326,7 +1399,6 @@ fn link_body(s: resolve.State, p: front.Plan, linker: str, old_path: str) -> boo
             l.outputs[j].fileoff = pre_cursor
             pre_cursor += l.outputs[j].size
         }
-        let members = provenance.members_by_offset(l)
         let tls_end = layout.align(l.tls_size, l.tls_align)
         var total_def_work: int = 0
         for k in 0..l.deferred_obj.len {
@@ -1339,9 +1411,10 @@ fn link_body(s: resolve.State, p: front.Plan, linker: str, old_path: str) -> boo
         // Write to a sibling temp path so any relocation error never touches an existing output
         // sentinel, then rename atomically once both halves succeed. When `cache_all_ok`, launch
         // the deferred debug worker immediately using extracted atom metadata (no `l` capture) so
-        // non-debug relocation, GOT fill, and symbol-table construction overlap with the worker.
+        // non-debug relocation, GOT fill, `members_by_offset`, and symbol-table construction
+        // overlap with the worker.
         let tmp_path = "{p.output}.ligature.tmp"
-        var worker_owned = List[bool]()
+        var worker_owned = List[byte]()
         var w_objs = List[int]()
         var w_secs = List[int]()
         var w_sizes = List[int]()
@@ -1356,39 +1429,75 @@ fn link_body(s: resolve.State, p: front.Plan, linker: str, old_path: str) -> boo
             if fd >= 0 {
                 fd2 = fs_open_mode(tmp_path, 3) else |_| -1
                 if fd2 >= 0 {
-                    (mut worker_owned).reserve(l.atoms.len)
-                    for _ in 0..l.atoms.len { (mut worker_owned).push(false) }
-                    let w_pct = if l.data_file_end > 1048576 then 78 else 77
+                    // Bucket only live deferred atoms by non-alloc output section (skipping the
+                    // full ~15k-atom `members_by_offset` pass until `main` runs inside `scope par`).
+                    let nout = l.outputs.len
+                    var def_buckets = List[List[int]]()
+                    (mut def_buckets).reserve(nout)
+                    for _ in 0..nout {
+                        let empty_b = List[int]()
+                        (mut def_buckets).push(take empty_b)
+                    }
+                    for k in 0..l.deferred_atom.len {
+                        let ai = l.deferred_atom[k]
+                        if l.deferred_sec_of[ai] < 0 ||
+                            !l.atoms[ai].live ||
+                            l.atoms[ai].kind == 8 ||
+                            l.atoms[ai].size == 0 ||
+                            l.atoms[ai].data.len != 0 {
+                            continue
+                        }
+                        let out_j = l.atoms[ai].output
+                        if out_j > 0 && out_j < nout && l.outputs[out_j].flags & 2 == 0 {
+                            (mut def_buckets[out_j]).push(ai)
+                        }
+                    }
+                    let n_def = l.deferred_atom.len
+                    worker_owned = zero_list(l.atoms.len)
+                    (mut w_objs).reserve(n_def)
+                    (mut w_secs).reserve(n_def)
+                    (mut w_sizes).reserve(n_def)
+                    (mut w_atom_offs).reserve(n_def)
+                    (mut w_names).reserve(n_def)
+                    (mut w_relas).reserve(n_def)
+                    (mut w_offs).reserve(n_def)
+                    let w_pct = if l.data_file_end > 1048576 then 79 else 78
                     let target_w = total_def_work * w_pct / 100
                     var cur_w: int = 0
-                    var sec_done = List[bool]()
-                    for _ in 0..l.outputs.len { (mut sec_done).push(false) }
-                    loop {
+                    for j in 1..nout {
                         if cur_w >= target_w { break }
-                        var next: int = 0
-                        for j in 1..l.outputs.len {
-                            if l.outputs[j].kind == 8 || l.outputs[j].size == 0 || sec_done[j] {
-                                continue
-                            }
-                            if next == 0 || l.outputs[j].fileoff < l.outputs[next].fileoff {
-                                next = j
+                        if l.outputs[j].flags & 2 != 0 ||
+                            l.outputs[j].kind == 8 ||
+                            l.outputs[j].size == 0 ||
+                            def_buckets[j].len == 0 {
+                            continue
+                        }
+                        var sorted = true
+                        for bi in 1..def_buckets[j].len {
+                            if l.atoms[def_buckets[j][bi]].offset <
+                                l.atoms[def_buckets[j][bi - 1]].offset {
+                                sorted = false
+                                break
                             }
                         }
-                        if next == 0 { break }
-                        sec_done[next] = true
-                        if l.outputs[next].flags & 2 != 0 { continue }
-                        let base_off = l.outputs[next].fileoff
-                        for ai in members[next] {
-                            if cur_w >= target_w { break }
-                            if l.atoms[ai].kind == 8 ||
-                                l.atoms[ai].size == 0 ||
-                                l.deferred_sec_of[ai] < 0 ||
-                                l.atoms[ai].data.len != 0 {
-                                continue
+                        if !sorted {
+                            for bi in 1..def_buckets[j].len {
+                                let key_a = def_buckets[j][bi]
+                                let key_off = l.atoms[key_a].offset
+                                var bj = bi - 1
+                                while bj >= 0 && l.atoms[def_buckets[j][bj]].offset > key_off {
+                                    def_buckets[j][bj + 1] = def_buckets[j][bj]
+                                    bj -= 1
+                                }
+                                def_buckets[j][bj + 1] = key_a
                             }
+                        }
+                        let base_off = l.outputs[j].fileoff
+                        for ai in def_buckets[j] {
+                            if cur_w >= target_w { break }
                             let rsec = l.deferred_sec_of[ai]
                             let oi = l.atoms[ai].object
-                            worker_owned[ai] = true
+                            worker_owned[ai] = 1 as byte
                             (mut w_objs).push(oi)
                             (mut w_secs).push(l.atoms[ai].index)
                             (mut w_sizes).push(l.atoms[ai].size)
@@ -1482,6 +1591,7 @@ fn link_body(s: resolve.State, p: front.Plan, linker: str, old_path: str) -> boo
                         }
                     }
                     if main_err.len != 0 { break }
+                    let members = provenance.members_by_offset(l)
                     var written = sink(false, fd)
                     written.direct_cap = 114688
                     total = write_streamed_main(
@@ -1550,7 +1660,8 @@ fn link_body(s: resolve.State, p: front.Plan, linker: str, old_path: str) -> boo
             }
             fd = fs_create(tmp_path) else |_| { return Bad("cannot write {p.output}") }
             var written = sink(false, fd)
-            let no_worker = List[bool]()
+            let no_worker = List[byte]()
+            let members = provenance.members_by_offset(l)
             total = write_streamed_main(
                 mut written,
                 l,
@@ -1788,7 +1899,7 @@ fn link_body(s: resolve.State, p: front.Plan, linker: str, old_path: str) -> boo
     // digests go into the note and the same walk writes the file. Without provenance there is
     // no note and no seal, and the walk only writes.
     let tls_end = layout.align(l.tls_size, l.tls_align)
-    let no_worker = List[bool]()
+    let no_worker = List[byte]()
     if recording {
         var hashed = sink(true, -1)
         file(

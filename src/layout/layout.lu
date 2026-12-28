@@ -1939,7 +1939,7 @@ pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
     if l.page == 0 {
         for i in 1..l.atoms.len {
             let an = l.atoms[i].name
-            if an.len > 11 && an.bytes()[1] == 119 as byte && an.starts_with(".wolf.cold.") {
+            if an.len > 11 && an.starts_with(".wolf.cold.") {
                 return Bad("{an}: a cold section needs wolf's cold placement script (-T cold.ld)")
             }
         }
@@ -1953,6 +1953,10 @@ pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
     var idx_data: int = -1
     var idx_bss: int = -1
     var idx_eh: int = -1
+    var last_raw = ""
+    var last_flags: u64 = 0
+    var last_kind: int = -1
+    var last_idx: int = -1
     for i in 1..l.atoms.len {
         if !l.atoms[i].live { continue }
         let raw_name = l.atoms[i].name
@@ -1983,6 +1987,10 @@ pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
             l.atoms[i].output = idx_bss
             continue
         }
+        if last_idx > 0 && kind == last_kind && flags == last_flags && raw_name == last_raw {
+            l.atoms[i].output = last_idx
+            continue
+        }
         let name = merged_in(l, raw_name)
         let h = nameidx.hash_key(name)
         var idx = find_output(l, disc_by_name, disc_next, name, h, flags, kind)
@@ -2007,6 +2015,10 @@ pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
         } else if kind == 8 && flags == 3 && name == ".bss" {
             idx_bss = idx
         }
+        last_raw = raw_name
+        last_flags = flags
+        last_kind = kind
+        last_idx = idx
         l.atoms[i].output = idx
     }
     // The linker's own string opens .comment, as other linkers' do; input .comment sections

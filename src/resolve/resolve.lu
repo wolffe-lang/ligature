@@ -602,6 +602,8 @@ fn parse_object_large(
         size: 0,
     }
     var parse_fail = List[str]()
+    var saved_tail_off: int = 0
+    var saved_tail = List[byte]()
     region shstr_r {
         for _ in 0..1 {
             var tail_buf = List[byte]()
@@ -1175,6 +1177,41 @@ fn parse_object_large(
                 }
                 if parse_fail.len > 0 { break }
             }
+            if parse_fail.len == 0 && s.cache_small_raw && use_meta_buf && meta_hi > meta_lo {
+                var rt_lo = meta_hi
+                var rt_hi = meta_lo
+                for si in 1..nsec {
+                    if sections[si].kind != 4 || sections[si].size == 0 || discarded[si] {
+                        continue
+                    }
+                    let ti = sections[si].info
+                    if ti <= 0 || ti >= nsec || discarded[ti] { continue }
+                    let tk = sections[ti].kind
+                    if tk == 2 || tk == 3 || tk == 4 || tk == 17 { continue }
+                    let tnm = names[ti]
+                    if tnm == ".note.GNU-stack" { continue }
+                    if (s.strip_debug || sections[ti].flags & 2 == 0) &&
+                        (tnm.starts_with(".debug_") || tnm.starts_with(".zdebug_")) {
+                        continue
+                    }
+                    let off = sections[si].off
+                    let end = off + sections[si].size
+                    if off >= meta_lo && end <= meta_hi {
+                        if off < rt_lo { rt_lo = off }
+                        if end > rt_hi { rt_hi = end }
+                    }
+                }
+                if rt_hi > rt_lo && rt_hi - rt_lo <= 40960 {
+                    let r0 = rt_lo - meta_lo
+                    let r1 = rt_hi - meta_lo
+                    saved_tail_off = rt_lo
+                    if use_out_reg {
+                        saved_tail = in out_reg { meta_buf[r0..r1] }
+                    } else {
+                        saved_tail = copy meta_buf[r0..r1]
+                    }
+                }
+            }
         }
     }
     if parse_fail.len > 0 { return Bad(parse_fail[0]) }
@@ -1277,10 +1314,9 @@ fn parse_object_large(
     (mut s.objects).push(take obj_val)
     if s.cache_small_raw {
         let eraw = List[byte]()
-        let etail = List[byte]()
         (mut s.object_raw).push(take eraw)
-        (mut s.object_tail_off).push(0)
-        (mut s.object_tail).push(take etail)
+        (mut s.object_tail_off).push(saved_tail_off)
+        (mut s.object_tail).push(take saved_tail)
     }
     for _ in first..s.symbols.len { (mut s.sym_slot).push(-1) }
     first
