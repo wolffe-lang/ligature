@@ -967,14 +967,24 @@ fn assign_indexed(mut l: Layout, i: int, name: str, by_name: nameidx.Names, next
 }
 
 /// Read the bytes of every live input section, coalescing nearby sections per object into
-/// bounded positional reads, after collect has decided liveness.
-pub fn load(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
+/// bounded positional reads, after collect has decided liveness. When `skip_unreloc_nonalloc`
+/// is true, large unrelocated non-allocated sections are left unloaded for direct file-to-file
+/// streaming during output emission.
+pub fn load_plan(mut l: Layout, s: resolve.State, skip_unreloc_nonalloc: bool) -> () ! {Bad(str)} {
+    let has_reloc_info = l.has_reloc.len == l.atoms.len
     if l.object_atoms.len <= 1 {
         for i in 1..l.atoms.len {
             if !l.atoms[i].live ||
                 l.atoms[i].kind == 8 ||
                 l.atoms[i].size == 0 ||
                 l.atoms[i].name == ".eh_frame" {
+                continue
+            }
+            if skip_unreloc_nonalloc &&
+                has_reloc_info &&
+                l.atoms[i].flags & 2 == 0 &&
+                l.atoms[i].size >= 4096 &&
+                !l.has_reloc[i] {
                 continue
             }
             let o = l.atoms[i].object
@@ -992,6 +1002,13 @@ pub fn load(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
                 l.atoms[a].kind == 8 ||
                 l.atoms[a].size == 0 ||
                 l.atoms[a].name == ".eh_frame" {
+                continue
+            }
+            if skip_unreloc_nonalloc &&
+                has_reloc_info &&
+                l.atoms[a].flags & 2 == 0 &&
+                l.atoms[a].size >= 4096 &&
+                !l.has_reloc[a] {
                 continue
             }
             (mut todo).push(a)
@@ -1049,6 +1066,11 @@ pub fn load(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
             p = q
         }
     }
+}
+
+/// Read the bytes of every live input section, after collect has decided liveness.
+pub fn load(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
+    load_plan(mut l, s, false)
 }
 
 fn rank(o: Output) -> int {

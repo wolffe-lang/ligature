@@ -16,8 +16,23 @@ fn append(mut dst: List[byte], bytes: List[byte]) {
 
 fn cstring(mut strings: List[byte], name: str) -> int {
     let offset = strings.len
-    // Resolver keys are byte-preserving Latin-1; emit the original bytes.
-    for c in name.chars() { (mut strings).push(c as int as byte) }
+    // Resolver keys are byte-preserving Latin-1; decode UTF-8 in one zero-allocation pass.
+    var hi: int = 0
+    for b in name.bytes() {
+        let v = b as int
+        if v < 128 {
+            (mut strings).push(b)
+        } else if v >= 224 {
+            while strings.len > offset { let _ = (mut strings).pop() }
+            for c in name.chars() { (mut strings).push(c as int as byte) }
+            break
+        } else if hi == 0 {
+            hi = v & 3
+        } else {
+            (mut strings).push((hi << 6 | v & 63) as byte)
+            hi = 0
+        }
+    }
     (mut strings).push(0 as byte)
     offset
 }
@@ -40,22 +55,36 @@ fn symbol(
     value: u64,
     size: u64,
 ) -> () ! {Bad(str)} {
-    let ni = cstring(mut strings, name)
+    let ni = cstring(mut strings, name) as u64
+    let info = binding << 4 | kind
+    if ni > 4294967295 ||
+        info < 0 ||
+        info > 255 ||
+        other < 0 ||
+        other > 255 ||
+        section < 0 ||
+        section > 65535 {
+        return Bad("integer does not fit field")
+    }
     // An Elf64_Sym, the fields in order (binary.encode's checks, without its lists).
-    field(mut table, ni as u64, 4)?
-    field(mut table, (binding << 4 | kind) as u64, 1)?
-    field(mut table, other as u64, 1)?
-    field(mut table, section as u64, 2)?
-    field(mut table, value, 8)?
-    field(mut table, size, 8)?
+    (mut table).push((ni & 255) as int as byte)
+    (mut table).push((ni >> 8 & 255) as int as byte)
+    (mut table).push((ni >> 16 & 255) as int as byte)
+    (mut table).push((ni >> 24 & 255) as int as byte)
+    (mut table).push(info as byte)
+    (mut table).push(other as byte)
+    (mut table).push((section & 255) as byte)
+    (mut table).push((section >> 8 & 255) as byte)
+    var v = value
+    for _ in 0..8 { (mut table).push((v & 255) as int as byte); v = v >> 8 }
+    var sz = size
+    for _ in 0..8 { (mut table).push((sz & 255) as int as byte); sz = sz >> 8 }
 }
 
-fn section_of(l: layout.Layout, s: resolve.State, id: int) -> int {
-    let sym = copy s.symbols[id]
-    if sym.section == 65521 { return 65521 }
-    if sym.section == 65522 {
-        for j in 1..l.outputs.len { if l.outputs[j].name == ".bss" { return j } }
-    }
+fn section_of(l: layout.Layout, s: resolve.State, id: int, bss_out: int) -> int {
+    let sec = s.symbols[id].section
+    if sec == 65521 { return 65521 }
+    if sec == 65522 && bss_out > 0 { return bss_out }
     let a = layout.atom_for(l, s, id)
     if a == 0 || !l.atoms[a].live { return 0 }
     l.atoms[a].output
@@ -64,12 +93,24 @@ fn section_of(l: layout.Layout, s: resolve.State, id: int) -> int {
 // Output symbol index by input symbol id (-1: none), and which ids a live relocation needs.
 // `witnesses`: the retained relocations' targets that are not definitions get local symbols;
 // without retained relocations (no provenance recorded) nothing names them.
-fn symbols(mut l: layout.Layout, s: resolve.State, witnesses: bool) -> List[int] ! {Bad(str)} {
+fn symbols(
+    mut l: layout.Layout,
+    s: resolve.State,
+    witnesses: bool,
+    cache: layout.SymCache,
+) -> List[int] ! {Bad(str)} {
+    let nsyms = s.symbols.len
+    let has_cache = cache.addrs.len == nsyms
+    let use_winners = s.alias_names.len == 0 && s.winners.len == nsyms
+    var bss_out: int = 0
+    for j in 1..l.outputs.len {
+        if l.outputs[j].name == ".bss" { bss_out = j; break }
+    }
     var indices = List[int]()
     var needed = List[bool]()
-    (mut indices).reserve(s.symbols.len)
-    (mut needed).reserve(s.symbols.len)
-    for _ in 0..s.symbols.len {
+    (mut indices).reserve(nsyms)
+    (mut needed).reserve(nsyms)
+    for _ in 0..nsyms {
         (mut indices).push(-1)
         (mut needed).push(false)
     }
@@ -78,65 +119,144 @@ fn symbols(mut l: layout.Layout, s: resolve.State, witnesses: bool) -> List[int]
             if l.atoms[r.atom].live { needed[layout.target(s, r.symbol)?] = true }
         }
     }
-    var table = binary.encode([0, 0, 0, 0, 0, 0], [4, 1, 1, 2, 8, 8])?
-    var strings: List[byte] = [0 as byte]
-    var count: int = 1
-    var first_global: int = 0
-    for pass in 0..2 {
-        if pass == 1 {
-            // Preserve undefined, synthetic and discarded targets too. They are local
-            // witnesses, not new public definitions; dead targets carry a zero value.
-            for id in 0..s.symbols.len {
-                if !needed[id] { continue }
-                let sym = copy s.symbols[id]
-                if sym.index != 0 && sym.section != 0 && section_of(l, s, id) != 0 { continue }
-                let value = layout.address(l, s, id, true)?
-                symbol(
-                    mut table,
-                    mut strings,
-                    sym.name,
-                    0,
-                    sym.kind,
-                    sym.other,
-                    if value == 0 then 0 else 65521,
-                    value,
-                    sym.size,
-                )?
-                indices[id] = count
-                count += 1
+    var local_ids = List[int]()
+    var local_secs = List[int]()
+    var global_ids = List[int]()
+    var global_secs = List[int]()
+    var str_est: int = 1
+    for id in 0..nsyms {
+        let sec_idx = s.symbols[id].section
+        if s.symbols[id].index == 0 || sec_idx == 0 { continue }
+        let bind = s.symbols[id].binding
+        if bind != 0 {
+            if use_winners {
+                if s.symbols[id].name.len == 0 || s.winners[id] != id { continue }
+            } else if resolve.global(s, s.symbols[id].name) != id {
+                continue
             }
-            first_global = count
         }
-        for id in 0..s.symbols.len {
-            let sym = copy s.symbols[id]
-            if sym.index == 0 || sym.section == 0 { continue }
-            if sym.binding != 0 && resolve.global(s, sym.name) != id { continue }
-            let section = section_of(l, s, id)
-            if section == 0 { continue }
-            let local = sym.binding == 0 || sym.other & 3 == 2 || sym.other & 3 == 1
-            if local != (pass == 0) { continue }
-            let value = layout.address(l, s, id, false)?
-            symbol(
-                mut table,
-                mut strings,
-                sym.name,
-                if local then 0 else sym.binding,
-                sym.kind,
-                sym.other,
-                section,
-                value,
-                sym.size,
-            )?
-            indices[id] = count
-            count += 1
+        let section = section_of(l, s, id, bss_out)
+        if section == 0 { continue }
+        let other = s.symbols[id].other
+        let local = bind == 0 || other & 3 == 2 || other & 3 == 1
+        if local {
+            (mut local_ids).push(id)
+            (mut local_secs).push(section)
+        } else {
+            (mut global_ids).push(id)
+            (mut global_secs).push(section)
         }
+        str_est += s.symbols[id].name.len + 1
+    }
+    var witness_ids = List[int]()
+    if witnesses {
+        for id in 0..nsyms {
+            if !needed[id] { continue }
+            if s.symbols[id].index != 0 &&
+                s.symbols[id].section != 0 &&
+                section_of(l, s, id, bss_out) != 0 {
+                continue
+            }
+            (mut witness_ids).push(id)
+            str_est += s.symbols[id].name.len + 1
+        }
+    }
+    for name in s.alias_names { str_est += name.len + 1 }
+    let extra_kernel = if l.kernel then layout.kernel_symbols().len else 0
+    let total_syms = 1 +
+        local_ids.len +
+        witness_ids.len +
+        global_ids.len +
+        s.alias_names.len +
+        extra_kernel
+    var table = List[byte]()
+    (mut table).reserve(total_syms * 24)
+    for _ in 0..24 { (mut table).push(0 as byte) }
+    var strings = List[byte]()
+    (mut strings).reserve(str_est)
+    (mut strings).push(0 as byte)
+    var count: int = 1
+    for k in 0..local_ids.len {
+        let id = local_ids[k]
+        let value = if has_cache && cache.flags[id] == 0 as byte {
+            cache.addrs[id]
+        } else {
+            layout.address(l, s, id, false)?
+        }
+        symbol(
+            mut table,
+            mut strings,
+            s.symbols[id].name,
+            0,
+            s.symbols[id].kind,
+            s.symbols[id].other,
+            local_secs[k],
+            value,
+            s.symbols[id].size,
+        )?
+        indices[id] = count
+        count += 1
+    }
+    // Preserve undefined, synthetic and discarded targets too. They are local
+    // witnesses, not new public definitions; dead targets carry a zero value.
+    for id in witness_ids {
+        let value = if has_cache && cache.flags[id] <= 1 as byte {
+            cache.addrs[id]
+        } else {
+            layout.address(l, s, id, true)?
+        }
+        symbol(
+            mut table,
+            mut strings,
+            s.symbols[id].name,
+            0,
+            s.symbols[id].kind,
+            s.symbols[id].other,
+            if value == 0 then 0 else 65521,
+            value,
+            s.symbols[id].size,
+        )?
+        indices[id] = count
+        count += 1
+    }
+    let first_global = count
+    for k in 0..global_ids.len {
+        let id = global_ids[k]
+        let value = if has_cache && cache.flags[id] == 0 as byte {
+            cache.addrs[id]
+        } else {
+            layout.address(l, s, id, false)?
+        }
+        symbol(
+            mut table,
+            mut strings,
+            s.symbols[id].name,
+            s.symbols[id].binding,
+            s.symbols[id].kind,
+            s.symbols[id].other,
+            global_secs[k],
+            value,
+            s.symbols[id].size,
+        )?
+        indices[id] = count
+        count += 1
     }
     for name in s.alias_names {
         let target_name = s.aliases[name] else { return Bad("missing alias") }
         let id = resolve.global(s, target_name)
         if id < 0 { return Bad("undefined alias target {target_name}") }
         let v = layout.address(l, s, id, false)?
-        symbol(mut table, mut strings, name, 1, s.symbols[id].kind, 0, section_of(l, s, id), v, 0)?
+        symbol(
+            mut table,
+            mut strings,
+            name,
+            1,
+            s.symbols[id].kind,
+            0,
+            section_of(l, s, id, bss_out),
+            v,
+            0,
+        )?
         count += 1
     }
     if l.kernel {
@@ -271,7 +391,7 @@ fn sink(hashing: bool, fd: int) -> Sink {
     (mut zeros).reserve(4096)
     for _ in 0..4096 { (mut zeros).push(0 as byte) }
     var staged = List[byte]()
-    (mut staged).reserve(65536)
+    (mut staged).reserve(114688)
     Sink {
         hashing: hashing,
         fd: fd,
@@ -290,11 +410,6 @@ fn flush(mut k: Sink) {
     (mut k.staged).reset()
 }
 
-fn stage(mut k: Sink, b: byte) {
-    (mut k.staged).push(b)
-    if k.staged.len == 65536 { flush(mut k) }
-}
-
 // All of data, next in the file.
 fn put(mut k: Sink, data: List[byte], manifest: bool) {
     if k.hashing {
@@ -306,7 +421,8 @@ fn put(mut k: Sink, data: List[byte], manifest: bool) {
             flush(mut k)
             fs_write_chunk(k.fd, data) else |_| { k.failed = true }
         } else {
-            for b in data { stage(mut k, b) }
+            if k.staged.len + data.len > 114688 { flush(mut k) }
+            for b in data { (mut k.staged).push(b) }
         }
     }
     k.at += data.len
@@ -314,17 +430,66 @@ fn put(mut k: Sink, data: List[byte], manifest: bool) {
 
 // n zero bytes, next in the file.
 fn zeros(mut k: Sink, n: int, manifest: bool) {
+    if n <= 0 { return }
+    if !k.hashing {
+        if k.fd >= 0 {
+            var left = n
+            if left >= 4096 {
+                flush(mut k)
+                while left >= 4096 {
+                    fs_write_chunk(k.fd, k.zeros) else |_| { k.failed = true }
+                    left -= 4096
+                }
+            }
+            if left > 0 {
+                if k.staged.len + left > 114688 { flush(mut k) }
+                for _ in 0..left { (mut k.staged).push(0 as byte) }
+            }
+        }
+        k.at += n
+        return
+    }
     var left = n
     while left > 0 {
         let step = if left > 4096 then 4096 else left
-        if k.hashing {
-            sha256.absorb(mut k.whole, k.zeros, 0, step)
-            if manifest { sha256.absorb(mut k.content, k.zeros, 0, step) }
+        sha256.absorb(mut k.whole, k.zeros, 0, step)
+        if manifest { sha256.absorb(mut k.content, k.zeros, 0, step) }
+        if k.fd >= 0 {
+            if step == 4096 {
+                flush(mut k)
+                fs_write_chunk(k.fd, k.zeros) else |_| { k.failed = true }
+            } else {
+                if k.staged.len + step > 114688 { flush(mut k) }
+                for _ in 0..step { (mut k.staged).push(0 as byte) }
+            }
         }
-        if k.fd >= 0 { for _ in 0..step { stage(mut k, 0 as byte) } }
         left -= step
     }
     k.at += n
+}
+
+// Stream `size` bytes directly from an input file descriptor into the output file descriptor.
+fn copy_from(mut k: Sink, src_fd: int, src_off: int, size: int) -> () ! {Bad(str)} {
+    if k.fd >= 0 {
+        flush(mut k)
+        let _pos = fs_seek(src_fd, src_off, 0) else |_| {
+            k.failed = true
+            return Bad("cannot seek input for section copy")
+        }
+        var left = size
+        while left > 0 {
+            let moved = fs_copy_chunk(src_fd, k.fd, left) else |_| {
+                k.failed = true
+                return Bad("cannot copy section bytes to output")
+            }
+            if moved <= 0 {
+                k.failed = true
+                return Bad("short section copy to output")
+            }
+            left -= moved
+        }
+    }
+    k.at += size
 }
 
 // What an output's file range holds, beyond its generated data: the manifest's pieces.
@@ -336,6 +501,7 @@ struct Manifest { index: int, head: List[byte], metadata: List[byte] }
 fn content(
     mut k: Sink,
     l: layout.Layout,
+    s: resolve.State,
     j: int,
     members: List[List[int]],
     m: Manifest,
@@ -351,11 +517,18 @@ fn content(
     } else {
         if l.outputs[j].data.len != 0 { put(mut k, l.outputs[j].data, false) }
         for ai in members[j] {
-            if l.atoms[ai].kind == 8 || l.atoms[ai].data.len == 0 { continue }
+            if l.atoms[ai].kind == 8 || l.atoms[ai].size == 0 { continue }
             let at = base + l.atoms[ai].offset
             if at < k.at { return Bad("output file write outside reserved span") }
             zeros(mut k, at - k.at, false)
-            put(mut k, l.atoms[ai].data, false)
+            if l.atoms[ai].data.len != 0 {
+                put(mut k, l.atoms[ai].data, false)
+            } else {
+                let obj = l.atoms[ai].object
+                let src = copy s.objects[obj].file
+                let sec = copy s.objects[obj].image.sections[l.atoms[ai].index]
+                copy_from(mut k, src.fd, src.base + sec.off, l.atoms[ai].size)?
+            }
         }
         if j == l.got_output && l.got_data.len != 0 {
             let at = base + l.got_offset
@@ -373,6 +546,7 @@ fn content(
 fn file(
     mut k: Sink,
     l: layout.Layout,
+    s: resolve.State,
     header: List[byte],
     phdrs: List[byte],
     shdrs: List[byte],
@@ -395,7 +569,7 @@ fn file(
         done[next] = true
         if l.outputs[next].fileoff < k.at { return Bad("output file write outside reserved span") }
         zeros(mut k, l.outputs[next].fileoff - k.at, false)
-        content(mut k, l, next, members, m, table)?
+        content(mut k, l, s, next, members, m, table)?
     }
     if shoff < k.at { return Bad("output file write outside reserved span") }
     zeros(mut k, shoff - k.at, false)
@@ -462,7 +636,7 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
     if !l.kernel { l.comment = "Linker: {linker}\0".bytes() }
     if l.kernel && l.machine != 62 { return Bad("PAX kernel profile requires EM_X86_64") }
     layout.collect(mut l, s, p)?
-    layout.load(mut l, s)?
+    layout.load_plan(mut l, s, !recording)?
     if l.kernel { layout.kernel_place(mut l, s)? } else { layout.place(mut l, s)? }
     // Relocate object by object, attributing each object's patch rows from its pristine bytes;
     // those copies are freed with the object's region.
@@ -472,6 +646,7 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
     var table = provenance.patches_start(live, if recording then s.symbols.len else 0)
     // An error built inside an object's region is copied out before the region is freed.
     var failure = List[str]()
+    var cache = layout.SymCache { addrs: List[u64](), flags: List[byte]() }
     if recording {
         for oi in 0..l.object_relocs.len - 1 {
             region relocating {
@@ -491,7 +666,7 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
         }
         if failure.len > 0 { return Bad(failure[0]) }
     } else {
-        let cache = layout.sym_cache(l, s)
+        cache = layout.sym_cache(l, s)
         for oi in 0..l.object_relocs.len - 1 {
             region relocating {
                 relocate.object_fast(mut l, s, oi, cache) else |e| match e {
@@ -506,7 +681,7 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
     let symtab = l.outputs.len
     // --strip-all writes no symbol table (and is refused where provenance would need one).
     var indices = List[int]()
-    if p.strip != "all" { indices = symbols(mut l, s, recording)? }
+    if p.strip != "all" { indices = symbols(mut l, s, recording, cache)? }
     // Asked for as a sidecar, the retained relocations and the manifest go to the sidecar file;
     // embedded, they are the output's own sections, as before the sidecar existed.
     let embed = p.provenance == "embed"
@@ -726,7 +901,7 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
     // no note and no seal, and the walk only writes.
     if recording {
         var hashed = sink(true, -1)
-        file(mut hashed, l, header, phdrs, shdrs, shoff, members, m, table)?
+        file(mut hashed, l, s, header, phdrs, shdrs, shoff, members, m, table)?
         if hashed.at != total { return Bad("output file write outside reserved span") }
         let content_digest = if embed then sha256.finish(mut hashed.content) else side_digest
         let whole_digest = sha256.finish(mut hashed.whole)
@@ -737,7 +912,7 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
     }
     let fd = fs_create(p.output) else |_| { return Bad("cannot write {p.output}") }
     var written = sink(false, fd)
-    file(mut written, l, header, phdrs, shdrs, shoff, members, m, table) else |e| match e {
+    file(mut written, l, s, header, phdrs, shdrs, shoff, members, m, table) else |e| match e {
         Bad(message) => {
             fs_close(fd) else |_| {}
             return Bad(message)
