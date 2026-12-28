@@ -4,20 +4,32 @@
 /// full. The runtime's Map costs time in proportion to its size on every operation, so a symbol
 /// table looked up once per symbol or per relocation made links superlinear in their inputs.
 /// No order is ever derived from this index; callers keep their own ordered lists.
+///
+/// Below `packed_limit` distinct keys (2^30 in production, keeping both 1-based slot indices well
+/// under 2^32 and table capacity <= 2^31), each slot packs a 31-bit hash tag in its high bits and
+/// a 32-bit 1-based index in its low bits. Crossing the threshold widens the table in place to
+/// full 64-bit 1-based slot indices with a parallel 63-bit hash array.
 pub struct Names {
     slots: List[int],
+    wide_hashes: List[int],
     keys: List[str],
     values: List[int],
+    packed_limit: int,
 }
 
+const PACKED_KEY_LIMIT: int = 1073741824
+
+const PACKED_SLOT_LIMIT: int = 2147483648
+
 // FNV-1a over the key's bytes in wrapping 64-bit arithmetic, reduced once at the end to a
-// nonnegative 31-bit tag stored in the high bits of each slot so probes skip mismatches and grow
-// never re-hashes keys. Only lookup speed depends on it; no order is derived from the index.
-/// Compute the 31-bit FNV-1a hash tag for a key.
+// nonnegative 63-bit hash. Packed tables keep the low 31 bits as a high-word tag so probes skip
+// mismatches and grow never re-hashes keys; wide tables store the full 63-bit hash. Only lookup
+// speed depends on it; no order is derived from the index.
+/// Compute the 63-bit FNV-1a hash for a key.
 pub fn hash_key(key: str) -> int {
     var h: wrapping[u64] = 14695981039346656037
     for b in key.bytes() { h = (h ^ b as int as wrapping[u64]) * 1099511628211 }
-    (h >> 33) as int
+    (h >> 1) as int
 }
 
 fn table(capacity: int) -> List[int] {
@@ -28,17 +40,77 @@ fn table(capacity: int) -> List[int] {
 }
 
 /// An empty index.
-pub fn names() -> Names { Names { slots: table(16), keys: List[str](), values: List[int]() } }
+pub fn names() -> Names {
+    Names {
+        slots: table(16),
+        wide_hashes: List[int](),
+        keys: List[str](),
+        values: List[int](),
+        packed_limit: PACKED_KEY_LIMIT,
+    }
+}
+
+/// Test seam: construct an empty index with a lowered packed-to-wide threshold so unit tests can
+/// exercise the full-width switch without allocating 2^30 keys. Never used in shipped link paths.
+pub fn names_with_packed_limit(limit: int) -> Names {
+    let lim = if limit < 0 {
+        0
+    } else if limit > PACKED_KEY_LIMIT {
+        PACKED_KEY_LIMIT
+    } else {
+        limit
+    }
+    Names {
+        slots: table(16),
+        wide_hashes: List[int](),
+        keys: List[str](),
+        values: List[int](),
+        packed_limit: lim,
+    }
+}
+
+/// True once the index has switched from packed 32-bit slot indices to full 64-bit slots.
+pub fn is_wide(n: Names) -> bool { n.wide_hashes.len != 0 }
+
+fn widen(mut n: Names) {
+    if n.wide_hashes.len != 0 { return }
+    let cap = n.slots.len
+    let mask = cap - 1
+    var slots = table(cap)
+    var hashes = table(cap)
+    for i in 0..n.keys.len {
+        let h = hash_key(n.keys[i])
+        var at = h & mask
+        while slots[at] != 0 { at = at + 1 & mask }
+        slots[at] = i + 1
+        hashes[at] = h
+    }
+    n.slots = slots
+    n.wide_hashes = hashes
+}
 
 /// The value stored for key with precomputed hash `h`, or -1 when the key is absent.
 pub fn lookup_hashed(n: Names, key: str, h: int) -> int {
     let mask = n.slots.len - 1
     var at = h & mask
+    if n.wide_hashes.len == 0 {
+        let tag = h & 2147483647
+        for _ in 0..n.slots.len {
+            let slot = n.slots[at]
+            if slot == 0 { return -1 }
+            if slot >> 32 == tag {
+                let idx = (slot & 4294967295) - 1
+                if n.keys[idx] == key { return n.values[idx] }
+            }
+            at = at + 1 & mask
+        }
+        return -1
+    }
     for _ in 0..n.slots.len {
         let slot = n.slots[at]
         if slot == 0 { return -1 }
-        if slot >> 32 == h {
-            let idx = (slot & 4294967295) - 1
+        if n.wide_hashes[at] == h {
+            let idx = slot - 1
             if n.keys[idx] == key { return n.values[idx] }
         }
         at = at + 1 & mask
@@ -50,11 +122,24 @@ pub fn lookup_hashed(n: Names, key: str, h: int) -> int {
 pub fn lookup_slot_hashed(n: Names, key: str, h: int) -> int {
     let mask = n.slots.len - 1
     var at = h & mask
+    if n.wide_hashes.len == 0 {
+        let tag = h & 2147483647
+        for _ in 0..n.slots.len {
+            let slot = n.slots[at]
+            if slot == 0 { return -1 }
+            if slot >> 32 == tag {
+                let idx = (slot & 4294967295) - 1
+                if n.keys[idx] == key { return idx }
+            }
+            at = at + 1 & mask
+        }
+        return -1
+    }
     for _ in 0..n.slots.len {
         let slot = n.slots[at]
         if slot == 0 { return -1 }
-        if slot >> 32 == h {
-            let idx = (slot & 4294967295) - 1
+        if n.wide_hashes[at] == h {
+            let idx = slot - 1
             if n.keys[idx] == key { return idx }
         }
         at = at + 1 & mask
@@ -66,6 +151,29 @@ pub fn lookup_slot_hashed(n: Names, key: str, h: int) -> int {
 /// when absent so callers can read or update the entry without probing a second time.
 pub fn slot_or_insert_hashed(mut n: Names, key: str, h: int, default_value: int) -> int {
     if (n.keys.len + 1) * 2 > n.slots.len { grow_to(mut n, n.slots.len * 2) }
+    if n.wide_hashes.len == 0 {
+        let mask = n.slots.len - 1
+        let tag = h & 2147483647
+        var at = h & mask
+        loop {
+            let slot = n.slots[at]
+            if slot == 0 {
+                if n.keys.len >= n.packed_limit {
+                    widen(mut n)
+                    break
+                }
+                (mut n.keys).push(key)
+                (mut n.values).push(default_value)
+                n.slots[at] = tag << 32 | n.keys.len
+                return n.keys.len - 1
+            }
+            if slot >> 32 == tag {
+                let idx = (slot & 4294967295) - 1
+                if n.keys[idx] == key { return idx }
+            }
+            at = at + 1 & mask
+        }
+    }
     let mask = n.slots.len - 1
     var at = h & mask
     loop {
@@ -73,11 +181,12 @@ pub fn slot_or_insert_hashed(mut n: Names, key: str, h: int, default_value: int)
         if slot == 0 {
             (mut n.keys).push(key)
             (mut n.values).push(default_value)
-            n.slots[at] = h << 32 | n.keys.len
+            n.slots[at] = n.keys.len
+            n.wide_hashes[at] = h
             return n.keys.len - 1
         }
-        if slot >> 32 == h {
-            let idx = (slot & 4294967295) - 1
+        if n.wide_hashes[at] == h {
+            let idx = slot - 1
             if n.keys[idx] == key { return idx }
         }
         at = at + 1 & mask
@@ -101,6 +210,32 @@ pub fn has(n: Names, key: str) -> bool { lookup_hashed(n, key, hash_key(key)) >=
 /// Store value for key with precomputed hash `h`, replacing any earlier value.
 pub fn set_hashed(mut n: Names, key: str, h: int, value: int) {
     if (n.keys.len + 1) * 2 > n.slots.len { grow_to(mut n, n.slots.len * 2) }
+    if n.wide_hashes.len == 0 {
+        let mask = n.slots.len - 1
+        let tag = h & 2147483647
+        var at = h & mask
+        loop {
+            let slot = n.slots[at]
+            if slot == 0 {
+                if n.keys.len >= n.packed_limit {
+                    widen(mut n)
+                    break
+                }
+                (mut n.keys).push(key)
+                (mut n.values).push(value)
+                n.slots[at] = tag << 32 | n.keys.len
+                return
+            }
+            if slot >> 32 == tag {
+                let idx = (slot & 4294967295) - 1
+                if n.keys[idx] == key {
+                    n.values[idx] = value
+                    return
+                }
+            }
+            at = at + 1 & mask
+        }
+    }
     let mask = n.slots.len - 1
     var at = h & mask
     loop {
@@ -108,11 +243,12 @@ pub fn set_hashed(mut n: Names, key: str, h: int, value: int) {
         if slot == 0 {
             (mut n.keys).push(key)
             (mut n.values).push(value)
-            n.slots[at] = h << 32 | n.keys.len
+            n.slots[at] = n.keys.len
+            n.wide_hashes[at] = h
             return
         }
-        if slot >> 32 == h {
-            let idx = (slot & 4294967295) - 1
+        if n.wide_hashes[at] == h {
+            let idx = slot - 1
             if n.keys[idx] == key {
                 n.values[idx] = value
                 return
@@ -128,6 +264,29 @@ pub fn set(mut n: Names, key: str, value: int) { set_hashed(mut n, key, hash_key
 /// Store value for key with precomputed hash `h` only when absent; true when inserted.
 pub fn insert_if_absent_hashed(mut n: Names, key: str, h: int, value: int) -> bool {
     if (n.keys.len + 1) * 2 > n.slots.len { grow_to(mut n, n.slots.len * 2) }
+    if n.wide_hashes.len == 0 {
+        let mask = n.slots.len - 1
+        let tag = h & 2147483647
+        var at = h & mask
+        loop {
+            let slot = n.slots[at]
+            if slot == 0 {
+                if n.keys.len >= n.packed_limit {
+                    widen(mut n)
+                    break
+                }
+                (mut n.keys).push(key)
+                (mut n.values).push(value)
+                n.slots[at] = tag << 32 | n.keys.len
+                return true
+            }
+            if slot >> 32 == tag {
+                let idx = (slot & 4294967295) - 1
+                if n.keys[idx] == key { return false }
+            }
+            at = at + 1 & mask
+        }
+    }
     let mask = n.slots.len - 1
     var at = h & mask
     loop {
@@ -135,11 +294,12 @@ pub fn insert_if_absent_hashed(mut n: Names, key: str, h: int, value: int) -> bo
         if slot == 0 {
             (mut n.keys).push(key)
             (mut n.values).push(value)
-            n.slots[at] = h << 32 | n.keys.len
+            n.slots[at] = n.keys.len
+            n.wide_hashes[at] = h
             return true
         }
-        if slot >> 32 == h {
-            let idx = (slot & 4294967295) - 1
+        if n.wide_hashes[at] == h {
+            let idx = slot - 1
             if n.keys[idx] == key { return false }
         }
         at = at + 1 & mask
@@ -148,6 +308,7 @@ pub fn insert_if_absent_hashed(mut n: Names, key: str, h: int, value: int) -> bo
 
 /// Ensure slot capacity for at least `entries` keys without intermediate rehashes.
 pub fn reserve_for(mut n: Names, entries: int) {
+    if n.wide_hashes.len == 0 && entries > n.packed_limit { widen(mut n) }
     var cap = n.slots.len
     while cap < entries * 2 { cap *= 2 }
     if cap > n.slots.len { grow_to(mut n, cap) }
@@ -160,12 +321,38 @@ pub fn count(n: Names) -> int { n.keys.len }
 
 fn grow_to(mut n: Names, cap: int) {
     let mask = cap - 1
+    if n.wide_hashes.len == 0 && cap <= PACKED_SLOT_LIMIT {
+        var slots = table(cap)
+        for slot in n.slots {
+            if slot == 0 { continue }
+            var at = slot >> 32 & mask
+            while slots[at] != 0 { at = at + 1 & mask }
+            slots[at] = slot
+        }
+        n.slots = slots
+        return
+    }
     var slots = table(cap)
-    for slot in n.slots {
-        if slot == 0 { continue }
-        var at = slot >> 32 & mask
-        while slots[at] != 0 { at = at + 1 & mask }
-        slots[at] = slot
+    var hashes = table(cap)
+    if n.wide_hashes.len == 0 {
+        for i in 0..n.keys.len {
+            let h = hash_key(n.keys[i])
+            var at = h & mask
+            while slots[at] != 0 { at = at + 1 & mask }
+            slots[at] = i + 1
+            hashes[at] = h
+        }
+    } else {
+        for i in 0..n.slots.len {
+            let slot = n.slots[i]
+            if slot == 0 { continue }
+            let h = n.wide_hashes[i]
+            var at = h & mask
+            while slots[at] != 0 { at = at + 1 & mask }
+            slots[at] = slot
+            hashes[at] = h
+        }
     }
     n.slots = slots
+    n.wide_hashes = hashes
 }
