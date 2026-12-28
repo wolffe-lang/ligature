@@ -1,0 +1,258 @@
+//! member: false
+
+use binary
+use front
+use layout
+use resolve
+use writer
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+fn build_alloc_rodata_object(ro_size: int) -> List[byte] {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let text_name = shstr.len
+    push_bytes(mut shstr, ".text")
+    (mut shstr).push(0 as byte)
+    let ro_name = shstr.len
+    push_bytes(mut shstr, ".rodata")
+    (mut shstr).push(0 as byte)
+    let rela_name = shstr.len
+    push_bytes(mut shstr, ".rela.text")
+    (mut shstr).push(0 as byte)
+    let shstr_name = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let symtab_name = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let strtab_name = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    // Minimal .text referencing ro_blob so GC retains .rodata while .rodata itself has 0 relocs.
+    // lea ro_blob(%rip), %rax (7 bytes); mov $60, %eax; xor %edi, %edi; syscall
+    var text: List[byte] = [
+        72 as byte,
+        141 as byte,
+        5 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        184 as byte,
+        60 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        49 as byte,
+        255 as byte,
+        15 as byte,
+        5 as byte,
+    ]
+    var rodata = List[byte]()
+    (mut rodata).reserve(ro_size)
+    for i in 0..ro_size { (mut rodata).push((i * 17 + 5 & 255) as byte) }
+
+    // One R_X86_64_PC32 at .text+3 referencing symbol 2 (ro_blob), addend -4.
+    var rela = List[byte]()
+    push_le(mut rela, 3, 8)
+    push_le(mut rela, 2 as u64 << 32 | 2, 8)
+    push_le(mut rela, 18446744073709551612, 8)
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    let start_ni = strtab.len
+    push_bytes(mut strtab, "_start")
+    (mut strtab).push(0 as byte)
+    let ro_ni = strtab.len
+    push_bytes(mut strtab, "ro_blob")
+    (mut strtab).push(0 as byte)
+
+    var symtab = List[byte]()
+    for _ in 0..24 { (mut symtab).push(0 as byte) }
+    // sym 1: _start (GLOBAL FUNC in .text = section 1)
+    push_le(mut symtab, start_ni as u64, 4)
+    push_le(mut symtab, 18, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, 1, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, text.len as u64, 8)
+    // sym 2: ro_blob (GLOBAL OBJECT in .rodata = section 2)
+    push_le(mut symtab, ro_ni as u64, 4)
+    push_le(mut symtab, 17, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, 2, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, ro_size as u64, 8)
+
+    let text_off: int = 64
+    let ro_off = (text_off + text.len + 15) / 16 * 16
+    let rela_off = (ro_off + rodata.len + 7) / 8 * 8
+    let shstr_off = rela_off + rela.len
+    let symtab_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let strtab_off = symtab_off + symtab.len
+    let shoff = (strtab_off + strtab.len + 7) / 8 * 8
+
+    var out = List[byte]()
+    (mut out).reserve(shoff + 7 * 64)
+    (mut out).push(127 as byte)
+    (mut out).push(69 as byte)
+    (mut out).push(76 as byte)
+    (mut out).push(70 as byte)
+    (mut out).push(2 as byte)
+    (mut out).push(1 as byte)
+    (mut out).push(1 as byte)
+    for _ in 0..9 { (mut out).push(0 as byte) }
+    push_le(mut out, 1, 2)
+    push_le(mut out, 62, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, 0, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, shoff as u64, 8)
+    push_le(mut out, 0, 4)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 7, 2)
+    push_le(mut out, 4, 2)
+
+    for b in text { (mut out).push(b) }
+    while out.len < ro_off { (mut out).push(0 as byte) }
+    for b in rodata { (mut out).push(b) }
+    while out.len < rela_off { (mut out).push(0 as byte) }
+    for b in rela { (mut out).push(b) }
+    for b in shstr { (mut out).push(b) }
+    while out.len < symtab_off { (mut out).push(0 as byte) }
+    for b in symtab { (mut out).push(b) }
+    for b in strtab { (mut out).push(b) }
+    while out.len < shoff { (mut out).push(0 as byte) }
+
+    push_shdr(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut out, text_name, 1, 6, text_off, text.len, 0, 0, 16, 0)
+    push_shdr(mut out, ro_name, 1, 2, ro_off, ro_size, 0, 0, 16, 0)
+    push_shdr(mut out, rela_name, 4, 0, rela_off, rela.len, 5, 1, 8, 24)
+    push_shdr(mut out, shstr_name, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut out, symtab_name, 2, 0, symtab_off, symtab.len, 6, 1, 8, 24)
+    push_shdr(mut out, strtab_name, 3, 0, strtab_off, strtab.len, 0, 0, 1, 0)
+    out
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let obj_path = "target/stream-alloc-work.o"
+    let out_path = "target/stream-alloc-work.out"
+    let ro_size: int = 262144
+    let raw = build_alloc_rodata_object(ro_size)
+    fs_write_bytes(obj_path, raw) else |_| { return Bad("cannot write alloc stream fixture") }
+    defer fs_remove(obj_path) else |_| {}
+    defer fs_remove(out_path) else |_| {}
+
+    let plan = front.parse(["-nostdlib", "--gc-sections", "-o", out_path, obj_path])?
+    var state = resolve.empty()
+    defer resolve.finish(state)
+    resolve.run(mut state, plan)?
+    resolve.settle(mut state)
+
+    // With skip_unreloc enabled, a large unrelocated SHF_ALLOC .rodata section must stay unloaded
+    // for direct file-to-file streaming rather than occupying userspace memory.
+    var load_bytes: int = 0
+    var ro_loaded: int = -1
+    var failure = List[str]()
+    region load_r {
+        for _ in 0..1 {
+            var placed = layout.read_plan(state, false, false, true) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            layout.collect(mut placed, state, plan) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            let before = region_bytes(load_r)
+            layout.load_plan(mut placed, state, true) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            load_bytes = region_bytes(load_r) - before
+            let ro_atom = layout.location(placed, 0, 2)
+            assert(
+                ro_atom > 0 && placed.atoms[ro_atom].live && placed.atoms[ro_atom].flags & 2 != 0,
+            )
+            ro_loaded = placed.atoms[ro_atom].data.len
+        }
+    }
+    if failure.len > 0 { return Bad(failure[0]) }
+    assert(ro_loaded == 0)
+    assert(load_bytes < 16384)
+
+    // With skip_unreloc disabled (provenance mode), .rodata must still be loaded in full.
+    var full_placed = layout.read_plan(state, false, false, false)?
+    layout.collect(mut full_placed, state, plan)?
+    layout.load_plan(mut full_placed, state, false)?
+    assert(full_placed.atoms[layout.location(full_placed, 0, 2)].data.len == ro_size)
+
+    // Full link via writer.link must emit every exact .rodata byte and pass verification.
+    writer.link(state, plan, "ligature test")?
+    writer.verify_output(out_path)?
+    let out_fd = fs_open(out_path) else |_| { return Bad("cannot reopen linked output") }
+    defer fs_close(out_fd) else |_| {}
+    let out_size = fs_size(out_path) else |_| { return Bad("cannot stat linked output") }
+    let out_f = binary.Input { fd: out_fd, base: 0, size: out_size }
+    let out_bytes = binary.read(out_f, 0, out_size)?
+    assert(out_size > ro_size)
+    // Verify the first and last bytes of the 256 KiB pattern appear cleanly in .rodata.
+    var found = false
+    for off in 4096..out_size - ro_size {
+        if out_bytes[off] == 5 as byte &&
+            out_bytes[off + 1] == 22 as byte &&
+            out_bytes[off + 2] == 39 as byte &&
+            out_bytes[off + ro_size - 1] == ((ro_size - 1) * 17 + 5 & 255) as byte {
+            var ok = true
+            for k in 0..256 {
+                if out_bytes[off + k] != (k * 17 + 5 & 255) as byte { ok = false; break }
+            }
+            if ok { found = true; break }
+        }
+    }
+    assert(found)
+    print(
+        "stream-alloc-work: unrelocated allocated section streamed cleanly (load_bytes={load_bytes}); 0 SKIP",
+    )
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
