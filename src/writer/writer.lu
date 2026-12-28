@@ -75,10 +75,22 @@ fn symbol(
     (mut table).push(other as byte)
     (mut table).push((section & 255) as byte)
     (mut table).push((section >> 8 & 255) as byte)
-    var v = value
-    for _ in 0..8 { (mut table).push((v & 255) as int as byte); v = v >> 8 }
-    var sz = size
-    for _ in 0..8 { (mut table).push((sz & 255) as int as byte); sz = sz >> 8 }
+    (mut table).push((value & 255) as int as byte)
+    (mut table).push((value >> 8 & 255) as int as byte)
+    (mut table).push((value >> 16 & 255) as int as byte)
+    (mut table).push((value >> 24 & 255) as int as byte)
+    (mut table).push((value >> 32 & 255) as int as byte)
+    (mut table).push((value >> 40 & 255) as int as byte)
+    (mut table).push((value >> 48 & 255) as int as byte)
+    (mut table).push((value >> 56 & 255) as int as byte)
+    (mut table).push((size & 255) as int as byte)
+    (mut table).push((size >> 8 & 255) as int as byte)
+    (mut table).push((size >> 16 & 255) as int as byte)
+    (mut table).push((size >> 24 & 255) as int as byte)
+    (mut table).push((size >> 32 & 255) as int as byte)
+    (mut table).push((size >> 40 & 255) as int as byte)
+    (mut table).push((size >> 48 & 255) as int as byte)
+    (mut table).push((size >> 56 & 255) as int as byte)
 }
 
 fn section_of(l: layout.Layout, s: resolve.State, id: int, bss_out: int) -> int {
@@ -500,7 +512,7 @@ fn put(mut k: Sink, data: List[byte], manifest: bool) {
         if manifest { sha256.absorb(mut k.content, data, 0, data.len) }
     }
     if k.fd >= 0 {
-        if data.len >= 4096 {
+        if data.len >= 16384 {
             flush(mut k)
             sync_seek(mut k, k.at)
             if !write_all(k.fd, data) { k.failed = true }
@@ -1132,6 +1144,19 @@ fn emit_text(mut out: List[byte], text: str) { for b in text.bytes() { (mut out)
 /// Build and write a static ET_EXEC, naming `linker` in .comment; `verify_output` re-reads it
 /// before success is reported.
 pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
+    let _ = link_body(s, p, linker, "")?
+}
+
+/// Build and write a static ET_EXEC; when `old_path` is non-empty and an existing output is
+/// replaced on the streamed deferred path, rename the previous output to `old_path` and return
+/// `true` so the caller can unlink it concurrently with region teardown and verification.
+pub fn link_keep_old(s: resolve.State, p: front.Plan, linker: str, old_path: str) -> bool ! {
+    Bad(str),
+} {
+    link_body(s, p, linker, old_path)?
+}
+
+fn link_body(s: resolve.State, p: front.Plan, linker: str, old_path: str) -> bool ! {Bad(str)} {
     // Provenance is recorded only when asked for (sidecar or embed). With none, the link makes no
     // patch rows, retained relocations, input digests, manifest, note, sidecar or seal.
     let recording = p.provenance != "none"
@@ -1366,12 +1391,22 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
         }
         // Unlink any pre-existing output before rename so ext4 does not trigger a synchronous
         // data-ordered auto_da_alloc flush on overwrite; failures above left p.output untouched.
+        if old_path.len != 0 {
+            var has_old = true
+            fs_rename(p.output, old_path) else |_| { has_old = false }
+            fs_rename(tmp_path, p.output) else |_| {
+                if has_old { fs_rename(old_path, p.output) else |_| {} }
+                fs_remove(tmp_path) else |_| {}
+                return Bad("cannot write {p.output}")
+            }
+            return has_old
+        }
         fs_remove(p.output) else |_| {}
         fs_rename(tmp_path, p.output) else |_| {
             fs_remove(tmp_path) else |_| {}
             return Bad("cannot write {p.output}")
         }
-        return
+        return false
     }
     let symtab = l.outputs.len
     // --strip-all writes no symbol table (and is refused where provenance would need one).
@@ -1557,6 +1592,7 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
     if written.failed { return Bad("cannot write {p.output}") }
     if written.at != total { return Bad("output file write outside reserved span") }
     fs_set_mode(p.output, 493) else |_| { return Bad("cannot mark {p.output} executable") }
+    false
 }
 
 /// Re-read a written executable with ligature's own reader and verify it: headers, tables,

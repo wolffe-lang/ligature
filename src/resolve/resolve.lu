@@ -889,38 +889,39 @@ fn parse_object_large(
                                 }
                             }
                             if ascii {
-                                var p: int = 0
+                                if n > 0 && sym_raw.len < n * 24 {
+                                    (mut parse_fail).push("truncated range (gABI ch.4)")
+                                    break
+                                }
+                                var p: wrapping[int] = 0
                                 for k in 0..n {
-                                    if p < 0 || p > sym_raw.len - 24 {
-                                        (mut parse_fail).push("truncated range (gABI ch.4)")
-                                        break
-                                    }
                                     let ni = (
-                                        sym_raw[p] as int as u64 |
-                                            sym_raw[p + 1] as int as u64 << 8 |
-                                            sym_raw[p + 2] as int as u64 << 16 |
-                                            sym_raw[p + 3] as int as u64 << 24
+                                        sym_raw[p as int] as int as u64 |
+                                            sym_raw[(p + 1) as int] as int as u64 << 8 |
+                                            sym_raw[(p + 2) as int] as int as u64 << 16 |
+                                            sym_raw[(p + 3) as int] as int as u64 << 24
                                     ) as int
-                                    let info = sym_raw[p + 4] as int
-                                    let other = sym_raw[p + 5] as int
-                                    let sh = sym_raw[p + 6] as int | sym_raw[p + 7] as int << 8
-                                    let val = sym_raw[p + 8] as int as u64 |
-                                        sym_raw[p + 9] as int as u64 << 8 |
-                                        sym_raw[p + 10] as int as u64 << 16 |
-                                        sym_raw[p + 11] as int as u64 << 24 |
-                                        sym_raw[p + 12] as int as u64 << 32 |
-                                        sym_raw[p + 13] as int as u64 << 40 |
-                                        sym_raw[p + 14] as int as u64 << 48 |
-                                        sym_raw[p + 15] as int as u64 << 56
-                                    let sz = sym_raw[p + 16] as int as u64 |
-                                        sym_raw[p + 17] as int as u64 << 8 |
-                                        sym_raw[p + 18] as int as u64 << 16 |
-                                        sym_raw[p + 19] as int as u64 << 24 |
-                                        sym_raw[p + 20] as int as u64 << 32 |
-                                        sym_raw[p + 21] as int as u64 << 40 |
-                                        sym_raw[p + 22] as int as u64 << 48 |
-                                        sym_raw[p + 23] as int as u64 << 56
-                                    p += 24
+                                    let info = sym_raw[(p + 4) as int] as int
+                                    let other = sym_raw[(p + 5) as int] as int
+                                    let sh = sym_raw[(p + 6) as int] as int |
+                                        sym_raw[(p + 7) as int] as int << 8
+                                    let val = sym_raw[(p + 8) as int] as int as u64 |
+                                        sym_raw[(p + 9) as int] as int as u64 << 8 |
+                                        sym_raw[(p + 10) as int] as int as u64 << 16 |
+                                        sym_raw[(p + 11) as int] as int as u64 << 24 |
+                                        sym_raw[(p + 12) as int] as int as u64 << 32 |
+                                        sym_raw[(p + 13) as int] as int as u64 << 40 |
+                                        sym_raw[(p + 14) as int] as int as u64 << 48 |
+                                        sym_raw[(p + 15) as int] as int as u64 << 56
+                                    let sz = sym_raw[(p + 16) as int] as int as u64 |
+                                        sym_raw[(p + 17) as int] as int as u64 << 8 |
+                                        sym_raw[(p + 18) as int] as int as u64 << 16 |
+                                        sym_raw[(p + 19) as int] as int as u64 << 24 |
+                                        sym_raw[(p + 20) as int] as int as u64 << 32 |
+                                        sym_raw[(p + 21) as int] as int as u64 << 40 |
+                                        sym_raw[(p + 22) as int] as int as u64 << 48 |
+                                        sym_raw[(p + 23) as int] as int as u64 << 56
+                                    p = p + 24
                                     if sh >= nsec && sh != 65521 && sh != 65522 {
                                         (mut parse_fail).push(
                                             copy "{label}: unsupported symbol section {sh} (gABI Symbol Table)",
@@ -1138,7 +1139,7 @@ fn parse_object_entry(
     use_out_reg: bool,
     out_reg: region,
 ) -> int ! {Bad(str)} {
-    if !from_ar && (f.size < 64 || f.size > 65536) {
+    if !from_ar && (f.size < 64 || f.size > 114688) {
         return parse_object_large(mut s, f, label, List[byte](), use_out_reg, out_reg)?
     }
     let obj = s.objects.len
@@ -1187,7 +1188,7 @@ fn parse_object_entry(
                     break
                 }
                 let large_lib = ar_nmem > 0 && f.size / ar_nmem >= 32768
-                let probe_cap = if large_lib then 124 else 8192
+                let probe_cap = if large_lib then 124 else 10240
                 let probe_len = if avail < probe_cap then avail else probe_cap
                 let probe = binary.read(f, ar_header, probe_len) else |e| match e {
                     Bad(why) => { (mut failure).push(copy why); break },
@@ -1409,40 +1410,39 @@ fn parse_object_entry(
                         !has_grp &&
                         slen > 0 &&
                         str_raw[slen - 1] == 0 as byte
-                    var p = sec.off
-                    let sym_end = sec.off + sec.size
+                    if count > 0 && (sec.off < 0 || sec.off > whole.len - count * 24) {
+                        (mut failure).push("truncated range (gABI ch.4)")
+                        sym_failed = true
+                        break
+                    }
+                    var p = sec.off as wrapping[int]
                     for i in 0..count {
-                        if p < 0 || p > whole.len - 24 || p > sym_end - 24 {
-                            (mut failure).push("truncated range (gABI ch.4)")
-                            sym_failed = true
-                            break
-                        }
                         let ni = (
-                            whole[p] as int as u64 |
-                                whole[p + 1] as int as u64 << 8 |
-                                whole[p + 2] as int as u64 << 16 |
-                                whole[p + 3] as int as u64 << 24
+                            whole[p as int] as int as u64 |
+                                whole[(p + 1) as int] as int as u64 << 8 |
+                                whole[(p + 2) as int] as int as u64 << 16 |
+                                whole[(p + 3) as int] as int as u64 << 24
                         ) as int
-                        let info = whole[p + 4] as int
-                        let other = whole[p + 5] as int
-                        let sh = whole[p + 6] as int | whole[p + 7] as int << 8
-                        let val = whole[p + 8] as int as u64 |
-                            whole[p + 9] as int as u64 << 8 |
-                            whole[p + 10] as int as u64 << 16 |
-                            whole[p + 11] as int as u64 << 24 |
-                            whole[p + 12] as int as u64 << 32 |
-                            whole[p + 13] as int as u64 << 40 |
-                            whole[p + 14] as int as u64 << 48 |
-                            whole[p + 15] as int as u64 << 56
-                        let sz = whole[p + 16] as int as u64 |
-                            whole[p + 17] as int as u64 << 8 |
-                            whole[p + 18] as int as u64 << 16 |
-                            whole[p + 19] as int as u64 << 24 |
-                            whole[p + 20] as int as u64 << 32 |
-                            whole[p + 21] as int as u64 << 40 |
-                            whole[p + 22] as int as u64 << 48 |
-                            whole[p + 23] as int as u64 << 56
-                        p += 24
+                        let info = whole[(p + 4) as int] as int
+                        let other = whole[(p + 5) as int] as int
+                        let sh = whole[(p + 6) as int] as int | whole[(p + 7) as int] as int << 8
+                        let val = whole[(p + 8) as int] as int as u64 |
+                            whole[(p + 9) as int] as int as u64 << 8 |
+                            whole[(p + 10) as int] as int as u64 << 16 |
+                            whole[(p + 11) as int] as int as u64 << 24 |
+                            whole[(p + 12) as int] as int as u64 << 32 |
+                            whole[(p + 13) as int] as int as u64 << 40 |
+                            whole[(p + 14) as int] as int as u64 << 48 |
+                            whole[(p + 15) as int] as int as u64 << 56
+                        let sz = whole[(p + 16) as int] as int as u64 |
+                            whole[(p + 17) as int] as int as u64 << 8 |
+                            whole[(p + 18) as int] as int as u64 << 16 |
+                            whole[(p + 19) as int] as int as u64 << 24 |
+                            whole[(p + 20) as int] as int as u64 << 32 |
+                            whole[(p + 21) as int] as int as u64 << 40 |
+                            whole[(p + 22) as int] as int as u64 << 48 |
+                            whole[(p + 23) as int] as int as u64 << 56
+                        p = p + 24
                         if sh >= nsec && sh != 65521 && sh != 65522 {
                             (mut failure).push(
                                 copy "{obj_label}: unsupported symbol section {sh} (gABI Symbol Table)",
@@ -1611,7 +1611,13 @@ fn parse_object_entry(
                             if end > tail_hi { tail_hi = end }
                         }
                     }
-                    let cap = if s.strip_debug then 8192 else 12288
+                    let cap = if !from_ar {
+                        65536
+                    } else if s.strip_debug {
+                        8192
+                    } else {
+                        12288
+                    }
                     if keep_end > 0 && keep_end <= cap && keep_end <= whole.len {
                         (mut s.object_raw).push(copy whole[0..keep_end])
                         cached_raw = true
@@ -2060,10 +2066,7 @@ fn library_load(mut sc: ArchiveScratch, f: binary.Input, path: str, ar_reg: regi
                                         }
                                         pos += at
                                     } else {
-                                        var c_lo = List[int]()
-                                        var c_hi = List[int]()
-                                        var c_mem = List[int]()
-                                        var c_h = List[int]()
+                                        var added = false
                                         var at: int = 0
                                         while at < chunk_end && seen < n {
                                             let end = bytes_find(chunk, 0 as byte, at) else |_| {
@@ -2074,22 +2077,16 @@ fn library_load(mut sc: ArchiveScratch, f: binary.Input, path: str, ar_reg: regi
                                             let nm = cs[at..end]
                                             let h = nameidx.hash_key(nm)
                                             if nameidx.lookup_hashed(sc.lazy, nm, h) < 0 {
-                                                (mut c_lo).push(at)
-                                                (mut c_hi).push(end)
-                                                (mut c_mem).push(local_members[seen])
-                                                (mut c_h).push(h)
+                                                if !added {
+                                                    (mut sc.idx_holder).push(cs)
+                                                    added = true
+                                                }
+                                                (mut sc.pub_names).push(nm)
+                                                (mut sc.pub_members).push(local_members[seen])
+                                                (mut sc.pub_hashes).push(h)
                                             }
                                             seen += 1
                                             at = end + 1
-                                        }
-                                        if failure.len == 0 && c_lo.len > 0 {
-                                            (mut sc.idx_holder).push(cs)
-                                            let ctext = sc.idx_holder[sc.idx_holder.len - 1]
-                                            for k in 0..c_lo.len {
-                                                (mut sc.pub_names).push(ctext[c_lo[k]..c_hi[k]])
-                                                (mut sc.pub_members).push(c_mem[k])
-                                                (mut sc.pub_hashes).push(c_h[k])
-                                            }
                                         }
                                         pos += at
                                     }

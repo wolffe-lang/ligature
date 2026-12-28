@@ -59,6 +59,124 @@ fn put8(mut bytes: List[byte], at: int, bits: u64) -> () ! {Bad(str)} {
     bytes[o as int] = (bits & 255) as int as byte
 }
 
+// Register-friendly hot loop for contiguous relocations targeting one live atom: keeps
+// `data` header/ptr/len in registers and applies R_X86_64_PC32 (2), PLT32 (4), GOTPCREL (9),
+// 64 (1), 32 (10), and 32S (11) with inlined descending stores. Returns the first unhandled
+// index in `[lo, hi)`, or `hi` when every relocation in the run was applied.
+fn reloc_atom_fast(
+    mut data: List[byte],
+    relocs: List[layout.Reloc],
+    lo: int,
+    hi: int,
+    out_addr: u64,
+    atom_off: int,
+    tombstone: bool,
+    addrs: List[u64],
+    flags: List[byte],
+    winners: List[int],
+    got_slot: List[int],
+    got_base: u64,
+) -> int {
+    let dlen = data.len
+    if dlen < 4 || lo < 0 || hi > relocs.len || atom_off < 0 { return lo }
+    if out_addr >= 9223372036854775808 - atom_off as u64 { return lo }
+    let base_addr = out_addr + atom_off as u64
+    let dlim4 = dlen - 4
+    let dlim8 = dlen - 8
+    let max_flag = if tombstone then 1 as byte else 0 as byte
+    let nsyms = if flags.len < addrs.len then flags.len else addrs.len
+    let got_ok = got_base != 0 && winners.len >= nsyms
+    for ri in lo..hi {
+        let rsym = relocs[ri].symbol
+        if rsym < 0 || rsym >= nsyms || flags[rsym] > max_flag { return ri }
+        let rkind = relocs[ri].kind
+        let roff = relocs[ri].offset
+        let radd = relocs[ri].addend
+        if rkind == 2 || rkind == 4 {
+            let fv = addrs[rsym]
+            if roff < 0 ||
+                roff > dlim4 ||
+                fv >= 9223372036854775808 ||
+                base_addr >= 9223372036854775808 - roff as u64 ||
+                radd < -2147483648 ||
+                radd > 2147483647 {
+                return ri
+            }
+            let place_i = (base_addr + roff as u64) as int
+            let diff = fv as int - place_i
+            if diff < -4294967296 || diff > 4294967296 { return ri }
+            let v = diff + radd
+            if v < -2147483648 || v > 2147483647 { return ri }
+            let bits = (v & 4294967295) as u64
+            let o = roff as wrapping[int]
+            data[(o + 3) as int] = (bits >> 24 & 255) as int as byte
+            data[(o + 2) as int] = (bits >> 16 & 255) as int as byte
+            data[(o + 1) as int] = (bits >> 8 & 255) as int as byte
+            data[o as int] = (bits & 255) as int as byte
+        } else if rkind == 9 {
+            if !got_ok ||
+                roff < 0 ||
+                roff > dlim4 ||
+                base_addr >= 9223372036854775808 - roff as u64 ||
+                radd < -2147483648 ||
+                radd > 2147483647 {
+                return ri
+            }
+            let sym_w = winners[rsym]
+            let gidx = sym_w * 2
+            if sym_w < 0 || gidx >= got_slot.len { return ri }
+            let goff = got_slot[gidx]
+            if goff < 0 || got_base >= 9223372036854775808 - goff as u64 { return ri }
+            let target_i = (got_base + goff as u64) as int
+            let place_i = (base_addr + roff as u64) as int
+            let diff = target_i - place_i
+            if diff < -4294967296 || diff > 4294967296 { return ri }
+            let v = diff + radd
+            if v < -2147483648 || v > 2147483647 { return ri }
+            let bits = (v & 4294967295) as u64
+            let o = roff as wrapping[int]
+            data[(o + 3) as int] = (bits >> 24 & 255) as int as byte
+            data[(o + 2) as int] = (bits >> 16 & 255) as int as byte
+            data[(o + 1) as int] = (bits >> 8 & 255) as int as byte
+            data[o as int] = (bits & 255) as int as byte
+        } else if rkind == 1 {
+            let fv = addrs[rsym]
+            if roff < 0 || roff > dlim8 { return ri }
+            let add_u = if radd >= 0 then radd as u64 else 18446744073709551615 - (-1 - radd) as u64
+            let uval = (fv as wrapping[u64] + add_u as wrapping[u64]) as u64
+            if (radd < 0) != (uval < fv) { return ri }
+            let o = roff as wrapping[int]
+            data[(o + 7) as int] = (uval >> 56 & 255) as int as byte
+            data[(o + 6) as int] = (uval >> 48 & 255) as int as byte
+            data[(o + 5) as int] = (uval >> 40 & 255) as int as byte
+            data[(o + 4) as int] = (uval >> 32 & 255) as int as byte
+            data[(o + 3) as int] = (uval >> 24 & 255) as int as byte
+            data[(o + 2) as int] = (uval >> 16 & 255) as int as byte
+            data[(o + 1) as int] = (uval >> 8 & 255) as int as byte
+            data[o as int] = (uval & 255) as int as byte
+        } else if rkind == 10 || rkind == 11 {
+            let fv = addrs[rsym]
+            if roff < 0 || roff > dlim4 { return ri }
+            let add_u = if radd >= 0 then radd as u64 else 18446744073709551615 - (-1 - radd) as u64
+            let uval = (fv as wrapping[u64] + add_u as wrapping[u64]) as u64
+            if (radd < 0) != (uval < fv) { return ri }
+            if rkind == 10 {
+                if uval > 4294967295 { return ri }
+            } else if uval > 2147483647 && uval < 18446744071562067968 {
+                return ri
+            }
+            let o = roff as wrapping[int]
+            data[(o + 3) as int] = (uval >> 24 & 255) as int as byte
+            data[(o + 2) as int] = (uval >> 16 & 255) as int as byte
+            data[(o + 1) as int] = (uval >> 8 & 255) as int as byte
+            data[o as int] = (uval & 255) as int as byte
+        } else {
+            return ri
+        }
+    }
+    hi
+}
+
 /// Fast non-provenance relocation of object oi using a precomputed symbol-address cache.
 /// Only copies pristine bytes for atoms with relaxable TLS/GOT relocations and only indexes
 /// sites when TLSGD/TLSLD call pairs are present.
@@ -84,6 +202,7 @@ pub fn object_fast(
     var pre_bytes = List[byte]()
     for ri in lo..hi {
         let k = l.relocs[ri].kind
+        if k < 19 { continue }
         if k == 42 || k == 22 {
             let a = l.relocs[ri].atom
             if l.atoms[a].live {
@@ -132,196 +251,116 @@ pub fn object_fast(
     let has_got_slot = l.got_slot.len == nsyms * 2
     var got_base_ready = false
     var got_base: u64 = 0
+    if has_winners && has_got_slot {
+        let gb = l.synthetics["_GLOBAL_OFFSET_TABLE_"] else 0
+        if gb != 0 {
+            got_base = gb
+            got_base_ready = true
+        }
+    }
     var pre_pos: int = 0
     var last_atom: int = -1
     var last_out_addr: u64 = 0
     var last_atom_off: int = 0
     var last_tombstone = false
-    for ri in lo..hi {
-        let atom = l.relocs[ri].atom
-        if !l.atoms[atom].live { continue }
-        let rkind = l.relocs[ri].kind
-        var pre_rex: int = 0
-        var pre_op: int = 0
-        var pre_modrm: int = 0
-        if rkind == 42 || rkind == 22 {
-            pre_rex = pre_bytes[pre_pos] as int
-            pre_op = pre_bytes[pre_pos + 1] as int
-            pre_modrm = pre_bytes[pre_pos + 2] as int
-            pre_pos += 3
-        }
-        let roff = l.relocs[ri].offset
-        if has_tls_pair {
-            let here = layout.site_lookup_range(l.relocs, lo, relocation_at, atom, roff)
-            if here >= 0 && skipped[here - lo] { continue }
-        }
-        if atom != last_atom {
-            last_atom = atom
-            let out = l.atoms[atom].output
-            last_out_addr = l.outputs[out].address
-            last_atom_off = l.atoms[atom].offset
-            last_tombstone = l.atoms[atom].flags & 2 == 0 ||
-                l.atoms[atom].name.len == 9 && l.atoms[atom].name == ".eh_frame"
-        }
-        let rsym = l.relocs[ri].symbol
-        let radd = l.relocs[ri].addend
-        let tombstone = last_tombstone
-        let fullvalue = if has_cache &&
-            (cache.flags[rsym] == 0 as byte || tombstone && cache.flags[rsym] == 1 as byte) {
-            cache.addrs[rsym]
-        } else {
-            layout.address(l, s, rsym, tombstone)?
-        }
-        let place_off = last_atom_off + roff
-        if (rkind == 2 || rkind == 4) &&
-            place_off >= 0 &&
-            last_out_addr < 9223372036854775808 - place_off as u64 &&
-            fullvalue < 9223372036854775808 &&
-            radd >= -2147483648 &&
-            radd <= 2147483647 &&
-            roff >= 0 &&
-            l.atoms[atom].data.len >= 4 &&
-            roff <= l.atoms[atom].data.len - 4 {
-            let place_i = (last_out_addr + place_off as u64) as int
-            let diff = fullvalue as int - place_i
-            if diff >= -4294967296 && diff <= 4294967296 {
-                let v = diff + radd
-                if v >= -2147483648 && v <= 2147483647 {
-                    let bits = (v & 4294967295) as u64
-                    let o = roff as wrapping[int]
-                    l.atoms[atom].data[(o + 3) as int] = (bits >> 24 & 255) as int as byte
-                    l.atoms[atom].data[(o + 2) as int] = (bits >> 16 & 255) as int as byte
-                    l.atoms[atom].data[(o + 1) as int] = (bits >> 8 & 255) as int as byte
-                    l.atoms[atom].data[o as int] = (bits & 255) as int as byte
-                    continue
-                }
+    var last_run_end: int = lo
+    var cur_i = lo
+    while cur_i < hi {
+        let cur_atom = l.relocs[cur_i].atom
+        if !l.atoms[cur_atom].live { cur_i += 1; continue }
+        if !has_tls_pair && has_cache {
+            if cur_atom != last_atom || cur_i >= last_run_end {
+                last_atom = cur_atom
+                let out = l.atoms[cur_atom].output
+                last_out_addr = l.outputs[out].address
+                last_atom_off = l.atoms[cur_atom].offset
+                last_tombstone = l.atoms[cur_atom].flags & 2 == 0 ||
+                    l.atoms[cur_atom].name.len == 9 && l.atoms[cur_atom].name == ".eh_frame"
+                var re = cur_i + 1
+                while re < hi && l.relocs[re].atom == cur_atom { re += 1 }
+                last_run_end = re
             }
+            let next_i = reloc_atom_fast(
+                mut l.atoms[cur_atom].data,
+                l.relocs,
+                cur_i,
+                last_run_end,
+                last_out_addr,
+                last_atom_off,
+                last_tombstone,
+                cache.addrs,
+                cache.flags,
+                s.winners,
+                l.got_slot,
+                got_base,
+            )
+            if next_i >= last_run_end { cur_i = last_run_end; continue }
+            cur_i = next_i
         }
-        let place = vadd_fast(last_out_addr, place_off)?
-        if rkind == 2 || rkind == 4 {
-            let v = relative64(fullvalue, radd, place)?
-            if v < -2147483648 || v > 2147483647 {
-                return Bad(
-                    "relocation overflow at {site(l, s, ri)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
-                )
+        let one_i = cur_i
+        cur_i += 1
+        for ri in one_i..one_i + 1 {
+            let atom = l.relocs[ri].atom
+            if !l.atoms[atom].live { continue }
+            let rkind = l.relocs[ri].kind
+            var pre_rex: int = 0
+            var pre_op: int = 0
+            var pre_modrm: int = 0
+            if rkind == 42 || rkind == 22 {
+                pre_rex = pre_bytes[pre_pos] as int
+                pre_op = pre_bytes[pre_pos + 1] as int
+                pre_modrm = pre_bytes[pre_pos + 2] as int
+                pre_pos += 3
             }
-            put4(mut l.atoms[atom].data, roff, bits_i64(v))?
-            continue
-        }
-        if rkind == 1 || rkind == 17 {
-            put8(mut l.atoms[atom].data, roff, absolute64(fullvalue, radd)?)?
-            continue
-        }
-        if rkind == 10 || rkind == 11 {
-            let sa = signed_u64(absolute64(fullvalue, radd)?)
-            if rkind == 11 && (sa < -2147483648 || sa > 2147483647) ||
-                rkind == 10 && (sa < 0 || sa > 4294967295) {
-                return Bad(
-                    "relocation overflow at {site(l, s, ri)}: {sa} does not fit 32 bits (AMD64 psABI table 4.9)",
-                )
+            let roff = l.relocs[ri].offset
+            if has_tls_pair {
+                let here = layout.site_lookup_range(l.relocs, lo, relocation_at, atom, roff)
+                if here >= 0 && skipped[here - lo] { continue }
             }
-            put4(mut l.atoms[atom].data, roff, bits_i64(sa))?
-            continue
-        }
-        if rkind == 9 {
-            let symbol = if has_winners then s.winners[rsym] else layout.target(s, rsym)?
-            let off = if has_got_slot {
-                let g = l.got_slot[symbol * 2]
-                if g < 0 { return Bad("missing GOT slot at {site(l, s, ri)}") }
-                g
+            if atom != last_atom {
+                last_atom = atom
+                let out = l.atoms[atom].output
+                last_out_addr = l.outputs[out].address
+                last_atom_off = l.atoms[atom].offset
+                last_tombstone = l.atoms[atom].flags & 2 == 0 ||
+                    l.atoms[atom].name.len == 9 && l.atoms[atom].name == ".eh_frame"
+            }
+            let rsym = l.relocs[ri].symbol
+            let radd = l.relocs[ri].addend
+            let tombstone = last_tombstone
+            let fullvalue = if has_cache &&
+                (cache.flags[rsym] == 0 as byte || tombstone && cache.flags[rsym] == 1 as byte) {
+                cache.addrs[rsym]
             } else {
-                l.got["{symbol}:false"] else { return Bad("missing GOT slot at {site(l, s, ri)}") }
+                layout.address(l, s, rsym, tombstone)?
             }
-            if !got_base_ready {
-                got_base = l.synthetics["_GLOBAL_OFFSET_TABLE_"] else {
-                    return Bad("missing GOT base")
-                }
-                got_base_ready = true
-            }
-            let v = relative64(vadd_fast(got_base, off)?, radd, place)?
-            if v < -2147483648 || v > 2147483647 {
-                return Bad(
-                    "relocation overflow at {site(l, s, ri)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
-                )
-            }
-            put4(mut l.atoms[atom].data, roff, bits_i64(v))?
-            continue
-        }
-        if rkind == 21 || rkind == 23 {
-            let sa = signed_u64(absolute64(fullvalue, radd)?)
-            let tp = rkind == 23 || l.atoms[atom].flags & 4 != 0
-            let v = sa - (if tp then tls_end else 0)
-            if v < -2147483648 || v > 2147483647 {
-                return Bad(
-                    "relocation overflow at {site(l, s, ri)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
-                )
-            }
-            put4(mut l.atoms[atom].data, roff, bits_i64(v))?
-            continue
-        }
-        let symbol = if has_winners then s.winners[rsym] else layout.target(s, rsym)?
-        let value = signed_u64(fullvalue)
-        if rkind == 19 || rkind == 20 {
-            let k = orig_idx[atom - first]
-            if radd != -4 {
-                return Bad("unsupported TLS addend at {site(l, s, ri)} (psABI 4.5)")
-            }
-            let gd = rkind == 19
-            let begin = roff - (if gd then 4 else 3)
-            var calloff = roff + (if gd then 8 else 5)
-            var indirect = false
-            if gd {
-                if !matches(original[k], begin, [102, 72, 141, 61]) {
-                    return Bad("unrecognized TLSGD prefix at {site(l, s, ri)} (psABI 11.1)")
-                }
-                if !matches(original[k], begin + 8, [102, 102, 72, 232]) {
-                    if !matches(original[k], begin + 8, [102, 72, 255, 21]) {
-                        return Bad("unrecognized TLSGD call at {site(l, s, ri)}")
+            let place_off = last_atom_off + roff
+            if (rkind == 2 || rkind == 4) &&
+                place_off >= 0 &&
+                last_out_addr < 9223372036854775808 - place_off as u64 &&
+                fullvalue < 9223372036854775808 &&
+                radd >= -2147483648 &&
+                radd <= 2147483647 &&
+                roff >= 0 &&
+                l.atoms[atom].data.len >= 4 &&
+                roff <= l.atoms[atom].data.len - 4 {
+                let place_i = (last_out_addr + place_off as u64) as int
+                let diff = fullvalue as int - place_i
+                if diff >= -4294967296 && diff <= 4294967296 {
+                    let v = diff + radd
+                    if v >= -2147483648 && v <= 2147483647 {
+                        let bits = (v & 4294967295) as u64
+                        let o = roff as wrapping[int]
+                        l.atoms[atom].data[(o + 3) as int] = (bits >> 24 & 255) as int as byte
+                        l.atoms[atom].data[(o + 2) as int] = (bits >> 16 & 255) as int as byte
+                        l.atoms[atom].data[(o + 1) as int] = (bits >> 8 & 255) as int as byte
+                        l.atoms[atom].data[o as int] = (bits & 255) as int as byte
+                        continue
                     }
-                    indirect = true
-                }
-            } else {
-                if !matches(original[k], begin, [72, 141, 61]) {
-                    return Bad("unrecognized TLSLD prefix at {site(l, s, ri)} (psABI 11.1)")
-                }
-                if !matches(original[k], begin + 7, [232]) {
-                    if !matches(original[k], begin + 7, [255, 21]) {
-                        return Bad("unrecognized TLSLD call at {site(l, s, ri)}")
-                    }
-                    calloff += 1
-                    indirect = true
                 }
             }
-            let pair = layout.site_lookup_range(l.relocs, lo, relocation_at, atom, calloff)
-            if pair < 0 { return Bad("missing TLS call relocation at {site(l, s, ri)}") }
-            if s.symbols[l.relocs[pair].symbol].name != "__tls_get_addr" ||
-                l.relocs[pair].kind != (if indirect then 9 else 4) ||
-                l.relocs[pair].addend != -4 {
-                return Bad("invalid TLS call pair at {site(l, s, ri)}")
-            }
-            skipped[pair - lo] = true
-            if gd {
-                if s.symbols[symbol].kind != 6 {
-                    return Bad("TLSGD target is not STT_TLS at {site(l, s, ri)}")
-                }
-                bytes(mut l, atom, begin, [100, 72, 139, 4, 37, 0, 0, 0, 0, 72, 141, 128])?
-                number(mut l, atom, begin + 12, 4, value - tls_end, true, s, ri)?
-            } else if indirect {
-                bytes(mut l, atom, begin, [102, 102, 102, 102, 100, 72, 139, 4, 37, 0, 0, 0, 0])?
-            } else {
-                bytes(mut l, atom, begin, [102, 102, 102, 100, 72, 139, 4, 37, 0, 0, 0, 0])?
-            }
-        } else if rkind == 42 || rkind == 22 {
-            let rex = pre_rex
-            let opcode = pre_op
-            let modrm = pre_modrm
-            if rkind == 42 &&
-                (rex == 72 || rex == 76) &&
-                opcode == 139 &&
-                modrm & 199 == 5 &&
-                radd == -4 &&
-                reachable32(fullvalue, radd, place) {
-                l.atoms[atom].data[roff - 2] = 141 as byte
+            let place = vadd_fast(last_out_addr, place_off)?
+            if rkind == 2 || rkind == 4 {
                 let v = relative64(fullvalue, radd, place)?
                 if v < -2147483648 || v > 2147483647 {
                     return Bad(
@@ -329,28 +368,31 @@ pub fn object_fast(
                     )
                 }
                 put4(mut l.atoms[atom].data, roff, bits_i64(v))?
-            } else if rkind == 22 &&
-                (rex == 72 || rex == 76) &&
-                opcode == 139 &&
-                modrm & 199 == 5 &&
-                radd == -4 {
-                l.atoms[atom].data[roff - 3] = (72 | (rex & 4) >> 2) as byte
-                l.atoms[atom].data[roff - 2] = 199 as byte
-                l.atoms[atom].data[roff - 1] = (192 | modrm >> 3 & 7) as byte
-                let v = value - tls_end
-                if v < -2147483648 || v > 2147483647 {
+                continue
+            }
+            if rkind == 1 || rkind == 17 {
+                put8(mut l.atoms[atom].data, roff, absolute64(fullvalue, radd)?)?
+                continue
+            }
+            if rkind == 10 || rkind == 11 {
+                let sa = signed_u64(absolute64(fullvalue, radd)?)
+                if rkind == 11 && (sa < -2147483648 || sa > 2147483647) ||
+                    rkind == 10 && (sa < 0 || sa > 4294967295) {
                     return Bad(
-                        "relocation overflow at {site(l, s, ri)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
+                        "relocation overflow at {site(l, s, ri)}: {sa} does not fit 32 bits (AMD64 psABI table 4.9)",
                     )
                 }
-                put4(mut l.atoms[atom].data, roff, bits_i64(v))?
-            } else {
+                put4(mut l.atoms[atom].data, roff, bits_i64(sa))?
+                continue
+            }
+            if rkind == 9 {
+                let symbol = if has_winners then s.winners[rsym] else layout.target(s, rsym)?
                 let off = if has_got_slot {
-                    let g = l.got_slot[symbol * 2 + (if rkind == 22 then 1 else 0)]
+                    let g = l.got_slot[symbol * 2]
                     if g < 0 { return Bad("missing GOT slot at {site(l, s, ri)}") }
                     g
                 } else {
-                    l.got["{symbol}:{rkind == 22}"] else {
+                    l.got["{symbol}:false"] else {
                         return Bad("missing GOT slot at {site(l, s, ri)}")
                     }
                 }
@@ -367,6 +409,134 @@ pub fn object_fast(
                     )
                 }
                 put4(mut l.atoms[atom].data, roff, bits_i64(v))?
+                continue
+            }
+            if rkind == 21 || rkind == 23 {
+                let sa = signed_u64(absolute64(fullvalue, radd)?)
+                let tp = rkind == 23 || l.atoms[atom].flags & 4 != 0
+                let v = sa - (if tp then tls_end else 0)
+                if v < -2147483648 || v > 2147483647 {
+                    return Bad(
+                        "relocation overflow at {site(l, s, ri)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
+                    )
+                }
+                put4(mut l.atoms[atom].data, roff, bits_i64(v))?
+                continue
+            }
+            let symbol = if has_winners then s.winners[rsym] else layout.target(s, rsym)?
+            let value = signed_u64(fullvalue)
+            if rkind == 19 || rkind == 20 {
+                let k = orig_idx[atom - first]
+                if radd != -4 {
+                    return Bad("unsupported TLS addend at {site(l, s, ri)} (psABI 4.5)")
+                }
+                let gd = rkind == 19
+                let begin = roff - (if gd then 4 else 3)
+                var calloff = roff + (if gd then 8 else 5)
+                var indirect = false
+                if gd {
+                    if !matches(original[k], begin, [102, 72, 141, 61]) {
+                        return Bad("unrecognized TLSGD prefix at {site(l, s, ri)} (psABI 11.1)")
+                    }
+                    if !matches(original[k], begin + 8, [102, 102, 72, 232]) {
+                        if !matches(original[k], begin + 8, [102, 72, 255, 21]) {
+                            return Bad("unrecognized TLSGD call at {site(l, s, ri)}")
+                        }
+                        indirect = true
+                    }
+                } else {
+                    if !matches(original[k], begin, [72, 141, 61]) {
+                        return Bad("unrecognized TLSLD prefix at {site(l, s, ri)} (psABI 11.1)")
+                    }
+                    if !matches(original[k], begin + 7, [232]) {
+                        if !matches(original[k], begin + 7, [255, 21]) {
+                            return Bad("unrecognized TLSLD call at {site(l, s, ri)}")
+                        }
+                        calloff += 1
+                        indirect = true
+                    }
+                }
+                let pair = layout.site_lookup_range(l.relocs, lo, relocation_at, atom, calloff)
+                if pair < 0 { return Bad("missing TLS call relocation at {site(l, s, ri)}") }
+                if s.symbols[l.relocs[pair].symbol].name != "__tls_get_addr" ||
+                    l.relocs[pair].kind != (if indirect then 9 else 4) ||
+                    l.relocs[pair].addend != -4 {
+                    return Bad("invalid TLS call pair at {site(l, s, ri)}")
+                }
+                skipped[pair - lo] = true
+                if gd {
+                    if s.symbols[symbol].kind != 6 {
+                        return Bad("TLSGD target is not STT_TLS at {site(l, s, ri)}")
+                    }
+                    bytes(mut l, atom, begin, [100, 72, 139, 4, 37, 0, 0, 0, 0, 72, 141, 128])?
+                    number(mut l, atom, begin + 12, 4, value - tls_end, true, s, ri)?
+                } else if indirect {
+                    bytes(
+                        mut l,
+                        atom,
+                        begin,
+                        [102, 102, 102, 102, 100, 72, 139, 4, 37, 0, 0, 0, 0],
+                    )?
+                } else {
+                    bytes(mut l, atom, begin, [102, 102, 102, 100, 72, 139, 4, 37, 0, 0, 0, 0])?
+                }
+            } else if rkind == 42 || rkind == 22 {
+                let rex = pre_rex
+                let opcode = pre_op
+                let modrm = pre_modrm
+                if rkind == 42 &&
+                    (rex == 72 || rex == 76) &&
+                    opcode == 139 &&
+                    modrm & 199 == 5 &&
+                    radd == -4 &&
+                    reachable32(fullvalue, radd, place) {
+                    l.atoms[atom].data[roff - 2] = 141 as byte
+                    let v = relative64(fullvalue, radd, place)?
+                    if v < -2147483648 || v > 2147483647 {
+                        return Bad(
+                            "relocation overflow at {site(l, s, ri)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
+                        )
+                    }
+                    put4(mut l.atoms[atom].data, roff, bits_i64(v))?
+                } else if rkind == 22 &&
+                    (rex == 72 || rex == 76) &&
+                    opcode == 139 &&
+                    modrm & 199 == 5 &&
+                    radd == -4 {
+                    l.atoms[atom].data[roff - 3] = (72 | (rex & 4) >> 2) as byte
+                    l.atoms[atom].data[roff - 2] = 199 as byte
+                    l.atoms[atom].data[roff - 1] = (192 | modrm >> 3 & 7) as byte
+                    let v = value - tls_end
+                    if v < -2147483648 || v > 2147483647 {
+                        return Bad(
+                            "relocation overflow at {site(l, s, ri)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
+                        )
+                    }
+                    put4(mut l.atoms[atom].data, roff, bits_i64(v))?
+                } else {
+                    let off = if has_got_slot {
+                        let g = l.got_slot[symbol * 2 + (if rkind == 22 then 1 else 0)]
+                        if g < 0 { return Bad("missing GOT slot at {site(l, s, ri)}") }
+                        g
+                    } else {
+                        l.got["{symbol}:{rkind == 22}"] else {
+                            return Bad("missing GOT slot at {site(l, s, ri)}")
+                        }
+                    }
+                    if !got_base_ready {
+                        got_base = l.synthetics["_GLOBAL_OFFSET_TABLE_"] else {
+                            return Bad("missing GOT base")
+                        }
+                        got_base_ready = true
+                    }
+                    let v = relative64(vadd_fast(got_base, off)?, radd, place)?
+                    if v < -2147483648 || v > 2147483647 {
+                        return Bad(
+                            "relocation overflow at {site(l, s, ri)}: {v} does not fit 32 bits (AMD64 psABI table 4.9)",
+                        )
+                    }
+                    put4(mut l.atoms[atom].data, roff, bits_i64(v))?
+                }
             }
         }
     }

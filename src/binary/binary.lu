@@ -104,6 +104,7 @@ pub fn u64_at(bytes: List[byte], off: int) -> u64 {
 /// True when every byte in `bytes[start..start + len]` is 7-bit ASCII.
 pub fn is_ascii_range(bytes: List[byte], start: int, len: int) -> bool {
     if start < 0 || len < 0 || start > bytes.len || len > bytes.len - start { return false }
+    if start == 0 && len == bytes.len { return is_ascii(bytes) }
     let end = start + len
     var acc: int = 0
     var i = start as wrapping[int]

@@ -770,17 +770,19 @@ fn rela_records_slice(
         0
     }
     let x86_mask: u64 = 4398062898710
-    var p: int = base
+    if count > 0 && (base < 0 || base > raw.len - count * 24) {
+        return Bad("truncated range (gABI ch.4)")
+    }
+    var p = base as wrapping[int]
     for _ in 0..count {
-        if p < 0 || p > raw.len - 24 { return Bad("truncated range (gABI ch.4)") }
-        let info = raw[p + 8] as int as u64 |
-            raw[p + 9] as int as u64 << 8 |
-            raw[p + 10] as int as u64 << 16 |
-            raw[p + 11] as int as u64 << 24 |
-            raw[p + 12] as int as u64 << 32 |
-            raw[p + 13] as int as u64 << 40 |
-            raw[p + 14] as int as u64 << 48 |
-            raw[p + 15] as int as u64 << 56
+        let info = raw[(p + 8) as int] as int as u64 |
+            raw[(p + 9) as int] as int as u64 << 8 |
+            raw[(p + 10) as int] as int as u64 << 16 |
+            raw[(p + 11) as int] as int as u64 << 24 |
+            raw[(p + 12) as int] as int as u64 << 32 |
+            raw[(p + 13) as int] as int as u64 << 40 |
+            raw[(p + 14) as int] as int as u64 << 48 |
+            raw[(p + 15) as int] as int as u64 << 56
         let kind = (info & 4294967295) as int
         if !(machine == 62 && kind >= 0 && kind <= 42 && x86_mask >> kind as u64 & 1 != 0) &&
             !supported(machine, kind) {
@@ -795,25 +797,25 @@ fn rela_records_slice(
         }
         let symbol = sym_base + sidx as int
         let width = if kind == 1 || kind == 17 || kind == 257 then 8 else 4
-        let off_u = raw[p] as int as u64 |
-            raw[p + 1] as int as u64 << 8 |
-            raw[p + 2] as int as u64 << 16 |
-            raw[p + 3] as int as u64 << 24 |
-            raw[p + 4] as int as u64 << 32 |
-            raw[p + 5] as int as u64 << 40 |
-            raw[p + 6] as int as u64 << 48 |
-            raw[p + 7] as int as u64 << 56
+        let off_u = raw[p as int] as int as u64 |
+            raw[(p + 1) as int] as int as u64 << 8 |
+            raw[(p + 2) as int] as int as u64 << 16 |
+            raw[(p + 3) as int] as int as u64 << 24 |
+            raw[(p + 4) as int] as int as u64 << 32 |
+            raw[(p + 5) as int] as int as u64 << 40 |
+            raw[(p + 6) as int] as int as u64 << 48 |
+            raw[(p + 7) as int] as int as u64 << 56
         if off_u > atom_size as u64 { return Bad("offset exceeds input (gABI ch.4)") }
         let offset = off_u as int
         if width > atom_size - offset { return Bad("relocation extends past section") }
-        let add_u = raw[p + 16] as int as u64 |
-            raw[p + 17] as int as u64 << 8 |
-            raw[p + 18] as int as u64 << 16 |
-            raw[p + 19] as int as u64 << 24 |
-            raw[p + 20] as int as u64 << 32 |
-            raw[p + 21] as int as u64 << 40 |
-            raw[p + 22] as int as u64 << 48 |
-            raw[p + 23] as int as u64 << 56
+        let add_u = raw[(p + 16) as int] as int as u64 |
+            raw[(p + 17) as int] as int as u64 << 8 |
+            raw[(p + 18) as int] as int as u64 << 16 |
+            raw[(p + 19) as int] as int as u64 << 24 |
+            raw[(p + 20) as int] as int as u64 << 32 |
+            raw[(p + 21) as int] as int as u64 << 40 |
+            raw[(p + 22) as int] as int as u64 << 48 |
+            raw[(p + 23) as int] as int as u64 << 56
         let addend = if add_u <= 9223372036854775807 {
             add_u as int
         } else {
@@ -826,7 +828,7 @@ fn rela_records_slice(
             kind: kind,
             addend: addend,
         })
-        p += 24
+        p = p + 24
     }
 }
 
@@ -1018,14 +1020,16 @@ fn scan_rela_symbols(
     }
     if sym_base < 0 { return Bad("relocation symbol index outside table") }
     let sym_limit = (s.objects[oi].image.sections[link].size / 24) as u64
-    var p: int = base
+    if count > 0 && (base < 0 || base > raw.len - count * 24) {
+        return Bad("truncated range (gABI ch.4)")
+    }
+    var p = base as wrapping[int]
     for _ in 0..count {
-        if p < 0 || p > raw.len - 24 { return Bad("truncated range (gABI ch.4)") }
-        let sidx = raw[p + 12] as int as u64 |
-            raw[p + 13] as int as u64 << 8 |
-            raw[p + 14] as int as u64 << 16 |
-            raw[p + 15] as int as u64 << 24
-        p += 24
+        let sidx = raw[(p + 12) as int] as int as u64 |
+            raw[(p + 13) as int] as int as u64 << 8 |
+            raw[(p + 14) as int] as int as u64 << 16 |
+            raw[(p + 15) as int] as int as u64 << 24
+        p = p + 24
         if sidx >= sym_limit { return Bad("relocation symbol index outside table") }
         let rsym = sym_base + sidx as int
         let wid = if has_winners then s.winners[rsym] else target(s, rsym)?
