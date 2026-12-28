@@ -1,0 +1,291 @@
+//! member: false
+
+use front
+use layout
+use relocate
+use resolve
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+// Build an ELF64 object containing:
+// - .text.tls: one valid TLSGD sequence (R_X86_64_TLSGD + R_X86_64_PLT32 to __tls_get_addr)
+// - .text.hot: `n_relocs` ordinary R_X86_64_PLT32 call sites (no TLS relocations)
+// - .tdata: one 8-byte STT_TLS variable `tls_var`
+// Calling relocate.object_fast must keep per-object TLS site indexing scoped to TLS atoms
+// rather than indexing all `n_relocs` non-TLS sites.
+fn build_tls_mixed_obj(n_relocs: int) -> List[byte] {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let tls_text_nm = shstr.len
+    push_bytes(mut shstr, ".text.tls")
+    (mut shstr).push(0 as byte)
+    let hot_text_nm = shstr.len
+    push_bytes(mut shstr, ".text.hot")
+    (mut shstr).push(0 as byte)
+    let tdata_nm = shstr.len
+    push_bytes(mut shstr, ".tdata")
+    (mut shstr).push(0 as byte)
+    let rela_tls_nm = shstr.len
+    push_bytes(mut shstr, ".rela.text.tls")
+    (mut shstr).push(0 as byte)
+    let rela_hot_nm = shstr.len
+    push_bytes(mut shstr, ".rela.text.hot")
+    (mut shstr).push(0 as byte)
+    let shstr_nm = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let symtab_nm = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let strtab_nm = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    // .text.tls: 16-byte TLSGD sequence (66 48 8d 3d 00 00 00 00 66 66 48 e8 00 00 00 00) + ret
+    var tls_text: List[byte] = [
+        102 as byte,
+        72 as byte,
+        141 as byte,
+        61 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        102 as byte,
+        102 as byte,
+        72 as byte,
+        232 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        195 as byte,
+    ]
+    // .text.hot: n_relocs * 5-byte `call rel32` + ret
+    var hot_text = List[byte]()
+    (mut hot_text).reserve(n_relocs * 5 + 1)
+    for _ in 0..n_relocs {
+        (mut hot_text).push(232 as byte)
+        (mut hot_text).push(0 as byte)
+        (mut hot_text).push(0 as byte)
+        (mut hot_text).push(0 as byte)
+        (mut hot_text).push(0 as byte)
+    }
+    (mut hot_text).push(195 as byte)
+    var tdata = List[byte]()
+    for _ in 0..8 { (mut tdata).push(0 as byte) }
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    let start_ni = strtab.len
+    push_bytes(mut strtab, "_start")
+    (mut strtab).push(0 as byte)
+    let hot_ni = strtab.len
+    push_bytes(mut strtab, "hot_fn")
+    (mut strtab).push(0 as byte)
+    let tvar_ni = strtab.len
+    push_bytes(mut strtab, "tls_var")
+    (mut strtab).push(0 as byte)
+    let tga_ni = strtab.len
+    push_bytes(mut strtab, "__tls_get_addr")
+    (mut strtab).push(0 as byte)
+
+    var symtab = List[byte]()
+    for _ in 0..24 { (mut symtab).push(0 as byte) }
+    // sym 1: _start in .text.tls (sec 1)
+    push_le(mut symtab, start_ni as u64, 4)
+    push_le(mut symtab, 18, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, 1, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, tls_text.len as u64, 8)
+    // sym 2: hot_fn in .text.hot (sec 2)
+    push_le(mut symtab, hot_ni as u64, 4)
+    push_le(mut symtab, 18, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, 2, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, hot_text.len as u64, 8)
+    // sym 3: tls_var in .tdata (sec 3, STT_TLS=6, GLOBAL=1 -> 22)
+    push_le(mut symtab, tvar_ni as u64, 4)
+    push_le(mut symtab, 22, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, 3, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, 8, 8)
+    // sym 4: __tls_get_addr (SHN_UNDEF, GLOBAL)
+    push_le(mut symtab, tga_ni as u64, 4)
+    push_le(mut symtab, 16, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, 0, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, 0, 8)
+
+    var rela_tls = List[byte]()
+    // R_X86_64_TLSGD (19) at off 4 -> sym 3, addend -4
+    push_le(mut rela_tls, 4, 8)
+    push_le(mut rela_tls, 3 as u64 << 32 | 19, 8)
+    push_le(mut rela_tls, 18446744073709551612, 8)
+    // R_X86_64_PLT32 (4) at off 12 -> sym 4, addend -4
+    push_le(mut rela_tls, 12, 8)
+    push_le(mut rela_tls, 4 as u64 << 32 | 4, 8)
+    push_le(mut rela_tls, 18446744073709551612, 8)
+
+    var rela_hot = List[byte]()
+    (mut rela_hot).reserve(n_relocs * 24)
+    for i in 0..n_relocs {
+        // R_X86_64_PLT32 (4) -> sym 1 (_start), addend -4
+        push_le(mut rela_hot, (i * 5 + 1) as u64, 8)
+        push_le(mut rela_hot, 1 as u64 << 32 | 4, 8)
+        push_le(mut rela_hot, 18446744073709551612, 8)
+    }
+
+    let tls_text_off: int = 64
+    let hot_text_off = (tls_text_off + tls_text.len + 15) / 16 * 16
+    let tdata_off = (hot_text_off + hot_text.len + 7) / 8 * 8
+    let rela_tls_off = (tdata_off + tdata.len + 7) / 8 * 8
+    let rela_hot_off = rela_tls_off + rela_tls.len
+    let shstr_off = rela_hot_off + rela_hot.len
+    let symtab_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let strtab_off = symtab_off + symtab.len
+    let shoff = (strtab_off + strtab.len + 7) / 8 * 8
+
+    var out = List[byte]()
+    (mut out).reserve(shoff + 9 * 64)
+    (mut out).push(127 as byte)
+    (mut out).push(69 as byte)
+    (mut out).push(76 as byte)
+    (mut out).push(70 as byte)
+    (mut out).push(2 as byte)
+    (mut out).push(1 as byte)
+    (mut out).push(1 as byte)
+    for _ in 0..9 { (mut out).push(0 as byte) }
+    push_le(mut out, 1, 2)
+    push_le(mut out, 62, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, 0, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, shoff as u64, 8)
+    push_le(mut out, 0, 4)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 9, 2)
+    push_le(mut out, 6, 2)
+    for b in tls_text { (mut out).push(b) }
+    while out.len < hot_text_off { (mut out).push(0 as byte) }
+    for b in hot_text { (mut out).push(b) }
+    while out.len < tdata_off { (mut out).push(0 as byte) }
+    for b in tdata { (mut out).push(b) }
+    while out.len < rela_tls_off { (mut out).push(0 as byte) }
+    for b in rela_tls { (mut out).push(b) }
+    for b in rela_hot { (mut out).push(b) }
+    for b in shstr { (mut out).push(b) }
+    while out.len < symtab_off { (mut out).push(0 as byte) }
+    for b in symtab { (mut out).push(b) }
+    for b in strtab { (mut out).push(b) }
+    while out.len < shoff { (mut out).push(0 as byte) }
+
+    push_shdr(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut out, tls_text_nm, 1, 6, tls_text_off, tls_text.len, 0, 0, 16, 0)
+    push_shdr(mut out, hot_text_nm, 1, 6, hot_text_off, hot_text.len, 0, 0, 16, 0)
+    push_shdr(mut out, tdata_nm, 1, 1027, tdata_off, tdata.len, 0, 0, 8, 0)
+    push_shdr(mut out, rela_tls_nm, 4, 0, rela_tls_off, rela_tls.len, 7, 1, 8, 24)
+    push_shdr(mut out, rela_hot_nm, 4, 0, rela_hot_off, rela_hot.len, 7, 2, 8, 24)
+    push_shdr(mut out, shstr_nm, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut out, symtab_nm, 2, 0, symtab_off, symtab.len, 8, 1, 8, 24)
+    push_shdr(mut out, strtab_nm, 3, 0, strtab_off, strtab.len, 0, 0, 1, 0)
+    out
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let obj_path = "target/tls-fast-reloc.o"
+    let n_relocs: int = 1024
+    fs_write_bytes(obj_path, build_tls_mixed_obj(n_relocs)) else |_| {
+        return Bad("cannot write tls fixture")
+    }
+    defer fs_remove(obj_path) else |_| {}
+
+    let plan = front.parse(["-nostdlib", obj_path])?
+    var state = resolve.empty()
+    defer resolve.finish(state)
+    resolve.run_link(mut state, plan)?
+    resolve.settle(mut state)
+    var lay = layout.read_plan_gc(state, false, true, false, false)?
+    layout.collect(mut lay, state, plan)?
+    layout.load(mut lay, state)?
+    layout.place(mut lay, state)?
+    let cache = layout.sym_cache(lay, state)
+    relocate.prepare(lay, state)?
+
+    var scratch_bytes: int = 0
+    var fail = List[str]()
+    region rel_r {
+        relocate.object_fast(mut lay, state, 0, cache) else |e| match e {
+            Bad(why) => (mut fail).push(copy why),
+        }
+        scratch_bytes = region_bytes(rel_r)
+    }
+    if fail.len > 0 { return Bad(fail[0]) }
+
+    // Verify TLSGD relaxation rewrote .text.tls to LE sequence: 64 48 8b 04 25 00 00 00 00 48 8d 80
+    let tls_atom = lay.locations[0][1]
+    assert(lay.atoms[tls_atom].data[0] == 100 as byte)
+    assert(lay.atoms[tls_atom].data[1] == 72 as byte)
+    assert(lay.atoms[tls_atom].data[2] == 139 as byte)
+    assert(lay.atoms[tls_atom].data[9] == 72 as byte)
+    assert(lay.atoms[tls_atom].data[10] == 141 as byte)
+    assert(lay.atoms[tls_atom].data[11] == 128 as byte)
+
+    // Verify .text.hot PLT32 calls were patched to jump back to _start.
+    let hot_atom = lay.locations[0][2]
+    let d0 = lay.atoms[hot_atom].data[1] as int |
+        lay.atoms[hot_atom].data[2] as int << 8 |
+        lay.atoms[hot_atom].data[3] as int << 16 |
+        lay.atoms[hot_atom].data[4] as int << 24
+    assert(d0 != 0)
+
+    // Per-atom TLS indexing must stay O(TLS relocs), not O(all relocs in the object).
+    assert(scratch_bytes < 4096)
+    print("tls-fast-reloc-work: scratch={scratch_bytes}B for {n_relocs} hot + 2 TLS relocs, 0 SKIP")
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
