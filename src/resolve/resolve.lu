@@ -40,13 +40,14 @@ pub fn symbol_id(o: Object, t: u64, index: u64) -> int {
     base + index as int
 }
 
-/// Indexed archive state preserves duplicate members by header position.
+/// Indexed archive state preserves duplicate members by header position; headers decode on pull.
 pub struct Library {
     path: str,
     file: binary.Input,
-    archive: ar.Archive,
+    index: ar.Index,
     names: List[str],
     members: List[int],
+    member_offs: List[int],
     selected: List[bool],
     scanned: bool,
 }
@@ -58,6 +59,8 @@ struct Lazy { library: int, member: int }
 pub struct State {
     objects: List[Object],
     symbols: List[Symbol],
+    sym_cap: int,
+    skip_local_names: bool,
     globals: nameidx.Names,
     demands: List[str],
     demanders: nameidx.Names,
@@ -81,6 +84,8 @@ pub fn empty() -> State {
     State {
         objects: List[Object](),
         symbols: List[Symbol](),
+        sym_cap: 0,
+        skip_local_names: false,
         globals: nameidx.names(),
         demands: List[str](),
         demanders: nameidx.names(),
@@ -160,8 +165,9 @@ pub fn demand(mut s: State, name: str, parent: int) -> () ! {Bad(str)} {
 
 fn define(mut s: State, id: int) -> () ! {Bad(str)} {
     let binding = s.symbols[id].binding
+    if binding == 0 { return }
     let name = s.symbols[id].name
-    if binding == 0 || name.len == 0 { return }
+    if name.len == 0 { return }
     if binding != 1 && binding != 2 {
         return Bad("unsupported symbol binding {binding} (gABI Symbol Table)")
     }
@@ -193,7 +199,349 @@ fn define(mut s: State, id: int) -> () ! {Bad(str)} {
     )
 }
 
-fn parse_object(mut s: State, f: binary.Input, label: str) -> int ! {Bad(str)} {
+fn reserve_symbols(mut s: State, need: int) {
+    if need <= s.sym_cap { return }
+    if s.sym_cap == 0 && s.objects.len == 0 {
+        (mut s.symbols).reserve(need)
+        s.sym_cap = need
+        return
+    }
+    var cap = if s.sym_cap < 512 then 512 else s.sym_cap
+    while cap < need {
+        if cap < 4096 {
+            cap = 4096
+        } else if cap < 28672 {
+            cap = 28672
+        } else {
+            cap *= 2
+        }
+    }
+    (mut s.symbols).reserve(cap)
+    s.sym_cap = cap
+}
+
+fn apply_groups(
+    mut s: State,
+    symbol_base: List[int],
+    image: elf.Image,
+    mut discarded: List[bool],
+    grp_flags: List[int],
+    grp_links: List[int],
+    grp_infos: List[int],
+    grp_starts: List[int],
+    grp_members: List[int],
+) -> () ! {Bad(str)} {
+    // Group selection precedes symbol resolution: duplicate COMDAT definitions are not errors.
+    for gi in 0..grp_flags.len {
+        let sig = group_signature(symbol_base, image, grp_links[gi], grp_infos[gi])
+        if sig < 0 { return Bad("missing COMDAT signature") }
+        let name = s.symbols[sig].name
+        let loser = grp_flags[gi] == 1 &&
+            !nameidx.insert_if_absent_hashed(mut s.groups, name, nameidx.hash_key(name), 1)
+        if loser {
+            for k in grp_starts[gi]..grp_starts[gi + 1] { discarded[grp_members[k]] = true }
+        }
+    }
+    (mut s.has_group).push(grp_flags.len > 0)
+}
+
+fn parse_object_large(mut s: State, f: binary.Input, label: str) -> int ! {Bad(str)} {
+    let obj = s.objects.len
+    let first = s.symbols.len
+    let machine = if s.objects.len == 0 then -1 else s.objects[0].image.machine
+    // elf.parse frees its own temporary header/section-table regions; calling it directly
+    // in the outer region avoids copying all Section structs a second time.
+    let image = elf.parse(f)?
+    if image.kind != 1 { return Bad("{label}: static writer requires ET_REL") }
+    if machine >= 0 && image.machine != machine { return Bad("mixed ELF machines refused") }
+    let nsec = image.sections.len
+    var names = List[str]()
+    var discarded = List[bool]()
+    var symbol_base = List[int]()
+    var strtabs = List[str]()
+    (mut names).reserve(nsec)
+    (mut discarded).reserve(nsec)
+    (mut symbol_base).reserve(nsec)
+    var has_grp = false
+    for sec in image.sections { if sec.kind == 17 { has_grp = true; break } }
+    if image.names == 0 {
+        for sec in image.sections {
+            (mut symbol_base).push(-1)
+            if sec.name_index != 0 { return Bad("section name without string table") }
+            (mut names).push("")
+            (mut discarded).push(sec.flags & 2147483648 != 0)
+        }
+    } else {
+        let ns_off = image.sections[image.names].off
+        let ns_size = image.sections[image.names].size
+        var sh_fail = List[str]()
+        region shstr_r {
+            for _ in 0..1 {
+                let shraw = binary.read(f, ns_off, ns_size) else |e| match e {
+                    Bad(why) => { (mut sh_fail).push(copy why); break },
+                }
+                if binary.is_ascii(shraw) {
+                    let sh_s = str_from_utf8(shraw) else ""
+                    (mut strtabs).push(copy sh_s)
+                    let shstr_text = strtabs[strtabs.len - 1]
+                    let slen = shraw.len
+                    var bad_sh = false
+                    for sec in image.sections {
+                        (mut symbol_base).push(-1)
+                        let ni = sec.name_index
+                        if ni < 0 || ni >= slen {
+                            (mut sh_fail).push("string index outside SHT_STRTAB (gABI ch.4)")
+                            bad_sh = true
+                            break
+                        }
+                        if shraw[ni] == 0 as byte {
+                            (mut names).push("")
+                        } else {
+                            let end = bytes_find(shraw, 0 as byte, ni) else |_| {
+                                (mut sh_fail).push("unterminated string table entry (gABI ch.4)")
+                                bad_sh = true
+                                0
+                            }
+                            if bad_sh { break }
+                            (mut names).push(shstr_text[ni..end])
+                        }
+                        (mut discarded).push(sec.flags & 2147483648 != 0)
+                    }
+                    if bad_sh { break }
+                } else {
+                    var bad_sh = false
+                    for sec in image.sections {
+                        (mut symbol_base).push(-1)
+                        let _end = binary.cstring_end(shraw, sec.name_index) else |e| match e {
+                            Bad(why) => {
+                                (mut sh_fail).push(copy why)
+                                bad_sh = true
+                                0
+                            },
+                        }
+                        if bad_sh { break }
+                        let nm = key(shraw, sec.name_index) else |e| match e {
+                            Bad(why) => {
+                                (mut sh_fail).push(copy why)
+                                bad_sh = true
+                                ""
+                            },
+                        }
+                        if bad_sh { break }
+                        (mut names).push(copy nm)
+                        (mut discarded).push(sec.flags & 2147483648 != 0)
+                    }
+                    if bad_sh { break }
+                }
+            }
+        }
+        if sh_fail.len > 0 { return Bad(sh_fail[0]) }
+    }
+    var sym_fail = List[str]()
+    for t in 0..nsec {
+        if image.sections[t].kind != 2 { continue }
+        let s_link = image.sections[t].link
+        let s_entsize = image.sections[t].entsize
+        let s_off = image.sections[t].off
+        let s_size = image.sections[t].size
+        if s_link <= 0 || s_link >= nsec || s_entsize != 24 {
+            return Bad("{label}: invalid symbol table (gABI Symbol Table)")
+        }
+        if image.sections[s_link].kind != 3 { return Bad("symbol sh_link is not STRTAB") }
+        let st_off = image.sections[s_link].off
+        let st_size = image.sections[s_link].size
+        symbol_base[t] = s.symbols.len
+        let count = s_size / 24
+        reserve_symbols(mut s, s.symbols.len + count)
+        region str_r {
+            for _ in 0..1 {
+                let str_raw = binary.read(f, st_off, st_size) else |e| match e {
+                    Bad(why) => { (mut sym_fail).push(copy why); break },
+                }
+                let ascii = binary.is_ascii(str_raw)
+                var text_str = ""
+                if ascii {
+                    let st_s = str_from_utf8(str_raw) else ""
+                    (mut strtabs).push(copy st_s)
+                    text_str = strtabs[strtabs.len - 1]
+                }
+                let slen = str_raw.len
+                let skip_locals = s.skip_local_names &&
+                    !has_grp &&
+                    slen > 0 &&
+                    str_raw[slen - 1] == 0 as byte
+                var chunk_first: int = 0
+                while chunk_first < count && sym_fail.len == 0 {
+                    let n = if count - chunk_first > 4096 then 4096 else count - chunk_first
+                    region sym_chunk {
+                        for _ in 0..1 {
+                            let sym_raw = binary.read(
+                                f,
+                                s_off + chunk_first * 24,
+                                n * 24,
+                            ) else |e| match e {
+                                Bad(why) => { (mut sym_fail).push(copy why); break },
+                            }
+                            if ascii {
+                                var at = 0 as wrapping[int]
+                                for k in 0..n {
+                                    let pos = at as int
+                                    let ni = binary.u32_at(sym_raw, pos) as int
+                                    let info = sym_raw[(at + 4) as int] as int
+                                    let sh = binary.u16_at(sym_raw, (at + 6) as int) as int
+                                    if sh >= nsec && sh != 65521 && sh != 65522 {
+                                        (mut sym_fail).push(
+                                            copy "{label}: unsupported symbol section {sh} (gABI Symbol Table)",
+                                        )
+                                        break
+                                    }
+                                    if ni < 0 || ni >= slen {
+                                        (mut sym_fail).push("string offset outside ELF table")
+                                        break
+                                    }
+                                    let binding = info >> 4
+                                    var sym_name = ""
+                                    if str_raw[ni] != 0 as byte &&
+                                        !(skip_locals && binding == 0 && sh != 0 && sh != 65522) {
+                                        let end = bytes_find(str_raw, 0 as byte, ni) else |_| {
+                                            (mut sym_fail).push("unterminated ELF string")
+                                            -1
+                                        }
+                                        if end < 0 { break }
+                                        sym_name = text_str[ni..end]
+                                    }
+                                    (mut s.symbols).push(
+                                        copy Symbol {
+                                            name: "",
+                                            object: obj,
+                                            table: t,
+                                            index: chunk_first + k,
+                                            section: sh,
+                                            binding: binding,
+                                            kind: info & 15,
+                                            other: sym_raw[(at + 5) as int] as int,
+                                            value: binary.u64_at(sym_raw, (at + 8) as int),
+                                            size: binary.u64_at(sym_raw, (at + 16) as int),
+                                        },
+                                    )
+                                    s.symbols[s.symbols.len - 1].name = sym_name
+                                    at = at + 24
+                                }
+                            } else {
+                                for k in 0..n {
+                                    let pos = k * 24
+                                    let ni = binary.u32_at(sym_raw, pos) as int
+                                    let info = sym_raw[pos + 4] as int
+                                    let sh = binary.u16_at(sym_raw, pos + 6) as int
+                                    if sh >= nsec && sh != 65521 && sh != 65522 {
+                                        (mut sym_fail).push(
+                                            copy "{label}: unsupported symbol section {sh} (gABI Symbol Table)",
+                                        )
+                                        break
+                                    }
+                                    let nm = key(str_raw, ni) else |e| match e {
+                                        Bad(why) => { (mut sym_fail).push(copy why); "" },
+                                    }
+                                    if sym_fail.len > 0 { break }
+                                    (mut strtabs).push(copy nm)
+                                    (mut s.symbols).push(
+                                        copy Symbol {
+                                            name: "",
+                                            object: obj,
+                                            table: t,
+                                            index: chunk_first + k,
+                                            section: sh,
+                                            binding: info >> 4,
+                                            kind: info & 15,
+                                            other: sym_raw[pos + 5] as int,
+                                            value: binary.u64_at(sym_raw, pos + 8),
+                                            size: binary.u64_at(sym_raw, pos + 16),
+                                        },
+                                    )
+                                    s.symbols[s.symbols.len - 1].name = strtabs[strtabs.len - 1]
+                                }
+                            }
+                        }
+                    }
+                    chunk_first += n
+                }
+            }
+        }
+        if sym_fail.len > 0 { return Bad(sym_fail[0]) }
+    }
+    var grp_flags = List[int]()
+    var grp_links = List[int]()
+    var grp_infos = List[int]()
+    var grp_starts = List[int]()
+    var grp_members = List[int]()
+    if has_grp {
+        var grp_fail = List[str]()
+        region grp_r {
+            for sec in image.sections {
+                if sec.kind != 17 { continue }
+                if sec.size < 4 || sec.size % 4 != 0 {
+                    (mut grp_fail).push("invalid SHT_GROUP")
+                    break
+                }
+                let grp_raw = binary.read(f, sec.off, sec.size) else |e| match e {
+                    Bad(why) => { (mut grp_fail).push(copy why); break },
+                }
+                let flag = binary.u32_at(grp_raw, 0)
+                if flag > 1 {
+                    (mut grp_fail).push("unknown SHT_GROUP flags")
+                    break
+                }
+                (mut grp_flags).push(flag as int)
+                (mut grp_links).push(sec.link)
+                (mut grp_infos).push(sec.info)
+                (mut grp_starts).push(grp_members.len)
+                for j in 1..sec.size / 4 {
+                    let member = binary.u32_at(grp_raw, j * 4) as int
+                    if member <= 0 || member >= nsec {
+                        (mut grp_fail).push("invalid COMDAT member")
+                        break
+                    }
+                    (mut grp_members).push(member)
+                }
+                if grp_fail.len > 0 { break }
+            }
+        }
+        if grp_fail.len > 0 { return Bad(grp_fail[0]) }
+    }
+    (mut grp_starts).push(grp_members.len)
+    apply_groups(
+        mut s,
+        symbol_base,
+        image,
+        mut discarded,
+        grp_flags,
+        grp_links,
+        grp_infos,
+        grp_starts,
+        grp_members,
+    )?
+    (mut s.objects).push(Object {
+        label: label,
+        file: copy f,
+        image: image,
+        names: names,
+        symbol_base: symbol_base,
+        discarded: discarded,
+    })
+    first
+}
+
+fn parse_object_entry(
+    mut s: State,
+    f: binary.Input,
+    label: str,
+    from_ar: bool,
+    ar_lib: int,
+    ar_header: int,
+    ar_parent: int,
+    ar_sym: str,
+) -> int ! {Bad(str)} {
+    if !from_ar && (f.size < 64 || f.size > 65536) { return parse_object_large(mut s, f, label)? }
     let obj = s.objects.len
     let first = s.symbols.len
     let machine = if s.objects.len == 0 then -1 else s.objects[0].image.machine
@@ -209,45 +557,68 @@ fn parse_object(mut s: State, f: binary.Input, label: str) -> int ! {Bad(str)} {
     var grp_infos = List[int]()
     var grp_starts = List[int]()
     var grp_members = List[int]()
+    var label_holder = List[str]()
+    var obj_size: int = f.size
+    var parsed_small = false
     var failure = List[str]()
-    let buffered = f.size >= 64 && f.size <= 65536
+    if !from_ar { (mut label_holder).push(label) }
     region tmp {
         for _ in 0..1 {
-            let whole = if buffered {
-                binary.read(f, 0, f.size) else |e| match e {
+            var obj_f = copy f
+            var whole = List[byte]()
+            if from_ar {
+                let path = s.libraries[ar_lib].path
+                let avail = f.size - ar_header
+                if avail < 60 {
+                    (mut failure).push("truncated range (gABI ch.4)")
+                    break
+                }
+                let probe_len = if avail < 4096 then avail else 4096
+                let probe = binary.read(f, ar_header, probe_len) else |e| match e {
                     Bad(why) => { (mut failure).push(copy why); break },
                 }
-            } else {
-                List[byte]()
-            }
-            if buffered {
-                elf.parse_from_into(
-                    whole,
+                let m = ar.member_from_buf(
+                    probe,
                     f,
-                    mut sections,
-                    mut programs,
-                    mut meta,
+                    s.libraries[ar_lib].index,
+                    ar_header,
                 ) else |e| match e {
                     Bad(why) => { (mut failure).push(copy why); break },
                 }
+                obj_size = m.size
+                let pull_str = "{{\"archive\":{binary.quote(path.bytes())},\"member\":{binary.quote(m.name.bytes())},\"header\":{ar_header},\"symbol\":{binary.quote(ar_sym.bytes())},\"parent\":{ar_parent},\"object\":{obj}}}"
+                (mut s.pulls).push(copy pull_str)
+                let lbl_str = "{path}({m.name}@{ar_header})"
+                (mut label_holder).push(copy lbl_str)
+                if m.size < 64 || m.size > 65536 { break }
+                obj_f = binary.Input { fd: f.fd, base: f.base + ar_header + 60, size: m.size }
+                whole = if 60 + m.size <= probe.len {
+                    probe[60..60 + m.size]
+                } else {
+                    binary.read(obj_f, 0, m.size) else |e| match e {
+                        Bad(why) => { (mut failure).push(copy why); break },
+                    }
+                }
             } else {
-                let img = elf.parse(f) else |e| match e {
+                whole = binary.read(f, 0, f.size) else |e| match e {
                     Bad(why) => { (mut failure).push(copy why); break },
                 }
-                (mut sections).reserve(img.sections.len)
-                for sec in img.sections { (mut sections).push(copy sec) }
-                (mut programs).reserve(img.programs.len)
-                for ph in img.programs { (mut programs).push(copy ph) }
-                (mut meta).push(img.kind as u64)
-                (mut meta).push(img.machine as u64)
-                (mut meta).push(img.entry)
-                (mut meta).push(img.names as u64)
+            }
+            let obj_label = label_holder[0]
+            elf.parse_from_into(
+                whole,
+                obj_f,
+                mut sections,
+                mut programs,
+                mut meta,
+            ) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
             }
             let kind = meta[0] as int
             let mach = meta[1] as int
             let names_idx = meta[3] as int
             if kind != 1 {
-                (mut failure).push(copy "{label}: static writer requires ET_REL")
+                (mut failure).push(copy "{obj_label}: static writer requires ET_REL")
                 break
             }
             if machine >= 0 && mach != machine {
@@ -258,6 +629,8 @@ fn parse_object(mut s: State, f: binary.Input, label: str) -> int ! {Bad(str)} {
             (mut names).reserve(nsec)
             (mut discarded).reserve(nsec)
             (mut symbol_base).reserve(nsec)
+            var has_grp = false
+            for sec in sections { if sec.kind == 17 { has_grp = true; break } }
             if names_idx == 0 {
                 var bad_name = false
                 for sec in sections {
@@ -273,13 +646,7 @@ fn parse_object(mut s: State, f: binary.Input, label: str) -> int ! {Bad(str)} {
                 if bad_name { break }
             } else {
                 let ns = copy sections[names_idx]
-                let shraw = if buffered {
-                    whole[ns.off..ns.off + ns.size]
-                } else {
-                    binary.read(f, ns.off, ns.size) else |e| match e {
-                        Bad(why) => { (mut failure).push(copy why); break },
-                    }
-                }
+                let shraw = whole[ns.off..ns.off + ns.size]
                 if binary.is_ascii(shraw) {
                     let sh_s = str_from_utf8(shraw) else ""
                     (mut strtabs).push(copy sh_s)
@@ -339,7 +706,7 @@ fn parse_object(mut s: State, f: binary.Input, label: str) -> int ! {Bad(str)} {
                 let sec = copy sections[t]
                 if sec.kind != 2 { continue }
                 if sec.link <= 0 || sec.link >= nsec || sec.entsize != 24 {
-                    (mut failure).push(copy "{label}: invalid symbol table (gABI Symbol Table)")
+                    (mut failure).push(copy "{obj_label}: invalid symbol table (gABI Symbol Table)")
                     sym_failed = true
                     break
                 }
@@ -350,35 +717,19 @@ fn parse_object(mut s: State, f: binary.Input, label: str) -> int ! {Bad(str)} {
                     break
                 }
                 symbol_base[t] = s.symbols.len
-                let str_raw = if buffered {
-                    whole[strings.off..strings.off + strings.size]
-                } else {
-                    binary.read(f, strings.off, strings.size) else |e| match e {
-                        Bad(why) => {
-                            (mut failure).push(copy why)
-                            sym_failed = true
-                            break
-                        },
-                    }
-                }
-                let sym_raw = if buffered {
-                    whole[sec.off..sec.off + sec.size]
-                } else {
-                    binary.read(f, sec.off, sec.size) else |e| match e {
-                        Bad(why) => {
-                            (mut failure).push(copy why)
-                            sym_failed = true
-                            break
-                        },
-                    }
-                }
+                let str_raw = whole[strings.off..strings.off + strings.size]
+                let sym_raw = whole[sec.off..sec.off + sec.size]
                 let count = sec.size / 24
-                if s.symbols.len == 0 && obj == 0 && count > 64 { (mut s.symbols).reserve(count) }
+                reserve_symbols(mut s, s.symbols.len + count)
                 if binary.is_ascii(str_raw) {
                     let st_s = str_from_utf8(str_raw) else ""
                     (mut strtabs).push(copy st_s)
                     let text_str = strtabs[strtabs.len - 1]
                     let slen = str_raw.len
+                    let skip_locals = s.skip_local_names &&
+                        !has_grp &&
+                        slen > 0 &&
+                        str_raw[slen - 1] == 0 as byte
                     var at = 0 as wrapping[int]
                     for i in 0..count {
                         let pos = at as int
@@ -387,7 +738,7 @@ fn parse_object(mut s: State, f: binary.Input, label: str) -> int ! {Bad(str)} {
                         let sh = binary.u16_at(sym_raw, (at + 6) as int) as int
                         if sh >= nsec && sh != 65521 && sh != 65522 {
                             (mut failure).push(
-                                copy "{label}: unsupported symbol section {sh} (gABI Symbol Table)",
+                                copy "{obj_label}: unsupported symbol section {sh} (gABI Symbol Table)",
                             )
                             sym_failed = true
                             break
@@ -397,8 +748,10 @@ fn parse_object(mut s: State, f: binary.Input, label: str) -> int ! {Bad(str)} {
                             sym_failed = true
                             break
                         }
+                        let binding = info >> 4
                         var sym_name = ""
-                        if str_raw[ni] != 0 as byte {
+                        if str_raw[ni] != 0 as byte &&
+                            !(skip_locals && binding == 0 && sh != 0 && sh != 65522) {
                             let end = bytes_find(str_raw, 0 as byte, ni) else |_| {
                                 (mut failure).push("unterminated ELF string")
                                 sym_failed = true
@@ -414,7 +767,7 @@ fn parse_object(mut s: State, f: binary.Input, label: str) -> int ! {Bad(str)} {
                                 table: t,
                                 index: i,
                                 section: sh,
-                                binding: info >> 4,
+                                binding: binding,
                                 kind: info & 15,
                                 other: sym_raw[(at + 5) as int] as int,
                                 value: binary.u64_at(sym_raw, (at + 8) as int),
@@ -433,7 +786,7 @@ fn parse_object(mut s: State, f: binary.Input, label: str) -> int ! {Bad(str)} {
                         let sh = binary.u16_at(sym_raw, pos + 6) as int
                         if sh >= nsec && sh != 65521 && sh != 65522 {
                             (mut failure).push(
-                                copy "{label}: unsupported symbol section {sh} (gABI Symbol Table)",
+                                copy "{obj_label}: unsupported symbol section {sh} (gABI Symbol Table)",
                             )
                             sym_failed = true
                             break
@@ -467,51 +820,50 @@ fn parse_object(mut s: State, f: binary.Input, label: str) -> int ! {Bad(str)} {
                 }
             }
             if sym_failed { break }
-            var grp_failed = false
-            for sec in sections {
-                if sec.kind != 17 { continue }
-                if sec.size < 4 || sec.size % 4 != 0 {
-                    (mut failure).push("invalid SHT_GROUP")
-                    grp_failed = true
-                    break
-                }
-                let grp_raw = if buffered {
-                    whole[sec.off..sec.off + sec.size]
-                } else {
-                    binary.read(f, sec.off, sec.size) else |e| match e {
-                        Bad(why) => {
-                            (mut failure).push(copy why)
-                            grp_failed = true
-                            break
-                        },
-                    }
-                }
-                let flag = binary.u32_at(grp_raw, 0)
-                if flag > 1 {
-                    (mut failure).push("unknown SHT_GROUP flags")
-                    grp_failed = true
-                    break
-                }
-                (mut grp_flags).push(flag as int)
-                (mut grp_links).push(sec.link)
-                (mut grp_infos).push(sec.info)
-                (mut grp_starts).push(grp_members.len)
-                for j in 1..sec.size / 4 {
-                    let member = binary.u32_at(grp_raw, j * 4) as int
-                    if member <= 0 || member >= nsec {
-                        (mut failure).push("invalid COMDAT member")
+            if has_grp {
+                var grp_failed = false
+                for sec in sections {
+                    if sec.kind != 17 { continue }
+                    if sec.size < 4 || sec.size % 4 != 0 {
+                        (mut failure).push("invalid SHT_GROUP")
                         grp_failed = true
                         break
                     }
-                    (mut grp_members).push(member)
+                    let grp_raw = whole[sec.off..sec.off + sec.size]
+                    let flag = binary.u32_at(grp_raw, 0)
+                    if flag > 1 {
+                        (mut failure).push("unknown SHT_GROUP flags")
+                        grp_failed = true
+                        break
+                    }
+                    (mut grp_flags).push(flag as int)
+                    (mut grp_links).push(sec.link)
+                    (mut grp_infos).push(sec.info)
+                    (mut grp_starts).push(grp_members.len)
+                    for j in 1..sec.size / 4 {
+                        let member = binary.u32_at(grp_raw, j * 4) as int
+                        if member <= 0 || member >= nsec {
+                            (mut failure).push("invalid COMDAT member")
+                            grp_failed = true
+                            break
+                        }
+                        (mut grp_members).push(member)
+                    }
+                    if grp_failed { break }
                 }
                 if grp_failed { break }
             }
-            if grp_failed { break }
             (mut grp_starts).push(grp_members.len)
+            parsed_small = true
         }
     }
     if failure.len > 0 { return Bad(failure[0]) }
+    let final_f = if from_ar {
+        binary.Input { fd: f.fd, base: f.base + ar_header + 60, size: obj_size }
+    } else {
+        copy f
+    }
+    if !parsed_small { return parse_object_large(mut s, final_f, label_holder[0])? }
     let image = elf.Image {
         kind: meta[0] as int,
         machine: meta[1] as int,
@@ -520,27 +872,30 @@ fn parse_object(mut s: State, f: binary.Input, label: str) -> int ! {Bad(str)} {
         sections: sections,
         programs: programs,
     }
-    // Group selection precedes symbol resolution: duplicate COMDAT definitions are not errors.
-    for gi in 0..grp_flags.len {
-        let sig = group_signature(symbol_base, image, grp_links[gi], grp_infos[gi])
-        if sig < 0 { return Bad("missing COMDAT signature") }
-        let name = s.symbols[sig].name
-        let loser = grp_flags[gi] == 1 &&
-            !nameidx.insert_if_absent_hashed(mut s.groups, name, nameidx.hash_key(name), 1)
-        if loser {
-            for k in grp_starts[gi]..grp_starts[gi + 1] { discarded[grp_members[k]] = true }
-        }
-    }
-    (mut s.has_group).push(grp_flags.len > 0)
+    apply_groups(
+        mut s,
+        symbol_base,
+        image,
+        mut discarded,
+        grp_flags,
+        grp_links,
+        grp_infos,
+        grp_starts,
+        grp_members,
+    )?
     (mut s.objects).push(Object {
-        label: label,
-        file: copy f,
+        label: label_holder[0],
+        file: final_f,
         image: image,
         names: names,
         symbol_base: symbol_base,
         discarded: discarded,
     })
     first
+}
+
+fn parse_object(mut s: State, f: binary.Input, label: str) -> int ! {Bad(str)} {
+    parse_object_entry(mut s, f, label, false, -1, 0, -1, "")?
 }
 
 fn object(mut s: State, f: binary.Input, label: str) -> () ! {Bad(str)} {
@@ -554,131 +909,339 @@ fn group_signature(symbol_base: List[int], image: elf.Image, link: int, info: in
     symbol_base[link] + info
 }
 
-// Members are in archive order, so their header offsets ascend: find one by binary search.
-fn member_at(archive: ar.Archive, header: int) -> int {
-    var low: int = 0
-    var high = archive.members.len
-    while low < high {
-        let mid = low + (high - low) / 2
-        let at = archive.members[mid].header
-        if at == header { return mid }
-        if at < header { low = mid + 1 } else { high = mid }
-    }
-    -1
-}
-
 fn library(mut s: State, f: binary.Input, path: str) -> int ! {Bad(str)} {
-    let archive = ar.parse(f)?
-    if archive.index_off == 0 { return Bad("{path}: missing archive symbol index (SysV ar)") }
-    var selected = List[bool]()
-    (mut selected).reserve(archive.members.len)
-    for _ in 0..archive.members.len { (mut selected).push(false) }
+    let index = ar.parse_index(f)?
+    if index.index_off == 0 { return Bad("{path}: missing archive symbol index (SysV ar)") }
+    if index.index_size < 4 { return Bad("truncated archive symbol index") }
     var members = List[int]()
+    var member_offs = List[int]()
     var names = List[str]()
     var idx_holder = List[str]()
     var failure = List[str]()
-    region tmp {
-        for _ in 0..1 {
-            let raw = binary.read(f, archive.index_off, archive.index_size) else |e| match e {
-                Bad(why) => { (mut failure).push(copy why); break },
-            }
-            if raw.len < 4 {
-                (mut failure).push("truncated archive symbol index")
-                break
-            }
-            let n = raw[0] as int << 24 | raw[1] as int << 16 | raw[2] as int << 8 | raw[3] as int
-            if n > (raw.len - 4) / 4 {
-                (mut failure).push("truncated archive index offsets")
-                break
-            }
-            let str_start = 4 + n * 4
-            (mut members).reserve(n)
-            var last_off: int = -1
-            var last_member: int = -1
-            var bad_target = false
-            for i in 0..n {
-                let a = 4 + i * 4
-                let off = raw[a] as int << 24 |
-                    raw[a + 1] as int << 16 |
-                    raw[a + 2] as int << 8 |
-                    raw[a + 3] as int
-                var member: int = last_member
-                if off != last_off {
-                    member = member_at(archive, off)
-                    if member < 0 {
+    if index.index_size <= 114688 {
+        region tmp {
+            for _ in 0..1 {
+                let raw = binary.read(f, index.index_off, index.index_size) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+                let n = raw[0] as int << 24 |
+                    raw[1] as int << 16 |
+                    raw[2] as int << 8 |
+                    raw[3] as int
+                if n > (raw.len - 4) / 4 {
+                    (mut failure).push("truncated archive index offsets")
+                    break
+                }
+                let str_start = 4 + n * 4
+                (mut members).reserve(n)
+                var cap: int = 16
+                var slots = List[int]()
+                (mut slots).reserve(cap)
+                for _ in 0..cap { (mut slots).push(0) }
+                var last_off: int = -1
+                var last_member: int = -1
+                var bad_target = false
+                for i in 0..n {
+                    let a = 4 + i * 4
+                    let off = raw[a] as int << 24 |
+                        raw[a + 1] as int << 16 |
+                        raw[a + 2] as int << 8 |
+                        raw[a + 3] as int
+                    if off < 8 || off + 60 > f.size {
                         (mut failure).push("archive index target is not a member")
                         bad_target = true
                         break
                     }
-                    last_off = off
-                    last_member = member
+                    var member: int = last_member
+                    if off != last_off {
+                        if member_offs.len * 2 >= cap {
+                            let ncap = cap * 2
+                            var nslots = List[int]()
+                            (mut nslots).reserve(ncap)
+                            for _ in 0..ncap { (mut nslots).push(0) }
+                            for m in 0..member_offs.len {
+                                var q = member_offs[m] * 65599 & ncap - 1
+                                while nslots[q] != 0 { q = q + 1 & ncap - 1 }
+                                nslots[q] = m + 1
+                            }
+                            slots = nslots
+                            cap = ncap
+                        }
+                        var p = off * 65599 & cap - 1
+                        loop {
+                            let slot = slots[p]
+                            if slot == 0 {
+                                member = member_offs.len
+                                (mut member_offs).push(off)
+                                slots[p] = member + 1
+                                break
+                            }
+                            if member_offs[slot - 1] == off {
+                                member = slot - 1
+                                break
+                            }
+                            p = p + 1 & cap - 1
+                        }
+                        last_off = off
+                        last_member = member
+                    }
+                    (mut members).push(member)
                 }
-                (mut members).push(member)
-            }
-            if bad_target { break }
-            (mut names).reserve(n)
-            let str_bytes = raw[str_start..raw.len]
-            if binary.is_ascii(str_bytes) {
-                let idx_s = str_from_utf8(str_bytes) else ""
-                (mut idx_holder).push(copy idx_s)
-                let idx_text = idx_holder[0]
-                let slen = str_bytes.len
-                var at: int = 0
-                var bad_str = false
-                for _ in 0..n {
-                    if at >= slen {
-                        (mut failure).push("string offset outside ELF table")
-                        bad_str = true
+                if bad_target { break }
+                (mut names).reserve(n)
+                let str_len = raw.len - str_start
+                if binary.is_ascii_range(raw, str_start, str_len) {
+                    let str_bytes = raw[str_start..raw.len]
+                    let idx_s = str_from_utf8(str_bytes) else ""
+                    (mut idx_holder).push(copy idx_s)
+                    let idx_text = idx_holder[0]
+                    var at: int = 0
+                    var bad_str = false
+                    for _ in 0..n {
+                        if at >= str_len {
+                            (mut failure).push("string offset outside ELF table")
+                            bad_str = true
+                            break
+                        }
+                        let end = bytes_find(str_bytes, 0 as byte, at) else |_| {
+                            (mut failure).push("unterminated ELF string")
+                            bad_str = true
+                            0
+                        }
+                        if bad_str { break }
+                        (mut names).push(idx_text[at..end])
+                        at = end + 1
+                    }
+                    if bad_str { break }
+                    let final_at = str_start + at
+                    if final_at != raw.len &&
+                        !(
+                            final_at % 2 == 1 &&
+                                final_at + 1 == raw.len &&
+                                str_bytes[at] == 0 as byte
+                        ) {
+                        (mut failure).push("trailing archive index bytes")
                         break
                     }
-                    let end = bytes_find(str_bytes, 0 as byte, at) else |_| {
-                        (mut failure).push("unterminated ELF string")
-                        bad_str = true
-                        0
+                } else {
+                    var at = str_start
+                    var bad_str = false
+                    for _ in 0..n {
+                        let nm = key(raw, at) else |e| match e {
+                            Bad(why) => {
+                                (mut failure).push(copy why)
+                                bad_str = true
+                                ""
+                            },
+                        }
+                        if bad_str { break }
+                        (mut names).push(copy nm)
+                        while at < raw.len && raw[at] != 0 as byte { at += 1 }
+                        at += 1
                     }
                     if bad_str { break }
-                    (mut names).push(idx_text[at..end])
-                    at = end + 1
-                }
-                if bad_str { break }
-                let final_at = str_start + at
-                if final_at != raw.len &&
-                    !(final_at % 2 == 1 && final_at + 1 == raw.len && str_bytes[at] == 0 as byte) {
-                    (mut failure).push("trailing archive index bytes")
-                    break
-                }
-            } else {
-                var at = str_start
-                var bad_str = false
-                for _ in 0..n {
-                    let nm = key(raw, at) else |e| match e {
-                        Bad(why) => {
-                            (mut failure).push(copy why)
-                            bad_str = true
-                            ""
-                        },
+                    if at != raw.len &&
+                        !(at % 2 == 1 && at + 1 == raw.len && raw[at] == 0 as byte) {
+                        (mut failure).push("trailing archive index bytes")
+                        break
                     }
-                    if bad_str { break }
-                    (mut names).push(copy nm)
-                    while at < raw.len && raw[at] != 0 as byte { at += 1 }
-                    at += 1
                 }
-                if bad_str { break }
-                if at != raw.len && !(at % 2 == 1 && at + 1 == raw.len && raw[at] == 0 as byte) {
-                    (mut failure).push("trailing archive index bytes")
+            }
+        }
+    } else {
+        // Large archive symbol index (> 112 KiB): read offsets and string table in <= 112 KiB
+        // chunks to avoid large transient mmap/munmap buffers and full-index copies.
+        var n: int = 0
+        region off_r {
+            for _ in 0..1 {
+                let nraw = binary.read(f, index.index_off, 4) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+                n = nraw[0] as int << 24 |
+                    nraw[1] as int << 16 |
+                    nraw[2] as int << 8 |
+                    nraw[3] as int
+                if n > (index.index_size - 4) / 4 {
+                    (mut failure).push("truncated archive index offsets")
                     break
                 }
+                (mut members).reserve(n)
+                var cap: int = 64
+                var slots = List[int]()
+                (mut slots).reserve(cap)
+                for _ in 0..cap { (mut slots).push(0) }
+                var last_off: int = -1
+                var last_member: int = -1
+                var done: int = 0
+                while done < n && failure.len == 0 {
+                    let take_n = if n - done > 28672 then 28672 else n - done
+                    region off_chunk {
+                        for _ in 0..1 {
+                            let obuf = binary.read(
+                                f,
+                                index.index_off + 4 + done * 4,
+                                take_n * 4,
+                            ) else |e| match e {
+                                Bad(why) => { (mut failure).push(copy why); break },
+                            }
+                            for i in 0..take_n {
+                                let a = i * 4
+                                let off = obuf[a] as int << 24 |
+                                    obuf[a + 1] as int << 16 |
+                                    obuf[a + 2] as int << 8 |
+                                    obuf[a + 3] as int
+                                if off < 8 || off + 60 > f.size {
+                                    (mut failure).push("archive index target is not a member")
+                                    break
+                                }
+                                var member: int = last_member
+                                if off != last_off {
+                                    if member_offs.len * 2 >= cap {
+                                        let ncap = cap * 2
+                                        (mut slots).reset()
+                                        (mut slots).reserve(ncap)
+                                        for _ in 0..ncap { (mut slots).push(0) }
+                                        for m in 0..member_offs.len {
+                                            var q = member_offs[m] * 65599 & ncap - 1
+                                            while slots[q] != 0 { q = q + 1 & ncap - 1 }
+                                            slots[q] = m + 1
+                                        }
+                                        cap = ncap
+                                    }
+                                    var p = off * 65599 & cap - 1
+                                    loop {
+                                        let slot = slots[p]
+                                        if slot == 0 {
+                                            member = member_offs.len
+                                            (mut member_offs).push(off)
+                                            slots[p] = member + 1
+                                            break
+                                        }
+                                        if member_offs[slot - 1] == off {
+                                            member = slot - 1
+                                            break
+                                        }
+                                        p = p + 1 & cap - 1
+                                    }
+                                    last_off = off
+                                    last_member = member
+                                }
+                                (mut members).push(member)
+                            }
+                        }
+                    }
+                    done += take_n
+                }
+            }
+        }
+        if failure.len > 0 { return Bad(failure[0]) }
+        let str_start = 4 + n * 4
+        let str_total = index.index_size - str_start
+        (mut names).reserve(n)
+        var pos: int = 0
+        while names.len < n && failure.len == 0 {
+            if pos >= str_total {
+                (mut failure).push("string offset outside ELF table")
+                break
+            }
+            let want = if str_total - pos > 114688 then 114688 else str_total - pos
+            region str_chunk {
+                for _ in 0..1 {
+                    let chunk = binary.read(
+                        f,
+                        index.index_off + str_start + pos,
+                        want,
+                    ) else |e| match e {
+                        Bad(why) => { (mut failure).push(copy why); break },
+                    }
+                    var chunk_end = chunk.len
+                    while chunk_end > 0 && chunk[chunk_end - 1] != 0 as byte { chunk_end -= 1 }
+                    if chunk_end == 0 {
+                        // Single symbol exceeding 112 KiB: fall back to streaming cstring read.
+                        let full = binary.cstring(
+                            f,
+                            index.index_off + str_start,
+                            str_total,
+                            pos,
+                        ) else |e| match e {
+                            Bad(why) => { (mut failure).push(copy why); break },
+                        }
+                        if binary.is_ascii(full) {
+                            let fs = str_from_utf8(full) else ""
+                            (mut idx_holder).push(copy fs)
+                            (mut names).push(idx_holder[idx_holder.len - 1])
+                        } else {
+                            var with_nul = List[byte]()
+                            (mut with_nul).reserve(full.len + 1)
+                            for b in full { (mut with_nul).push(b) }
+                            (mut with_nul).push(0 as byte)
+                            let nm = key(with_nul, 0) else |e| match e {
+                                Bad(why) => { (mut failure).push(copy why); break },
+                            }
+                            (mut idx_holder).push(copy nm)
+                            (mut names).push(idx_holder[idx_holder.len - 1])
+                        }
+                        pos += full.len + 1
+                        break
+                    }
+                    if binary.is_ascii_range(chunk, 0, chunk_end) {
+                        let cs = if chunk_end == chunk.len {
+                            str_from_utf8(chunk) else ""
+                        } else {
+                            str_from_utf8(chunk[0..chunk_end]) else ""
+                        }
+                        (mut idx_holder).push(copy cs)
+                        let ctext = idx_holder[idx_holder.len - 1]
+                        var at: int = 0
+                        while at < chunk_end && names.len < n {
+                            let end = bytes_find(chunk, 0 as byte, at) else |_| {
+                                (mut failure).push("unterminated ELF string")
+                                -1
+                            }
+                            if end < 0 { break }
+                            (mut names).push(ctext[at..end])
+                            at = end + 1
+                        }
+                        pos += at
+                    } else {
+                        var at: int = 0
+                        while at < chunk_end && names.len < n {
+                            let nm = key(chunk, at) else |e| match e {
+                                Bad(why) => { (mut failure).push(copy why); "" },
+                            }
+                            if failure.len > 0 { break }
+                            (mut names).push(copy nm)
+                            while at < chunk_end && chunk[at] != 0 as byte { at += 1 }
+                            at += 1
+                        }
+                        pos += at
+                    }
+                }
+            }
+        }
+        if failure.len == 0 {
+            let final_at = str_start + pos
+            if final_at != index.index_size {
+                if final_at % 2 != 1 || final_at + 1 != index.index_size {
+                    return Bad("trailing archive index bytes")
+                }
+                let pad = binary.read(f, index.index_off + final_at, 1)?
+                if pad[0] != 0 as byte { return Bad("trailing archive index bytes") }
             }
         }
     }
     if failure.len > 0 { return Bad(failure[0]) }
+    var selected = List[bool]()
+    (mut selected).reserve(member_offs.len)
+    for _ in 0..member_offs.len { (mut selected).push(false) }
     let id = s.libraries.len
     (mut s.libraries).push(Library {
         path: path,
         file: copy f,
-        archive: archive,
+        index: index,
         names: names,
         members: members,
+        member_offs: member_offs,
         selected: selected,
         scanned: false,
     })
@@ -701,19 +1264,11 @@ fn extract_hashed(mut s: State, name: str, h: int) -> () ! {Bad(str)} {
     let member = s.lazy_entries[entry].member
     if s.libraries[lib].selected[member] { return }
     s.libraries[lib].selected[member] = true
-    let m = copy s.libraries[lib].archive.members[member]
-    let path = s.libraries[lib].path
+    let header = s.libraries[lib].member_offs[member]
+    let lib_file = copy s.libraries[lib].file
     let parent = demander - 1
-    let selected = s.objects.len
-    let f = binary.Input {
-        fd: s.libraries[lib].file.fd,
-        base: s.libraries[lib].file.base + m.off,
-        size: m.size,
-    }
-    (mut s.pulls).push(
-        "{{\"archive\":{binary.quote(path.bytes())},\"member\":{binary.quote(m.name.bytes())},\"header\":{m.header},\"symbol\":{binary.quote(name.bytes())},\"parent\":{parent},\"object\":{selected}}}",
-    )
-    object(mut s, f, "{path}({m.name}@{m.header})")?
+    let first = parse_object_entry(mut s, lib_file, "", true, lib, header, parent, name)?
+    for id in first..s.symbols.len { define(mut s, id)? }
 }
 
 fn scan(mut s: State, lib: int) -> bool ! {Bad(str)} {
@@ -747,6 +1302,7 @@ fn locate(p: front.Plan, token: str) -> str ! {Bad(str)} {
 
 /// Resolve the ordered plan. Undefineds are retained for section GC and synthetic boundaries.
 pub fn run(mut s: State, p: front.Plan) -> () ! {Bad(str)} {
+    s.skip_local_names = p.strip == "all" && !p.resolve_only && p.provenance == "none"
     if p.script.len != 0 {
         let file = opened(mut s, p.script)?
         script.validate_input(file)?
@@ -865,11 +1421,18 @@ pub fn winner(s: State, id: int) -> int {
 
 /// Propagate the most constraining visibility from declarations and definitions.
 pub fn visibility(mut s: State) {
+    let use_winners = s.alias_names.len == 0 && s.winners.len == s.symbols.len
     for i in 0..s.symbols.len {
         if s.symbols[i].binding == 0 { continue }
         let v = s.symbols[i].other & 3
         if v == 0 { continue }
-        let w = global(s, s.symbols[i].name)
+        let w = if use_winners {
+            let candidate = s.winners[i]
+            if candidate == i { continue }
+            candidate
+        } else {
+            global(s, s.symbols[i].name)
+        }
         if w < 0 { continue }
         let old = s.symbols[w].other & 3
         if visibility_rank(v) > visibility_rank(old) {

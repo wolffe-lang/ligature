@@ -92,8 +92,23 @@ fn decode_sections_from(
 fn parse_sections(f: binary.Input, shoff: int, shnum: int, mut sections: List[Section]) -> () ! {
     Bad(str),
 } {
-    let shraw = binary.read(f, shoff, shnum * 64)?
-    decode_sections_from(shraw, 0, f, shnum, mut sections)?
+    var first: int = 0
+    var failure = List[str]()
+    while first < shnum {
+        let n = if shnum - first > 1792 then 1792 else shnum - first
+        region sh_chunk {
+            for _ in 0..1 {
+                let shraw = binary.read(f, shoff + first * 64, n * 64) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+                decode_sections_from(shraw, 0, f, n, mut sections) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+            }
+        }
+        if failure.len > 0 { return Bad(failure[0]) }
+        first += n
+    }
 }
 
 fn validate_addrsig_slice(data: List[byte], start: int, end: int, sym_count: u64) -> () ! {
@@ -363,13 +378,7 @@ pub fn parse(f: binary.Input) -> Image ! {Bad(str)} {
     var sections = List[Section]()
     if shnum > 0 {
         (mut sections).reserve(shnum)
-        var failure = List[str]()
-        region shdrs {
-            parse_sections(f, shoff, shnum, mut sections) else |e| match e {
-                Bad(why) => (mut failure).push(copy why),
-            }
-        }
-        if failure.len > 0 { return Bad(failure[0]) }
+        parse_sections(f, shoff, shnum, mut sections)?
     }
     if shnum > 0 && sections[0].kind != 0 { return Bad("section zero is not SHT_NULL") }
     if names != 0 && sections[names].kind != 3 { return Bad("e_shstrndx is not SHT_STRTAB") }

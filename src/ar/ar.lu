@@ -9,6 +9,15 @@ pub struct Member { name: str, header: int, off: int, size: int }
 /// Ordered members and the optional SysV symbol-index range.
 pub struct Archive { members: List[Member], index_off: int, index_size: int }
 
+/// Lazy SysV archive index view: leading symbol index and optional // long-name table only.
+pub struct Index {
+    index_off: int,
+    index_size: int,
+    names_raw: List[byte],
+    names_text: str,
+    names_ascii: bool,
+}
+
 fn text(b: List[byte]) -> str ! {Bad(str)} {
     str_from_utf8(b) else |_| { return Bad("non-ASCII ar header") }
 }
@@ -243,6 +252,165 @@ pub fn parse(f: binary.Input) -> Archive ! {Bad(str)} {
     }
     if failure.len > 0 { return Bad(failure[0]) }
     Archive { members: members, index_off: index_off, index_size: index_size }
+}
+
+/// Read only the archive magic, leading SysV symbol index (/), and optional long-name table (//).
+/// Individual member headers are decoded on demand by `member_from_buf`.
+pub fn parse_index(f: binary.Input) -> Index ! {Bad(str)} {
+    binary.range(f, 0, 8)?
+    var index_off: int = 0
+    var index_size: int = 0
+    var names_off: int = 0
+    var names_size: int = 0
+    var has_names = false
+    var failure = List[str]()
+    region hdrs {
+        for _ in 0..1 {
+            let first_len = if f.size < 68 then f.size else 68
+            let init = binary.read(f, 0, first_len) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            let magic = text(init[0..8]) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            if magic == "!<thin>\n" {
+                (mut failure).push("thin archives refused (GNU ar manual)")
+                break
+            }
+            if magic != "!<arch>\n" {
+                (mut failure).push("not a SysV ar archive")
+                break
+            }
+            var at: int = 8
+            var first_hdr = true
+            while at < f.size {
+                if at + 60 > f.size {
+                    (mut failure).push("truncated range (gABI ch.4)")
+                    break
+                }
+                var p: int = 8
+                let buf = if first_hdr {
+                    first_hdr = false
+                    copy init
+                } else {
+                    p = 0
+                    binary.read(f, at, 60) else |e| match e {
+                        Bad(why) => { (mut failure).push(copy why); break },
+                    }
+                }
+                if buf[p + 58] != 96 as byte || buf[p + 59] != 10 as byte {
+                    (mut failure).push("invalid ar member trailer")
+                    break
+                }
+                let raw_s = text(buf[p..p + 16]) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+                let raw = raw_s.trim_end()
+                let size = decimal_slice(buf, p + 48, p + 58) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+                binary.range(f, at + 60, size) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+                if raw.starts_with("#1/") || raw.starts_with("__.SYMDEF") {
+                    (mut failure).push("BSD archives refused (ar format)")
+                    break
+                }
+                if raw == "/SYM64/" {
+                    (mut failure).push("64-bit ar symbol index refused (GNU ar manual)")
+                    break
+                }
+                if raw == "/" {
+                    if index_off != 0 {
+                        (mut failure).push("duplicate ar symbol index")
+                        break
+                    }
+                    index_off = at + 60
+                    index_size = size
+                } else if raw == "//" {
+                    if has_names {
+                        (mut failure).push("duplicate ar long-name table")
+                        break
+                    }
+                    has_names = true
+                    names_off = at + 60
+                    names_size = size
+                } else {
+                    break
+                }
+                at += 60 + size
+                if size % 2 != 0 {
+                    if at >= f.size {
+                        (mut failure).push("truncated range (gABI ch.4)")
+                        break
+                    }
+                    let pad = binary.read(f, at, 1) else |e| match e {
+                        Bad(why) => { (mut failure).push(copy why); break },
+                    }
+                    if pad[0] != 10 as byte {
+                        (mut failure).push("invalid ar alignment padding")
+                        break
+                    }
+                    at += 1
+                }
+            }
+        }
+    }
+    if failure.len > 0 { return Bad(failure[0]) }
+    var names_raw = List[byte]()
+    var names_text = ""
+    var names_ascii = false
+    if has_names && names_size > 0 {
+        names_raw = binary.read(f, names_off, names_size)?
+        names_ascii = binary.is_ascii(names_raw)
+        if names_ascii { names_text = str_from_utf8(names_raw) else "" }
+    }
+    Index {
+        index_off: index_off,
+        index_size: index_size,
+        names_raw: names_raw,
+        names_text: names_text,
+        names_ascii: names_ascii,
+    }
+}
+
+/// Decode one SysV archive member header at `header` from a pre-read buffer `buf` (`buf.len >= 60`).
+pub fn member_from_buf(buf: List[byte], f: binary.Input, idx: Index, header: int) -> Member ! {
+    Bad(str),
+} {
+    if buf.len < 60 { return Bad("truncated range (gABI ch.4)") }
+    if buf[58] != 96 as byte || buf[59] != 10 as byte {
+        return Bad("invalid ar member trailer")
+    }
+    let raw = text(buf[0..16])?.trim_end()
+    let size = decimal_slice(buf, 48, 58)?
+    binary.range(f, header + 60, size)?
+    if raw.starts_with("#1/") || raw.starts_with("__.SYMDEF") {
+        return Bad("BSD archives refused (ar format)")
+    }
+    if raw == "/SYM64/" { return Bad("64-bit ar symbol index refused (GNU ar manual)") }
+    if raw == "/" || raw == "//" { return Bad("archive index target is not a member") }
+    var name = ""
+    if raw.starts_with("/") {
+        let offset = decimal(raw[1..])?
+        if offset >= idx.names_raw.len { return Bad("ar long-name offset outside // table") }
+        var end = offset
+        while end + 1 < idx.names_raw.len &&
+            !(idx.names_raw[end] == 47 as byte && idx.names_raw[end + 1] == 10 as byte) {
+            end += 1
+        }
+        if end + 1 >= idx.names_raw.len { return Bad("unterminated ar long name") }
+        if idx.names_ascii {
+            name = idx.names_text[offset..end]
+        } else {
+            name = text(idx.names_raw[offset..end])?
+        }
+    } else {
+        if !raw.ends_with("/") { return Bad("BSD/plain ar names refused; SysV slash required") }
+        name = raw[..raw.len - 1]
+    }
+    if name.len == 0 { return Bad("empty ar member name") }
+    Member { name: name, header: header, off: header + 60, size: size }
 }
 
 /// Validate every symbol-index target and member ELF; Bad names malformed metadata.

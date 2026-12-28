@@ -105,25 +105,31 @@ pub fn u64_at(bytes: List[byte], off: int) -> u64 {
 pub fn is_ascii_range(bytes: List[byte], start: int, len: int) -> bool {
     if start < 0 || len < 0 || start > bytes.len || len > bytes.len - start { return false }
     let end = start + len
+    var acc: int = 0
     var i = start as wrapping[int]
-    if len >= 8 {
-        let hi_bits: u64 = 9259542123273814144
-        let limit = end - 8
+    if len >= 4 {
+        let limit = end - 4
         while i as int <= limit {
-            if u64_at(bytes, i as int) & hi_bits != 0 { return false }
-            i = i + 8
+            acc = acc |
+                bytes[i as int] as int |
+                bytes[(i + 1) as int] as int |
+                bytes[(i + 2) as int] as int |
+                bytes[(i + 3) as int] as int
+            i = i + 4
         }
     }
     while i as int < end {
-        if bytes[i as int] as int >= 128 { return false }
+        acc = acc | bytes[i as int] as int
         i = i + 1
     }
-    true
+    acc < 128
 }
 
 /// True when every byte in `bytes` is 7-bit ASCII.
 pub fn is_ascii(bytes: List[byte]) -> bool {
-    is_ascii_range(bytes, 0, bytes.len)
+    var acc: int = 0
+    for b in bytes { acc = acc | b as int }
+    acc < 128
 }
 
 /// Serialize unsigned fields without narrowing; Bad names a shape or width mismatch.
