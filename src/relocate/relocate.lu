@@ -15,7 +15,9 @@ fn put(mut bytes: List[byte], at: int, width: int, bits: u64) -> () ! {Bad(str)}
 fn site(l: layout.Layout, s: resolve.State, ri: int) -> str {
     if ri < 0 { return "generated GOT" }
     let r = copy l.relocs[ri]
-    "{s.objects[l.atoms[r.atom].object].label}:{l.atoms[r.atom].name}+{r.offset} type {r.kind}"
+    let oi = l.atoms[r.atom].object
+    let raw_name = resolve.section_name(s, oi, l.atoms[r.atom].index)
+    "{s.objects[oi].label}:{raw_name}+{r.offset} type {r.kind}"
 }
 
 // Write a checked field into an atom's bytes, or into the GOT's (atom -1).

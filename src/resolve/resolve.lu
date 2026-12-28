@@ -193,6 +193,31 @@ fn key(bytes: List[byte], offset: int) -> str ! {Bad(str)} {
     Bad("unterminated ELF string")
 }
 
+/// Return the raw ELF section name from `.shstrtab` for refusal diagnostics. When canonical
+/// section names are active, this reads only the single target string on the cold error path.
+pub fn section_name(s: State, oi: int, si: int) -> str {
+    if oi < 0 || oi >= s.objects.len { return "" }
+    if si < 0 || si >= s.objects[oi].image.sections.len { return "" }
+    if !s.canonical_sections { return s.objects[oi].names[si] }
+    let img = s.objects[oi].image
+    if img.names == 0 || img.names >= img.sections.len { return s.objects[oi].names[si] }
+    let raw = elf.name(s.objects[oi].file, img, img.sections[si]) else |_| {
+        return s.objects[oi].names[si]
+    }
+    if binary.is_ascii(raw) { return str_from_utf8(raw) else s.objects[oi].names[si] }
+    var chars = List[byte]()
+    for b in raw {
+        let v = b as int
+        if v < 128 {
+            (mut chars).push(b)
+        } else {
+            (mut chars).push((192 | v >> 6) as byte)
+            (mut chars).push((128 | v & 63) as byte)
+        }
+    }
+    str_from_utf8(chars) else s.objects[oi].names[si]
+}
+
 /// Mark a strong undefined reference; weak undefineds deliberately do not pull.
 pub fn demand(mut s: State, name: str, parent: int) -> () ! {Bad(str)} {
     let h = nameidx.hash_key(name)

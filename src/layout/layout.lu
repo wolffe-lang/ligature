@@ -451,10 +451,12 @@ pub fn read_plan_gc(
                 sk != 15 &&
                 sk != 16 &&
                 sk != 1879048193 {
-                return Bad("{name}: unsupported writer section type {sk} (gABI Sections)")
+                let raw_name = resolve.section_name(s, oi, si)
+                return Bad("{raw_name}: unsupported writer section type {sk} (gABI Sections)")
             }
             if sflags & 256 != 0 {
-                return Bad("{name}: SHF_OS_NONCONFORMING refused (gABI Sections)")
+                let raw_name = resolve.section_name(s, oi, si)
+                return Bad("{raw_name}: SHF_OS_NONCONFORMING refused (gABI Sections)")
             }
             let salign = s.objects[oi].image.sections[si].align
             if salign > 1073741824 { return Bad("offset exceeds input (gABI ch.4)") }

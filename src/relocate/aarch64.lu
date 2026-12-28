@@ -4,11 +4,6 @@ use binary
 use layout
 use resolve
 
-fn prel32(value: int, site: str) -> u64 ! {Bad(str)} {
-    if value < -2147483648 || value > 4294967295 { return Bad("AArch64 PREL32 overflow at {site}") }
-    layout.bits(value) & 4294967295
-}
-
 /// Prove the measured adjacent ADRP + low12 register/target pair before patching.
 fn pair(
     l: layout.Layout,
@@ -56,6 +51,12 @@ fn duplicates(l: layout.Layout, s: resolve.State) -> () ! {Bad(str)} {
     }
 }
 
+fn aarch64_site(l: layout.Layout, s: resolve.State, r: layout.Reloc) -> str {
+    let oi = l.atoms[r.atom].object
+    let raw_name = resolve.section_name(s, oi, l.atoms[r.atom].index)
+    "{s.objects[oi].label}:{raw_name}+{r.offset} type {r.kind}"
+}
+
 /// Apply the independently censused AAELF64 static subset to object oi, without relaxation.
 fn object_aarch64(
     mut l: layout.Layout,
@@ -74,34 +75,34 @@ fn object_aarch64(
         let place = layout.vadd(l.outputs[out].address, at)?
         let id = layout.target(s, r.symbol)?
         let symbol = layout.address(l, s, id, l.atoms[r.atom].flags & 2 == 0)?
-        let site = "{s.objects[l.atoms[r.atom].object].label}:{l.atoms[r.atom].name}+{r.offset} type {r.kind}"
         if r.kind == 257 {
             put(mut l.atoms[r.atom].data, r.offset, 8, low64(symbol, r.addend))?
             continue
         }
         if r.kind == 261 {
-            put(
-                mut l.atoms[r.atom].data,
-                r.offset,
-                4,
-                prel32(relative64(symbol, r.addend, place)?, site)?,
-            )?
+            let rel = relative64(symbol, r.addend, place)?
+            if rel < -2147483648 || rel > 4294967295 {
+                return Bad("AArch64 PREL32 overflow at {aarch64_site(l, s, r)}")
+            }
+            put(mut l.atoms[r.atom].data, r.offset, 4, layout.bits(rel) & 4294967295)?
             continue
         }
         if r.offset % 4 != 0 || place & 3 != 0 {
-            return Bad("AArch64 instruction relocation alignment at {site}")
+            return Bad("AArch64 instruction relocation alignment at {aarch64_site(l, s, r)}")
         }
         let word = binary.decode(original[k], r.offset, 4)?
         var patched: u64 = 0
         if r.kind == 282 || r.kind == 283 {
             let opcode: u64 = if r.kind == 283 then 2483027968 else 335544320
             if word & 4227858432 != opcode {
-                return Bad("AArch64 branch instruction mask at {site}")
+                return Bad("AArch64 branch instruction mask at {aarch64_site(l, s, r)}")
             }
             let d = relative64(symbol, r.addend, place)?
-            if d % 4 != 0 { return Bad("AArch64 branch target alignment at {site}") }
+            if d % 4 != 0 {
+                return Bad("AArch64 branch target alignment at {aarch64_site(l, s, r)}")
+            }
             if d < -134217728 || d > 134217724 {
-                return Bad("AArch64 branch range overflow at {site}")
+                return Bad("AArch64 branch range overflow at {aarch64_site(l, s, r)}")
             }
             patched = opcode | layout.bits(d / 4) & 67108863
         } else {
@@ -117,7 +118,7 @@ fn object_aarch64(
             }
             if r.kind == 275 || r.kind == 311 {
                 if word & 2667577344 != 2415919104 {
-                    return Bad("AArch64 ADRP instruction mask at {site}")
+                    return Bad("AArch64 ADRP instruction mask at {aarch64_site(l, s, r)}")
                 }
                 let distance = relative64(
                     if got then destination else symbol,
@@ -126,23 +127,25 @@ fn object_aarch64(
                 )?
                 let d = if distance >= 0 then distance / 4096 else -1 - -(distance + 1) / 4096
                 if d < -1048576 || d > 1048575 {
-                    return Bad("AArch64 ADRP range overflow at {site}")
+                    return Bad("AArch64 ADRP range overflow at {aarch64_site(l, s, r)}")
                 }
                 let immediate = layout.bits(d) & 2097151
                 patched = word & 2667577375 | (immediate & 3) << 29 | immediate >> 2 << 5
             } else if r.kind == 277 {
                 if word & 2143289344 != 285212672 {
-                    return Bad("AArch64 ADD low12 instruction mask at {site}")
+                    return Bad("AArch64 ADD low12 instruction mask at {aarch64_site(l, s, r)}")
                 }
                 pair(l, s, r, word, false, sites, original[k])?
                 patched = word & 4290774015 | (destination & 4095) << 10
             } else if r.kind == 286 || r.kind == 312 {
                 let opcode = word & 4290772992
                 if opcode != 4181721088 && (got || opcode != 4177526784) {
-                    return Bad("AArch64 LDST64 low12 instruction mask at {site}")
+                    return Bad("AArch64 LDST64 low12 instruction mask at {aarch64_site(l, s, r)}")
                 }
                 pair(l, s, r, word, got, sites, original[k])?
-                if destination & 7 != 0 { return Bad("AArch64 LDST64 target alignment at {site}") }
+                if destination & 7 != 0 {
+                    return Bad("AArch64 LDST64 target alignment at {aarch64_site(l, s, r)}")
+                }
                 patched = word & 4290774015 | (destination & 4095) >> 3 << 10
             } else {
                 return Bad("unsupported AArch64 relocation {r.kind} (AAELF64 2025Q1 section 6)")
