@@ -704,7 +704,8 @@ fn rela_records_zero(
     let x86_mask: u64 = 4398062898710
     var p: int = 0
     for _ in 0..count {
-        if p < 0 || p > raw.len - 24 { return Bad("truncated range (gABI ch.4)") }
+        if p < 0 { return Bad("truncated range (gABI ch.4)") }
+        if p > raw.len - 24 { return Bad("truncated range (gABI ch.4)") }
         let off_u = raw[p] as int as u64 |
             raw[p + 1] as int as u64 << 8 |
             raw[p + 2] as int as u64 << 16 |
@@ -790,7 +791,8 @@ fn rela_records_slice(
     let x86_mask: u64 = 4398062898710
     var p = base
     for _ in 0..count {
-        if p < 0 || p > raw.len - 24 { return Bad("truncated range (gABI ch.4)") }
+        if p < 0 { return Bad("truncated range (gABI ch.4)") }
+        if p > raw.len - 24 { return Bad("truncated range (gABI ch.4)") }
         let info = raw[p + 8] as int as u64 |
             raw[p + 9] as int as u64 << 8 |
             raw[p + 10] as int as u64 << 16 |
@@ -1038,7 +1040,8 @@ fn scan_rela_symbols(
     let sym_limit = (s.objects[oi].image.sections[link].size / 24) as u64
     var p = base
     for _ in 0..count {
-        if p < 0 || p > raw.len - 24 { return Bad("truncated range (gABI ch.4)") }
+        if p < 0 { return Bad("truncated range (gABI ch.4)") }
+        if p > raw.len - 24 { return Bad("truncated range (gABI ch.4)") }
         let sidx = raw[p + 12] as int as u64 |
             raw[p + 13] as int as u64 << 8 |
             raw[p + 14] as int as u64 << 16 |

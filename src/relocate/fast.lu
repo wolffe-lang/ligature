@@ -143,7 +143,8 @@ fn reloc_atom_fast(
             data[(o + 3) as int] = (bits >> 24 & 255) as int as byte
         } else if rkind == 1 {
             let fv = addrs[rsym]
-            if roff < 0 || roff > data.len - 8 { return ri }
+            if roff < 0 { return ri }
+            if roff > data.len - 8 { return ri }
             let add_u = if radd >= 0 then radd as u64 else 18446744073709551615 - (-1 - radd) as u64
             let uval = (fv as wrapping[u64] + add_u as wrapping[u64]) as u64
             if (radd < 0) != (uval < fv) { return ri }
@@ -159,7 +160,8 @@ fn reloc_atom_fast(
             data[(o + 7) as int] = (uval >> 56 & 255) as int as byte
         } else if rkind == 10 || rkind == 11 {
             let fv = addrs[rsym]
-            if roff < 0 || roff > data.len - 4 { return ri }
+            if roff < 0 { return ri }
+            if roff > data.len - 4 { return ri }
             let add_u = if radd >= 0 then radd as u64 else 18446744073709551615 - (-1 - radd) as u64
             let uval = (fv as wrapping[u64] + add_u as wrapping[u64]) as u64
             if (radd < 0) != (uval < fv) { return ri }
@@ -560,23 +562,24 @@ fn apply_deferred_hot(
     sym_base: int,
     sym_limit: u64,
     raw: List[byte],
+    base_off: int,
     count: int,
 ) -> int {
-    if atom_size < 8 ||
-        data.len < atom_size ||
-        count < 0 ||
-        count * 24 > raw.len ||
-        sym_base < 0 ||
-        sym_base > addrs.len {
-        return 0
-    }
+    if atom_size < 8 { return 0 }
+    if data.len < atom_size { return 0 }
+    if base_off < 0 { return 0 }
+    if count < 0 { return 0 }
+    if count * 24 > raw.len - base_off { return 0 }
+    if sym_base < 0 { return 0 }
+    if sym_base > addrs.len { return 0 }
     let lim = (atom_size - 8) as u64
     let ad_rem = (addrs.len - sym_base) as u64
     let max_sidx = if ad_rem < sym_limit then ad_rem else sym_limit
-    let end_p = count * 24
-    var p: int = 0
+    let end_p = base_off + count * 24
+    var p = base_off
     while p < end_p {
-        if p < 0 || p > raw.len - 24 { return p / 24 }
+        if p < 0 { return (p - base_off) / 24 }
+        if p > raw.len - 24 { return (p - base_off) / 24 }
         let off_u = raw[p] as int as u64 |
             raw[p + 1] as int as u64 << 8 |
             raw[p + 2] as int as u64 << 16 |
@@ -601,18 +604,18 @@ fn apply_deferred_hot(
             raw[p + 21] as int as u64 << 40 |
             raw[p + 22] as int as u64 << 48 |
             raw[p + 23] as int as u64 << 56
-        if off_u > lim { return p / 24 }
+        if off_u > lim { return (p - base_off) / 24 }
         let sidx = info >> 32
-        if sidx >= max_sidx { return p / 24 }
+        if sidx >= max_sidx { return (p - base_off) / 24 }
         let sym = (sym_base as wrapping[int] + sidx as int as wrapping[int]) as int
         let fv = addrs[sym]
         let uval = (fv as wrapping[u64] + add_u as wrapping[u64]) as u64
-        if uval < fv || uval >= 9223372036854775808 { return p / 24 }
+        if uval < fv || uval >= 9223372036854775808 { return (p - base_off) / 24 }
         let kind = (info & 4294967295) as int
         if kind == 10 {
-            if uval > 4294967295 { return p / 24 }
+            if uval > 4294967295 { return (p - base_off) / 24 }
         } else if kind != 1 {
-            return p / 24
+            return (p - base_off) / 24
         }
         let o = off_u as int as wrapping[int]
         let _ = data[(o + 7) as int]
@@ -654,7 +657,8 @@ fn apply_deferred_entries(
     if atom_live && data.len < atom_size { return Bad("patch outside output section") }
     var p = base_off
     for i in 0..count {
-        if p < 0 || p > raw.len - 24 { return Bad("truncated range (gABI ch.4)") }
+        if p < 0 { return Bad("truncated range (gABI ch.4)") }
+        if p > raw.len - 24 { return Bad("truncated range (gABI ch.4)") }
         let off_u = raw[p] as int as u64 |
             raw[p + 1] as int as u64 << 8 |
             raw[p + 2] as int as u64 << 16 |
@@ -824,23 +828,17 @@ fn apply_deferred_buf(
     while start < count {
         let cur_off = base_off + start * 24
         let rem = count - start
-        if hot_ok && (cur_off == 0 || rem >= 32) {
-            let stop = if cur_off == 0 {
-                apply_deferred_hot(mut data, atom_size, cache.addrs, sym_base, sym_limit, raw, rem)
-            } else {
-                region hot_tail {
-                    let sub = raw[cur_off..cur_off + rem * 24]
-                    apply_deferred_hot(
-                        mut data,
-                        atom_size,
-                        cache.addrs,
-                        sym_base,
-                        sym_limit,
-                        sub,
-                        rem,
-                    )
-                }
-            }
+        if hot_ok {
+            let stop = apply_deferred_hot(
+                mut data,
+                atom_size,
+                cache.addrs,
+                sym_base,
+                sym_limit,
+                raw,
+                cur_off,
+                rem,
+            )
             if stop < 0 { return }
             start += stop
             if start >= count { return }
@@ -911,8 +909,194 @@ fn apply_deferred_buf(
     }
 }
 
+fn apply_deferred_buf_direct(
+    mut data: List[byte],
+    atom_size: int,
+    atom_off: int,
+    atom_name: str,
+    s: resolve.State,
+    cache: layout.SymCache,
+    oi: int,
+    rlink: int,
+    raw: List[byte],
+    base_off: int,
+    count: int,
+    tls_end: int,
+) -> () ! {Bad(str)} {
+    let obj_label = s.objects[oi].label
+    let has_cache = cache.addrs.len == s.symbols.len
+    let sym_base = if rlink >= 0 && rlink < s.objects[oi].symbol_base.len {
+        s.objects[oi].symbol_base[rlink]
+    } else {
+        -1
+    }
+    let sym_limit = if sym_base >= 0 {
+        (s.objects[oi].image.sections[rlink].size / 24) as u64
+    } else {
+        0
+    }
+    let hot_ok = has_cache && sym_base >= 0
+    var start: int = 0
+    while start < count {
+        let cur_off = base_off + start * 24
+        let rem = count - start
+        if hot_ok {
+            let stop = apply_deferred_hot(
+                mut data,
+                atom_size,
+                cache.addrs,
+                sym_base,
+                sym_limit,
+                raw,
+                cur_off,
+                rem,
+            )
+            if stop < 0 { return }
+            start += stop
+            if start >= count { return }
+        }
+        let step = if hot_ok && count - start > 32 then 1 else count - start
+        let miss = apply_deferred_entries(
+            mut data,
+            atom_size,
+            true,
+            0,
+            0,
+            atom_off,
+            obj_label,
+            atom_name,
+            has_cache,
+            cache.addrs,
+            cache.flags,
+            sym_base,
+            sym_limit,
+            raw,
+            base_off + start * 24,
+            step,
+            tls_end,
+        )?
+        if miss >= 0 { return Bad("deferred relocation symbol outside cache") }
+        start += step
+    }
+}
+
+/// Read one live non-alloc deferred `.debug_*` atom and apply its `.rela.debug_*` without
+/// touching `layout.Layout`, allowing the deferred worker to start concurrently with
+/// non-debug relocation. Coalesces close `(atom, rela)` spans (`<= 112 KiB`, gap `<= 32 KiB`)
+/// into a single positional read.
+pub fn patch_deferred_direct(
+    oi: int,
+    sec_idx: int,
+    atom_size: int,
+    atom_off: int,
+    atom_name: str,
+    rela_sec: int,
+    s: resolve.State,
+    cache: layout.SymCache,
+    tls_end: int,
+) -> List[byte] ! {Bad(str)} {
+    let sec_off = s.objects[oi].image.sections[sec_idx].off
+    let raw_len = if s.object_raw.len == s.objects.len then s.object_raw[oi].len else 0
+    let has_atom_raw = sec_off + atom_size <= raw_len
+    let roff = s.objects[oi].image.sections[rela_sec].off
+    let rsize = s.objects[oi].image.sections[rela_sec].size
+    let rlink = s.objects[oi].image.sections[rela_sec].link
+    let total_entries = rsize / 24
+    if !has_atom_raw && roff + rsize > raw_len && atom_size > 0 && rsize > 0 {
+        let lo = if sec_off < roff then sec_off else roff
+        let hi = if sec_off + atom_size > roff + rsize then sec_off + atom_size else roff + rsize
+        let gap = if sec_off + atom_size <= roff {
+            roff - (sec_off + atom_size)
+        } else if roff + rsize <= sec_off {
+            sec_off - (roff + rsize)
+        } else {
+            0
+        }
+        if hi - lo <= 114688 && gap <= 32768 {
+            let span = binary.read(s.objects[oi].file, lo, hi - lo)?
+            var data = span[sec_off - lo..sec_off - lo + atom_size]
+            apply_deferred_buf_direct(
+                mut data,
+                atom_size,
+                atom_off,
+                atom_name,
+                s,
+                cache,
+                oi,
+                rlink,
+                span,
+                roff - lo,
+                total_entries,
+                tls_end,
+            )?
+            return data
+        }
+    }
+    var data = if atom_size > 0 {
+        if has_atom_raw {
+            s.object_raw[oi][sec_off..sec_off + atom_size]
+        } else {
+            binary.read(s.objects[oi].file, sec_off, atom_size)?
+        }
+    } else {
+        List[byte]()
+    }
+    if roff + rsize <= raw_len {
+        apply_deferred_buf_direct(
+            mut data,
+            atom_size,
+            atom_off,
+            atom_name,
+            s,
+            cache,
+            oi,
+            rlink,
+            s.object_raw[oi],
+            roff,
+            total_entries,
+            tls_end,
+        )?
+        return data
+    }
+    var done: int = 0
+    var failure = List[str]()
+    while done < total_entries {
+        let chunk = if total_entries - done > 20480 then 20480 else total_entries - done
+        region dbg_chunk {
+            for _ in 0..1 {
+                let raw = binary.read(
+                    s.objects[oi].file,
+                    roff + done * 24,
+                    chunk * 24,
+                ) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+                apply_deferred_buf_direct(
+                    mut data,
+                    atom_size,
+                    atom_off,
+                    atom_name,
+                    s,
+                    cache,
+                    oi,
+                    rlink,
+                    raw,
+                    0,
+                    chunk,
+                    tls_end,
+                ) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+            }
+        }
+        if failure.len > 0 { return Bad(failure[0]) }
+        done += chunk
+    }
+    data
+}
+
 /// Read one deferred `.debug_*` atom into the caller's current region and apply its `.rela.debug_*`
-/// table in bounded `<= 96 KiB` chunks freed immediately after each chunk.
+/// table in bounded `<= 480 KiB` chunks freed immediately after each chunk.
 pub fn patch_deferred_atom(
     l: layout.Layout,
     s: resolve.State,
@@ -926,6 +1110,39 @@ pub fn patch_deferred_atom(
     let sec_off = s.objects[oi].image.sections[l.atoms[atom].index].off
     let raw_len = if s.object_raw.len == s.objects.len then s.object_raw[oi].len else 0
     let has_atom_raw = sec_off + atom_size <= raw_len
+    let roff = s.objects[oi].image.sections[rela_sec].off
+    let rsize = s.objects[oi].image.sections[rela_sec].size
+    let rlink = s.objects[oi].image.sections[rela_sec].link
+    let total_entries = rsize / 24
+    if !has_atom_raw && roff + rsize > raw_len && atom_size > 0 && l.atoms[atom].live && rsize > 0 {
+        let lo = if sec_off < roff then sec_off else roff
+        let hi = if sec_off + atom_size > roff + rsize then sec_off + atom_size else roff + rsize
+        let gap = if sec_off + atom_size <= roff {
+            roff - (sec_off + atom_size)
+        } else if roff + rsize <= sec_off {
+            sec_off - (roff + rsize)
+        } else {
+            0
+        }
+        if hi - lo <= 114688 && gap <= 32768 {
+            let span = binary.read(s.objects[oi].file, lo, hi - lo)?
+            var data = span[sec_off - lo..sec_off - lo + atom_size]
+            apply_deferred_buf(
+                mut data,
+                l,
+                s,
+                cache,
+                oi,
+                atom,
+                rlink,
+                span,
+                roff - lo,
+                total_entries,
+                tls_end,
+            )?
+            return data
+        }
+    }
     var data = if atom_size > 0 && l.atoms[atom].live {
         if has_atom_raw {
             s.object_raw[oi][sec_off..sec_off + atom_size]
@@ -935,40 +1152,20 @@ pub fn patch_deferred_atom(
     } else {
         List[byte]()
     }
-    let roff = s.objects[oi].image.sections[rela_sec].off
-    let rsize = s.objects[oi].image.sections[rela_sec].size
-    let rlink = s.objects[oi].image.sections[rela_sec].link
-    let total_entries = rsize / 24
     if roff + rsize <= raw_len {
-        if total_entries >= 4 {
-            apply_deferred_buf(
-                mut data,
-                l,
-                s,
-                cache,
-                oi,
-                atom,
-                rlink,
-                s.object_raw[oi][roff..roff + rsize],
-                0,
-                total_entries,
-                tls_end,
-            )?
-        } else {
-            apply_deferred_buf(
-                mut data,
-                l,
-                s,
-                cache,
-                oi,
-                atom,
-                rlink,
-                s.object_raw[oi],
-                roff,
-                total_entries,
-                tls_end,
-            )?
-        }
+        apply_deferred_buf(
+            mut data,
+            l,
+            s,
+            cache,
+            oi,
+            atom,
+            rlink,
+            s.object_raw[oi],
+            roff,
+            total_entries,
+            tls_end,
+        )?
         return data
     }
     var done: int = 0
@@ -1043,31 +1240,17 @@ fn apply_deferred_k(
     while start < count {
         let cur_off = base_off + start * 24
         let rem = count - start
-        if hot_ok && (cur_off == 0 || rem >= 32) {
-            let stop = if cur_off == 0 {
-                apply_deferred_hot(
-                    mut l.atoms[atom].data,
-                    atom_size,
-                    cache.addrs,
-                    sym_base,
-                    sym_limit,
-                    raw,
-                    rem,
-                )
-            } else {
-                region hot_tail {
-                    let sub = raw[cur_off..cur_off + rem * 24]
-                    apply_deferred_hot(
-                        mut l.atoms[atom].data,
-                        atom_size,
-                        cache.addrs,
-                        sym_base,
-                        sym_limit,
-                        sub,
-                        rem,
-                    )
-                }
-            }
+        if hot_ok {
+            let stop = apply_deferred_hot(
+                mut l.atoms[atom].data,
+                atom_size,
+                cache.addrs,
+                sym_base,
+                sym_limit,
+                raw,
+                cur_off,
+                rem,
+            )
             if stop < 0 { return }
             start += stop
             if start >= count { return }

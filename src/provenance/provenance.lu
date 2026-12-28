@@ -197,6 +197,13 @@ pub fn recorded(f: binary.Input, image: elf.Image) -> bool ! {Bad(str)} {
 /// Verify note format, manifest digest and whole-file digest. Ordinary oracle ELFs have no note.
 pub fn check(f: binary.Input, image: elf.Image, path: str) -> () ! {Bad(str)} {
     let shstr = elf.shstrtab(f, image)?
+    check_with_shstr(f, image, path, shstr)
+}
+
+/// Verify any provenance note/manifest/sidecar in `image` reusing a pre-read `.shstrtab`.
+pub fn check_with_shstr(f: binary.Input, image: elf.Image, path: str, shstr: List[byte]) -> () ! {
+    Bad(str),
+} {
     var note_index: int = 0
     var manifest_index: int = 0
     for i in 1..image.sections.len {

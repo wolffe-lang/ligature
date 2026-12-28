@@ -687,14 +687,17 @@ fn stream_deferred_atom(
     if failure.len > 0 { return Bad(failure[0]) }
 }
 
-// Worker pass on an independent output file descriptor: read, relocate, and stage contiguous
-// deferred `.debug_*` atoms in a local 112 KiB buffer before writing, freeing all scratch on exit.
+// Worker pass on an independent output file descriptor using extracted atom metadata (no `Layout`
+// capture), so the worker can start concurrently with non-debug relocation on the main thread.
 fn run_deferred_worker(
     fd: int,
-    l: layout.Layout,
     s: resolve.State,
     cache: layout.SymCache,
-    atoms: List[int],
+    objs: List[int],
+    secs: List[int],
+    sizes: List[int],
+    atom_offs: List[int],
+    names: List[str],
     relas: List[int],
     offs: List[int],
     tls_end: int,
@@ -706,16 +709,19 @@ fn run_deferred_worker(
         var staged_len: int = 0
         var staged_off: int = -1
         var fd_off: int = -1
-        for i in 0..atoms.len {
+        for i in 0..objs.len {
             var failure = List[str]()
             region item {
                 for _ in 0..1 {
-                    let patched = relocate.patch_deferred_atom(
-                        l,
+                    let patched = relocate.patch_deferred_direct(
+                        objs[i],
+                        secs[i],
+                        sizes[i],
+                        atom_offs[i],
+                        names[i],
+                        relas[i],
                         s,
                         cache,
-                        atoms[i],
-                        relas[i],
                         tls_end,
                     ) else |e| match e {
                         Bad(why) => { (mut failure).push(copy why); break },
@@ -1227,6 +1233,307 @@ fn link_body(s: resolve.State, p: front.Plan, linker: str, old_path: str) -> boo
     layout.collect(mut l, s, p)?
     layout.load_plan(mut l, s, !recording)?
     if l.kernel { layout.kernel_place(mut l, s)? } else { layout.place(mut l, s)? }
+    let stream_deferred = !recording && p.strip == "none" && l.deferred_obj.len > 0
+    if stream_deferred {
+        let cache = layout.sym_cache(l, s)
+        var cache_all_ok = cache.addrs.len == s.symbols.len
+        if cache_all_ok {
+            for fl in cache.flags { if fl > 1 as byte { cache_all_ok = false; break } }
+        }
+        let table = provenance.patches_start(0, 0)
+        let entryid = resolve.global(s, "_start")
+        var pre_cursor = l.data_file_end
+        for j in 1..l.outputs.len {
+            if l.outputs[j].flags & 2 != 0 { continue }
+            pre_cursor = layout.align(pre_cursor, l.outputs[j].align)
+            l.outputs[j].fileoff = pre_cursor
+            pre_cursor += l.outputs[j].size
+        }
+        let members = provenance.members_by_offset(l)
+        let tls_end = layout.align(l.tls_size, l.tls_align)
+        var total_def_work: int = 0
+        for k in 0..l.deferred_obj.len {
+            let ai = l.deferred_atom[k]
+            if l.deferred_sec_of[ai] < 0 || !l.atoms[ai].live || l.atoms[ai].size == 0 { continue }
+            let oi = l.deferred_obj[k]
+            total_def_work += l.atoms[ai].size +
+                s.objects[oi].image.sections[l.deferred_sec[k]].size * 2
+        }
+        // Write to a sibling temp path so any relocation error never touches an existing output
+        // sentinel, then rename atomically once both halves succeed. When `cache_all_ok`, launch
+        // the deferred debug worker immediately using extracted atom metadata (no `l` capture) so
+        // non-debug relocation, GOT fill, and symbol-table construction overlap with the worker.
+        let tmp_path = "{p.output}.ligature.tmp"
+        var worker_owned = List[bool]()
+        var w_objs = List[int]()
+        var w_secs = List[int]()
+        var w_sizes = List[int]()
+        var w_atom_offs = List[int]()
+        var w_names = List[str]()
+        var w_relas = List[int]()
+        var w_offs = List[int]()
+        var fd: int = -1
+        var fd2: int = -1
+        if cache_all_ok && entryid >= 0 && l.deferred_obj.len >= 4 && total_def_work >= 262144 {
+            fd = fs_create(tmp_path) else |_| -1
+            if fd >= 0 {
+                fd2 = fs_open_mode(tmp_path, 3) else |_| -1
+                if fd2 >= 0 {
+                    (mut worker_owned).reserve(l.atoms.len)
+                    for _ in 0..l.atoms.len { (mut worker_owned).push(false) }
+                    let w_pct = if l.data_file_end > 1048576 then 84 else 86
+                    let target_w = total_def_work * w_pct / 100
+                    var cur_w: int = 0
+                    var sec_done = List[bool]()
+                    for _ in 0..l.outputs.len { (mut sec_done).push(false) }
+                    loop {
+                        if cur_w >= target_w { break }
+                        var next: int = 0
+                        for j in 1..l.outputs.len {
+                            if l.outputs[j].kind == 8 || l.outputs[j].size == 0 || sec_done[j] {
+                                continue
+                            }
+                            if next == 0 || l.outputs[j].fileoff < l.outputs[next].fileoff {
+                                next = j
+                            }
+                        }
+                        if next == 0 { break }
+                        sec_done[next] = true
+                        if l.outputs[next].flags & 2 != 0 { continue }
+                        let base_off = l.outputs[next].fileoff
+                        for ai in members[next] {
+                            if cur_w >= target_w { break }
+                            if l.atoms[ai].kind == 8 ||
+                                l.atoms[ai].size == 0 ||
+                                l.deferred_sec_of[ai] < 0 ||
+                                l.atoms[ai].data.len != 0 {
+                                continue
+                            }
+                            let rsec = l.deferred_sec_of[ai]
+                            let oi = l.atoms[ai].object
+                            worker_owned[ai] = true
+                            (mut w_objs).push(oi)
+                            (mut w_secs).push(l.atoms[ai].index)
+                            (mut w_sizes).push(l.atoms[ai].size)
+                            (mut w_atom_offs).push(l.atoms[ai].offset)
+                            (mut w_names).push(l.atoms[ai].name)
+                            (mut w_relas).push(rsec)
+                            (mut w_offs).push(base_off + l.atoms[ai].offset)
+                            cur_w += l.atoms[ai].size + s.objects[oi].image.sections[rsec].size * 2
+                        }
+                    }
+                    if w_objs.len == 0 {
+                        fs_close(fd2) else |_| {}
+                        fd2 = -1
+                    }
+                }
+            }
+        }
+        var main_err = ""
+        var worker_err = ""
+        var total: int = 0
+        var written_at: int = 0
+        var written_failed = false
+        if fd2 >= 0 {
+            let done_ch = channel[str](1)
+            scope par {
+                par.spawn(fn() {
+                    run_deferred_worker(
+                        fd2,
+                        s,
+                        cache,
+                        w_objs,
+                        w_secs,
+                        w_sizes,
+                        w_atom_offs,
+                        w_names,
+                        w_relas,
+                        w_offs,
+                        tls_end,
+                        done_ch,
+                    )
+                })
+                for _ in 0..1 {
+                    relocate.prepare(l, s) else |e| match e {
+                        Bad(message) => { main_err = message; break },
+                    }
+                    var rfail = List[str]()
+                    region relocating {
+                        for oi in 0..l.object_relocs.len - 1 {
+                            relocate.object_fast(mut l, s, oi, cache) else |e| match e {
+                                Bad(why) => { (mut rfail).push(copy why); break },
+                            }
+                        }
+                    }
+                    if rfail.len > 0 { main_err = rfail[0]; break }
+                    var has_preloaded_deferred = false
+                    for ai in l.deferred_atom {
+                        if l.deferred_sec_of[ai] < 0 { has_preloaded_deferred = true; break }
+                    }
+                    if has_preloaded_deferred {
+                        relocate.apply_deferred(mut l, s, cache) else |e| match e {
+                            Bad(message) => { main_err = message; break },
+                        }
+                    }
+                    relocate.got(mut l, s) else |e| match e {
+                        Bad(message) => { main_err = message; break },
+                    }
+                    let entry = layout.address(l, s, entryid, false) else |e| match e {
+                        Bad(message) => { main_err = message; 0 },
+                    }
+                    if main_err.len != 0 { break }
+                    fs_remove("{p.output}.provenance") else |_| {}
+                    // Validate any zero-size or non-live deferred atoms that `content` will skip.
+                    for k in 0..l.deferred_obj.len {
+                        let ai = l.deferred_atom[k]
+                        if l.deferred_sec_of[ai] >= 0 &&
+                            (!l.atoms[ai].live || l.atoms[ai].size == 0) {
+                            var vfail = List[str]()
+                            region vchk {
+                                let _ = relocate.patch_deferred_atom(
+                                    l,
+                                    s,
+                                    cache,
+                                    ai,
+                                    l.deferred_sec[k],
+                                    tls_end,
+                                ) else |e| match e {
+                                    Bad(why) => { (mut vfail).push(copy why); List[byte]() },
+                                }
+                            }
+                            if vfail.len > 0 { main_err = vfail[0]; break }
+                        }
+                    }
+                    if main_err.len != 0 { break }
+                    var written = sink(false, fd)
+                    written.direct_cap = 32768
+                    total = write_streamed_main(
+                        mut written,
+                        l,
+                        s,
+                        cache,
+                        entry,
+                        pre_cursor,
+                        tls_end,
+                        worker_owned,
+                        members,
+                        table,
+                    ) else |e| match e {
+                        Bad(message) => { main_err = message; 0 },
+                    }
+                    written_at = written.at
+                    written_failed = written.failed
+                }
+            }
+            worker_err = done_ch.recv() else |_| ""
+            fs_close(fd2) else |_| {}
+        } else {
+            if fd >= 0 {
+                fs_close(fd) else |_| {}
+                fs_remove(tmp_path) else |_| {}
+                fd = -1
+            }
+            relocate.prepare(l, s)?
+            var rfail = List[str]()
+            region relocating {
+                for oi in 0..l.object_relocs.len - 1 {
+                    relocate.object_fast(mut l, s, oi, cache) else |e| match e {
+                        Bad(why) => { (mut rfail).push(copy why); break },
+                    }
+                }
+            }
+            if rfail.len > 0 { return Bad(rfail[0]) }
+            var has_preloaded_deferred = false
+            for ai in l.deferred_atom {
+                if l.deferred_sec_of[ai] < 0 { has_preloaded_deferred = true; break }
+            }
+            if has_preloaded_deferred { relocate.apply_deferred(mut l, s, cache)? }
+            relocate.got(mut l, s)?
+            if entryid < 0 { return Bad("undefined entry _start") }
+            let entry = layout.address(l, s, entryid, false)?
+            fs_remove("{p.output}.provenance") else |_| {}
+            for k in 0..l.deferred_obj.len {
+                let ai = l.deferred_atom[k]
+                if l.deferred_sec_of[ai] >= 0 && (!l.atoms[ai].live || l.atoms[ai].size == 0) {
+                    var vfail = List[str]()
+                    region vchk {
+                        let _ = relocate.patch_deferred_atom(
+                            l,
+                            s,
+                            cache,
+                            ai,
+                            l.deferred_sec[k],
+                            tls_end,
+                        ) else |e| match e {
+                            Bad(why) => { (mut vfail).push(copy why); List[byte]() },
+                        }
+                    }
+                    if vfail.len > 0 { return Bad(vfail[0]) }
+                }
+            }
+            fd = fs_create(tmp_path) else |_| { return Bad("cannot write {p.output}") }
+            var written = sink(false, fd)
+            let no_worker = List[bool]()
+            total = write_streamed_main(
+                mut written,
+                l,
+                s,
+                cache,
+                entry,
+                pre_cursor,
+                tls_end,
+                no_worker,
+                members,
+                table,
+            ) else |e| match e {
+                Bad(message) => { main_err = message; 0 },
+            }
+            written_at = written.at
+            written_failed = written.failed
+        }
+        fs_close(fd) else |_| {
+            fs_remove(tmp_path) else |_| {}
+            return Bad("cannot write {p.output}")
+        }
+        if main_err.len != 0 {
+            fs_remove(tmp_path) else |_| {}
+            return Bad(main_err)
+        }
+        if worker_err.len != 0 {
+            fs_remove(tmp_path) else |_| {}
+            return Bad(worker_err)
+        }
+        if written_failed {
+            fs_remove(tmp_path) else |_| {}
+            return Bad("cannot write {p.output}")
+        }
+        if written_at != total {
+            fs_remove(tmp_path) else |_| {}
+            return Bad("output file write outside reserved span")
+        }
+        fs_set_mode(tmp_path, 493) else |_| {
+            fs_remove(tmp_path) else |_| {}
+            return Bad("cannot mark {p.output} executable")
+        }
+        // Unlink any pre-existing output before rename so ext4 does not trigger a synchronous
+        // data-ordered auto_da_alloc flush on overwrite; failures above left p.output untouched.
+        if old_path.len != 0 {
+            var has_old = true
+            fs_rename(p.output, old_path) else |_| { has_old = false }
+            fs_rename(tmp_path, p.output) else |_| {
+                if has_old { fs_rename(old_path, p.output) else |_| {} }
+                fs_remove(tmp_path) else |_| {}
+                return Bad("cannot write {p.output}")
+            }
+            return has_old
+        }
+        fs_remove(p.output) else |_| {}
+        fs_rename(tmp_path, p.output) else |_| {
+            fs_remove(tmp_path) else |_| {}
+            return Bad("cannot write {p.output}")
+        }
+        return false
+    }
     // Relocate object by object, attributing each object's patch rows from its pristine bytes;
     // those copies are freed with the object's region.
     relocate.prepare(l, s)?
@@ -1272,204 +1579,6 @@ fn link_body(s: resolve.State, p: front.Plan, linker: str, old_path: str) -> boo
         if has_preloaded_deferred { relocate.apply_deferred(mut l, s, cache)? }
     }
     relocate.got(mut l, s)?
-    let stream_deferred = !recording && p.strip == "none" && l.deferred_obj.len > 0
-    if stream_deferred {
-        let entryid = resolve.global(s, "_start")
-        if entryid < 0 { return Bad("undefined entry _start") }
-        let entry = layout.address(l, s, entryid, false)?
-        fs_remove("{p.output}.provenance") else |_| {}
-        var pre_cursor = l.data_file_end
-        for j in 1..l.outputs.len {
-            if l.outputs[j].flags & 2 != 0 { continue }
-            pre_cursor = layout.align(pre_cursor, l.outputs[j].align)
-            l.outputs[j].fileoff = pre_cursor
-            pre_cursor += l.outputs[j].size
-        }
-        let members = provenance.members_by_offset(l)
-        let tls_end = layout.align(l.tls_size, l.tls_align)
-        // Validate any zero-size or non-live deferred atoms that `content` will skip.
-        for k in 0..l.deferred_obj.len {
-            let ai = l.deferred_atom[k]
-            if l.deferred_sec_of[ai] >= 0 && (!l.atoms[ai].live || l.atoms[ai].size == 0) {
-                var vfail = List[str]()
-                region vchk {
-                    let _ = relocate.patch_deferred_atom(
-                        l,
-                        s,
-                        cache,
-                        ai,
-                        l.deferred_sec[k],
-                        tls_end,
-                    ) else |e| match e {
-                        Bad(why) => { (mut vfail).push(copy why); List[byte]() },
-                    }
-                }
-                if vfail.len > 0 { return Bad(vfail[0]) }
-            }
-        }
-        var total_def_work: int = 0
-        for k in 0..l.deferred_obj.len {
-            let ai = l.deferred_atom[k]
-            if l.deferred_sec_of[ai] < 0 || !l.atoms[ai].live || l.atoms[ai].size == 0 { continue }
-            let oi = l.deferred_obj[k]
-            total_def_work += l.atoms[ai].size +
-                s.objects[oi].image.sections[l.deferred_sec[k]].size * 2
-        }
-        // Write to a sibling temp path so an invalid deferred debug relocation never touches an
-        // existing output sentinel, then rename atomically once both halves succeed.
-        let tmp_path = "{p.output}.ligature.tmp"
-        let fd = fs_create(tmp_path) else |_| { return Bad("cannot write {p.output}") }
-        var worker_owned = List[bool]()
-        var w_atoms = List[int]()
-        var w_relas = List[int]()
-        var w_offs = List[int]()
-        var fd2: int = -1
-        if l.deferred_obj.len >= 4 && total_def_work >= 262144 {
-            fd2 = fs_open_mode(tmp_path, 3) else |_| -1
-            if fd2 >= 0 {
-                (mut worker_owned).reserve(l.atoms.len)
-                for _ in 0..l.atoms.len { (mut worker_owned).push(false) }
-                let target_w = total_def_work * 76 / 100
-                var cur_w: int = 0
-                // Order output sections by file offset so the worker's writes advance monotonically
-                // across contiguous deferred spans (including < 4 KiB atoms) while balancing the
-                // tail against main's symbol table build and non-deferred writes.
-                var sec_done = List[bool]()
-                for _ in 0..l.outputs.len { (mut sec_done).push(false) }
-                loop {
-                    if cur_w >= target_w { break }
-                    var next: int = 0
-                    for j in 1..l.outputs.len {
-                        if l.outputs[j].kind == 8 || l.outputs[j].size == 0 || sec_done[j] {
-                            continue
-                        }
-                        if next == 0 || l.outputs[j].fileoff < l.outputs[next].fileoff { next = j }
-                    }
-                    if next == 0 { break }
-                    sec_done[next] = true
-                    if l.outputs[next].flags & 2 != 0 { continue }
-                    let base_off = l.outputs[next].fileoff
-                    for ai in members[next] {
-                        if cur_w >= target_w { break }
-                        if l.atoms[ai].kind == 8 ||
-                            l.atoms[ai].size == 0 ||
-                            l.deferred_sec_of[ai] < 0 ||
-                            l.atoms[ai].data.len != 0 {
-                            continue
-                        }
-                        let rsec = l.deferred_sec_of[ai]
-                        let oi = l.atoms[ai].object
-                        worker_owned[ai] = true
-                        (mut w_atoms).push(ai)
-                        (mut w_relas).push(rsec)
-                        (mut w_offs).push(base_off + l.atoms[ai].offset)
-                        cur_w += l.atoms[ai].size + s.objects[oi].image.sections[rsec].size * 2
-                    }
-                }
-                if w_atoms.len == 0 {
-                    fs_close(fd2) else |_| {}
-                    fd2 = -1
-                }
-            }
-        }
-        var written = sink(false, fd)
-        if fd2 >= 0 { written.direct_cap = 32768 }
-        var main_err = ""
-        var worker_err = ""
-        var total: int = 0
-        if fd2 >= 0 {
-            let done_ch = channel[str](1)
-            scope par {
-                par.spawn(fn() {
-                    run_deferred_worker(
-                        fd2,
-                        l,
-                        s,
-                        cache,
-                        w_atoms,
-                        w_relas,
-                        w_offs,
-                        tls_end,
-                        done_ch,
-                    )
-                })
-                total = write_streamed_main(
-                    mut written,
-                    l,
-                    s,
-                    cache,
-                    entry,
-                    pre_cursor,
-                    tls_end,
-                    worker_owned,
-                    members,
-                    table,
-                ) else |e| match e {
-                    Bad(message) => { main_err = message; 0 },
-                }
-            }
-            worker_err = done_ch.recv() else |_| ""
-            fs_close(fd2) else |_| {}
-        } else {
-            let no_worker = List[bool]()
-            total = write_streamed_main(
-                mut written,
-                l,
-                s,
-                cache,
-                entry,
-                pre_cursor,
-                tls_end,
-                no_worker,
-                members,
-                table,
-            ) else |e| match e {
-                Bad(message) => { main_err = message; 0 },
-            }
-        }
-        fs_close(fd) else |_| {
-            fs_remove(tmp_path) else |_| {}
-            return Bad("cannot write {p.output}")
-        }
-        if main_err.len != 0 {
-            fs_remove(tmp_path) else |_| {}
-            return Bad(main_err)
-        }
-        if worker_err.len != 0 {
-            fs_remove(tmp_path) else |_| {}
-            return Bad(worker_err)
-        }
-        if written.failed {
-            fs_remove(tmp_path) else |_| {}
-            return Bad("cannot write {p.output}")
-        }
-        if written.at != total {
-            fs_remove(tmp_path) else |_| {}
-            return Bad("output file write outside reserved span")
-        }
-        fs_set_mode(tmp_path, 493) else |_| {
-            fs_remove(tmp_path) else |_| {}
-            return Bad("cannot mark {p.output} executable")
-        }
-        // Unlink any pre-existing output before rename so ext4 does not trigger a synchronous
-        // data-ordered auto_da_alloc flush on overwrite; failures above left p.output untouched.
-        if old_path.len != 0 {
-            var has_old = true
-            fs_rename(p.output, old_path) else |_| { has_old = false }
-            fs_rename(tmp_path, p.output) else |_| {
-                if has_old { fs_rename(old_path, p.output) else |_| {} }
-                fs_remove(tmp_path) else |_| {}
-                return Bad("cannot write {p.output}")
-            }
-            return has_old
-        }
-        fs_remove(p.output) else |_| {}
-        fs_rename(tmp_path, p.output) else |_| {
-            fs_remove(tmp_path) else |_| {}
-            return Bad("cannot write {p.output}")
-        }
-        return false
-    }
     let symtab = l.outputs.len
     // --strip-all writes no symbol table (and is refused where provenance would need one).
     var indices = List[int]()
@@ -1665,8 +1774,71 @@ pub fn verify_output(path: str) -> () ! {Bad(str)} {
     defer fs_close(fd) else |_| {}
     let size = fs_size(path) else |_| { return Bad("cannot reopen output for verify") }
     let input = binary.Input { fd: fd, base: 0, size: size }
-    let image = elf.parse(input)?
-    elf.walk(input, image, false)?
-    verify.check(image)?
-    provenance.check(input, image, path)?
+    var failure = List[str]()
+    region ver_r {
+        for _ in 0..1 {
+            if size >= 64 && size <= 114688 {
+                let raw = binary.read(input, 0, size) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+                let image = elf.parse_from(raw, input) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+                let shstr = elf.walk_verify(input, image, raw, 0) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+                verify.check(image) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+                provenance.check_with_shstr(input, image, path, shstr) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+                break
+            }
+            let head_len = if size >= 4096 {
+                4096
+            } else if size >= 64 {
+                64
+            } else {
+                16
+            }
+            let head = binary.read(input, 0, head_len) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            var sections = List[elf.Section]()
+            var programs = List[elf.Program]()
+            var meta = List[u64]()
+            var tail_buf = List[byte]()
+            let tail_off = elf.parse_with_head_into(
+                input,
+                head,
+                mut sections,
+                mut programs,
+                mut meta,
+                mut tail_buf,
+                8192,
+            ) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); -1 },
+            }
+            if failure.len > 0 { break }
+            let image = elf.Image {
+                kind: meta[0] as int,
+                machine: meta[1] as int,
+                entry: meta[2],
+                names: meta[3] as int,
+                sections: sections,
+                programs: programs,
+            }
+            let shstr = elf.walk_verify(input, image, tail_buf, tail_off) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            verify.check(image) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            provenance.check_with_shstr(input, image, path, shstr) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+        }
+    }
+    if failure.len > 0 { return Bad(failure[0]) }
 }

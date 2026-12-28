@@ -66,13 +66,15 @@ fn u64_le(bytes: List[byte], off: int) -> u64 {
 
 fn decode_sections_from(
     shraw: List[byte],
+    base: int,
     f: binary.Input,
     shnum: int,
     mut sections: List[Section],
 ) -> () ! {Bad(str)} {
-    var p: int = 0
+    var p = base
     for _ in 0..shnum {
-        if p < 0 || p > shraw.len - 64 { return Bad("truncated range (gABI ch.4)") }
+        if p < 0 { return Bad("truncated range (gABI ch.4)") }
+        if p > shraw.len - 64 { return Bad("truncated range (gABI ch.4)") }
         let name_idx = (
             shraw[p] as int as u64 |
                 shraw[p + 1] as int as u64 << 8 |
@@ -197,7 +199,7 @@ fn parse_sections(f: binary.Input, shoff: int, shnum: int, mut sections: List[Se
                 let shraw = binary.read(f, shoff + first * 64, n * 64) else |e| match e {
                     Bad(why) => { (mut failure).push(copy why); break },
                 }
-                decode_sections_from(shraw, f, n, mut sections) else |e| match e {
+                decode_sections_from(shraw, 0, f, n, mut sections) else |e| match e {
                     Bad(why) => { (mut failure).push(copy why); break },
                 }
             }
@@ -323,11 +325,7 @@ pub fn parse_from_into(
     if names >= shnum && names != 0 { return Bad("e_shstrndx outside section table") }
     if shnum > 0 {
         (mut sections).reserve(shnum)
-        if shoff == 0 {
-            decode_sections_from(raw, f, shnum, mut sections)?
-        } else {
-            decode_sections_from(raw[shoff..shoff + shnum * 64], f, shnum, mut sections)?
-        }
+        decode_sections_from(raw, shoff, f, shnum, mut sections)?
     }
     if shnum > 0 && sections[0].kind != 0 { return Bad("section zero is not SHT_NULL") }
     if names != 0 && sections[names].kind != 3 { return Bad("e_shstrndx is not SHT_STRTAB") }
@@ -514,13 +512,17 @@ pub fn parse_with_head(f: binary.Input, pre_head: List[byte]) -> Image ! {Bad(st
     var programs = List[Program]()
     if phnum > 0 {
         (mut programs).reserve(phnum)
-        var failure = List[str]()
-        region phdrs {
-            parse_programs(f, phoff, phnum, mut programs) else |e| match e {
-                Bad(why) => (mut failure).push(copy why),
+        if phoff + phnum * 56 <= pre_head.len {
+            decode_programs_from(pre_head, phoff, f, phnum, mut programs)?
+        } else {
+            var failure = List[str]()
+            region phdrs {
+                parse_programs(f, phoff, phnum, mut programs) else |e| match e {
+                    Bad(why) => (mut failure).push(copy why),
+                }
             }
+            if failure.len > 0 { return Bad(failure[0]) }
         }
-        if failure.len > 0 { return Bad(failure[0]) }
     }
     Image {
         kind: kind,
@@ -530,6 +532,163 @@ pub fn parse_with_head(f: binary.Input, pre_head: List[byte]) -> Image ! {Bad(st
         sections: sections,
         programs: programs,
     }
+}
+
+/// Read ELF64 headers into caller-provided outer-region vectors, optionally coalescing an
+/// end-of-file section header table with preceding trailing metadata (`<= 112 KiB`) into
+/// `tail_buf` (allocated in the caller's ambient scratch region). Returns the file offset of
+/// `tail_buf[0]`, or `-1` when no tail buffer was read.
+pub fn parse_with_head_into(
+    f: binary.Input,
+    pre_head: List[byte],
+    mut sections: List[Section],
+    mut programs: List[Program],
+    mut meta: List[u64],
+    mut tail_buf: List[byte],
+    tail_max: int,
+) -> int ! {Bad(str)} {
+    var hmeta = List[u64]()
+    var hfail = List[str]()
+    region hdr_r {
+        for _ in 0..1 {
+            let hdr = if pre_head.len >= 64 {
+                copy pre_head
+            } else {
+                binary.read(f, 0, if f.size >= 64 then 64 else 16) else |e| match e {
+                    Bad(why) => { (mut hfail).push(copy why); break },
+                }
+            }
+            if hdr[0] != 127 as byte ||
+                hdr[1] != 69 as byte ||
+                hdr[2] != 76 as byte ||
+                hdr[3] != 70 as byte {
+                (mut hfail).push("not ELF (gABI ch.4 ELF Header)")
+                break
+            }
+            if hdr[4] != 2 as byte {
+                (mut hfail).push("ELFCLASS32 refused; ELF64 required (gABI ch.4)")
+                break
+            }
+            if hdr[5] != 1 as byte {
+                (mut hfail).push("ELFDATA2MSB refused; little-endian required (gABI ch.4)")
+                break
+            }
+            if hdr[6] != 1 as byte {
+                (mut hfail).push("unsupported ELF identification version")
+                break
+            }
+            if hdr.len < 64 {
+                binary.range(f, 16, 48) else |e| match e {
+                    Bad(why) => { (mut hfail).push(copy why); break },
+                }
+            }
+            (mut hmeta).push(binary.u16_at(hdr, 16))
+            (mut hmeta).push(binary.u16_at(hdr, 18))
+            (mut hmeta).push(binary.u32_at(hdr, 20))
+            (mut hmeta).push(binary.u64_at(hdr, 24))
+            (mut hmeta).push(binary.u64_at(hdr, 32))
+            (mut hmeta).push(binary.u64_at(hdr, 40))
+            (mut hmeta).push(binary.u32_at(hdr, 48))
+            (mut hmeta).push(binary.u16_at(hdr, 52))
+            (mut hmeta).push(binary.u16_at(hdr, 54))
+            (mut hmeta).push(binary.u16_at(hdr, 56))
+            (mut hmeta).push(binary.u16_at(hdr, 58))
+            (mut hmeta).push(binary.u16_at(hdr, 60))
+            (mut hmeta).push(binary.u16_at(hdr, 62))
+        }
+    }
+    if hfail.len > 0 { return Bad(hfail[0]) }
+    let kind = hmeta[0] as int
+    let machine = hmeta[1] as int
+    let version = hmeta[2]
+    let entry = hmeta[3]
+    let phoff_u = hmeta[4]
+    let shoff_u = hmeta[5]
+    let flags = hmeta[6]
+    let ehsize = hmeta[7]
+    let phentsize = hmeta[8]
+    let phnum = hmeta[9] as int
+    let shentsize = hmeta[10]
+    let shnum = hmeta[11] as int
+    let names = hmeta[12] as int
+    if kind < 1 || kind > 3 { return Bad("unsupported ELF type {kind} (gABI ch.4)") }
+    if machine != 62 && machine != 183 { return Bad("unsupported e_machine {machine} (gABI ch.4)") }
+    if version != 1 || ehsize != 64 { return Bad("ELF header version/size inconsistent") }
+    if flags != 0 { return Bad("unknown e_flags {flags} (processor ABI)") }
+    let phoff = binary.bounded(phoff_u, f.size)?
+    let shoff = binary.bounded(shoff_u, f.size)?
+    if phnum == 65535 || names == 65535 || shnum == 0 && shoff != 0 {
+        return Bad("extended ELF numbering refused (gABI ch.4)")
+    }
+    if phnum != 0 && phentsize != 56 { return Bad("e_phentsize is not ELF64 program-header size") }
+    if shnum != 0 && shentsize != 64 { return Bad("e_shentsize is not ELF64 section-header size") }
+    binary.range(f, phoff, phnum * 56)?
+    binary.range(f, shoff, shnum * 64)?
+    if names >= shnum && names != 0 { return Bad("e_shstrndx outside section table") }
+    var tail_off: int = -1
+    if shnum > 0 {
+        (mut sections).reserve(shnum)
+        let sh_bytes = shnum * 64
+        if shoff + sh_bytes == f.size && tail_max >= sh_bytes && sh_bytes <= 114688 {
+            let tlen = if f.size > tail_max then tail_max else f.size
+            let toff = f.size - tlen
+            let tb = binary.read(f, toff, tlen)?
+            decode_sections_from(tb, shoff - toff, f, shnum, mut sections)?
+            tail_buf = tb
+            tail_off = toff
+        } else {
+            parse_sections(f, shoff, shnum, mut sections)?
+        }
+    }
+    if shnum > 0 && sections[0].kind != 0 { return Bad("section zero is not SHT_NULL") }
+    if names != 0 && sections[names].kind != 3 { return Bad("e_shstrndx is not SHT_STRTAB") }
+    for sec in sections {
+        if sec.kind != 1879002115 || sec.size == 0 { continue }
+        if sec.link <= 0 ||
+            sec.link >= sections.len ||
+            sections[sec.link].kind != 2 ||
+            sections[sec.link].entsize != 24 ||
+            sec.entsize != 0 ||
+            sec.info != 0 {
+            return Bad("invalid LLVM_ADDRSIG symbol table link or shape")
+        }
+        if tail_off >= 0 && sec.off >= tail_off && sec.off + sec.size <= f.size {
+            let rel = sec.off - tail_off
+            validate_addrsig_slice(
+                tail_buf,
+                rel,
+                rel + sec.size,
+                (sections[sec.link].size / 24) as u64,
+            )?
+        } else {
+            var failure = List[str]()
+            region addrsig {
+                validate_addrsig(f, sec, (sections[sec.link].size / 24) as u64) else |e| match e {
+                    Bad(why) => (mut failure).push(copy why),
+                }
+            }
+            if failure.len > 0 { return Bad(failure[0]) }
+        }
+    }
+    if phnum > 0 {
+        (mut programs).reserve(phnum)
+        if phoff + phnum * 56 <= pre_head.len {
+            decode_programs_from(pre_head, phoff, f, phnum, mut programs)?
+        } else {
+            var failure = List[str]()
+            region phdrs {
+                parse_programs(f, phoff, phnum, mut programs) else |e| match e {
+                    Bad(why) => (mut failure).push(copy why),
+                }
+            }
+            if failure.len > 0 { return Bad(failure[0]) }
+        }
+    }
+    (mut meta).push(kind as u64)
+    (mut meta).push(machine as u64)
+    (mut meta).push(entry)
+    (mut meta).push(names as u64)
+    tail_off
 }
 
 /// Read the section header string table once, or an empty buffer when e_shstrndx is 0.
@@ -803,4 +962,187 @@ pub fn walk(f: binary.Input, image: Image, emit: bool) -> () ! {Bad(str)} {
         }
     }
     if failure.len > 0 { return Bad(failure[0]) }
+}
+
+/// Validate structured payloads without emitting JSONL, reusing `tail_raw` (file offset `tail_off`)
+/// and coalescing contiguous `.symtab` + `.strtab` reads. Returns `.shstrtab` for caller reuse.
+pub fn walk_verify(
+    f: binary.Input,
+    image: Image,
+    tail_raw: List[byte],
+    tail_off: int,
+) -> List[byte] ! {Bad(str)} {
+    let tail_end = if tail_off >= 0 then tail_off + tail_raw.len else -1
+    let shstr = if image.names == 0 {
+        List[byte]()
+    } else {
+        let shs = copy image.sections[image.names]
+        if tail_off >= 0 && shs.off >= tail_off && shs.off + shs.size <= tail_end {
+            let rel = shs.off - tail_off
+            tail_raw[rel..rel + shs.size]
+        } else {
+            shstrtab(f, image)?
+        }
+    }
+    // Pre-coalesce SHT_SYMTAB + its linked SHT_STRTAB when not already covered by `tail_raw`.
+    var sym_lo: int = f.size
+    var sym_hi: int = 0
+    for i in 0..image.sections.len {
+        let s = copy image.sections[i]
+        if s.kind != 2 && s.kind != 11 { continue }
+        if tail_off >= 0 && s.off >= tail_off && s.off + s.size <= tail_end { continue }
+        if s.off < sym_lo { sym_lo = s.off }
+        if s.off + s.size > sym_hi { sym_hi = s.off + s.size }
+        if s.link > 0 && s.link < image.sections.len && image.sections[s.link].kind == 3 {
+            let st = copy image.sections[s.link]
+            if st.off < sym_lo { sym_lo = st.off }
+            if st.off + st.size > sym_hi { sym_hi = st.off + st.size }
+        }
+    }
+    var sym_buf = List[byte]()
+    var sym_buf_off: int = -1
+    var sym_buf_end: int = -1
+    if sym_hi > sym_lo && sym_hi - sym_lo <= 1048576 {
+        sym_buf = binary.read(f, sym_lo, sym_hi - sym_lo)?
+        sym_buf_off = sym_lo
+        sym_buf_end = sym_hi
+    }
+    for i in 0..image.sections.len {
+        let s = copy image.sections[i]
+        if image.names == 0 {
+            if s.name_index != 0 { return Bad("section name without string table") }
+        } else {
+            let _end = binary.cstring_end(shstr, s.name_index)?
+        }
+        if s.kind == 3 && s.size > 0 {
+            if i == image.names {
+                if shstr[0] != 0 as byte || shstr[shstr.len - 1] != 0 as byte {
+                    return Bad("SHT_STRTAB must begin/end with NUL")
+                }
+            } else if tail_off >= 0 && s.off >= tail_off && s.off + s.size <= tail_end {
+                let rel = s.off - tail_off
+                if tail_raw[rel] != 0 as byte || tail_raw[rel + s.size - 1] != 0 as byte {
+                    return Bad("SHT_STRTAB must begin/end with NUL")
+                }
+            } else if sym_buf_off >= 0 && s.off >= sym_buf_off && s.off + s.size <= sym_buf_end {
+                let rel = s.off - sym_buf_off
+                if sym_buf[rel] != 0 as byte || sym_buf[rel + s.size - 1] != 0 as byte {
+                    return Bad("SHT_STRTAB must begin/end with NUL")
+                }
+            } else {
+                let first = binary.read(f, s.off, 1)?
+                let last = binary.read(f, s.off + s.size - 1, 1)?
+                if first[0] != 0 as byte || last[0] != 0 as byte {
+                    return Bad("SHT_STRTAB must begin/end with NUL")
+                }
+            }
+        }
+        if s.kind == 2 || s.kind == 11 {
+            let strings = linked(image, s, 3)?
+            if s.entsize != 24 { return Bad("symbol table entry is not Elf64_Sym") }
+            let count = s.size / 24
+            if s.info > count { return Bad("symbol sh_info exceeds entry count") }
+            let names = if tail_off >= 0 &&
+                strings.off >= tail_off &&
+                strings.off + strings.size <= tail_end {
+                let rel = strings.off - tail_off
+                tail_raw[rel..rel + strings.size]
+            } else if sym_buf_off >= 0 &&
+                strings.off >= sym_buf_off &&
+                strings.off + strings.size <= sym_buf_end {
+                let rel = strings.off - sym_buf_off
+                sym_buf[rel..rel + strings.size]
+            } else {
+                binary.read(f, strings.off, strings.size)?
+            }
+            if tail_off >= 0 && s.off >= tail_off && s.off + s.size <= tail_end {
+                let base = s.off - tail_off
+                for k in 0..count {
+                    symbol(image, s, i, k, tail_raw, base + k * 24, names, false)?
+                }
+            } else if sym_buf_off >= 0 && s.off >= sym_buf_off && s.off + s.size <= sym_buf_end {
+                let base = s.off - sym_buf_off
+                for k in 0..count { symbol(image, s, i, k, sym_buf, base + k * 24, names, false)? }
+            } else {
+                var first: int = 0
+                while first < count {
+                    let n = if count - first > 43690 then 43690 else count - first
+                    var sym_err = List[str]()
+                    region symbols {
+                        for _ in 0..1 {
+                            let raw = binary.read(f, s.off + first * 24, n * 24) else |e| match e {
+                                Bad(why) => { (mut sym_err).push(copy why); break },
+                            }
+                            for k in 0..n {
+                                symbol(
+                                    image,
+                                    s,
+                                    i,
+                                    first + k,
+                                    raw,
+                                    k * 24,
+                                    names,
+                                    false,
+                                ) else |e| match e {
+                                    Bad(why) => { (mut sym_err).push(copy why); break },
+                                }
+                            }
+                        }
+                    }
+                    if sym_err.len > 0 { return Bad(sym_err[0]) }
+                    first += n
+                }
+            }
+        } else if s.kind == 4 {
+            rela(f, image, s, i, false)?
+        } else if s.kind == 17 {
+            let syms = linked(image, s, 2)?
+            if s.entsize != 4 || s.size < 4 || syms.entsize != 24 || s.info >= syms.size / 24 {
+                return Bad("invalid SHT_GROUP signature/entry size")
+            }
+            let raw = binary.read(f, s.off, s.size)?
+            let flag = binary.u32_at(raw, 0)
+            if flag & 4294967294 != 0 { return Bad("unknown SHT_GROUP flags") }
+            for j in 1..s.size / 4 {
+                let member = binary.u32_at(raw, j * 4)
+                let si = binary.bounded(member, image.sections.len - 1)?
+                if si == 0 || image.sections[si].flags & 512 == 0 {
+                    return Bad("group member lacks SHF_GROUP")
+                }
+            }
+        } else if s.kind == 6 {
+            if s.entsize != 16 { return Bad("dynamic entry is not Elf64_Dyn") }
+            let raw = binary.read(f, s.off, s.size)?
+            for j in 0..s.size / 16 {
+                let _tag = binary.u64_at(raw, j * 16)
+                let _val = binary.u64_at(raw, j * 16 + 8)
+            }
+        } else if s.kind == 14 || s.kind == 15 || s.kind == 16 {
+            if s.entsize != 0 && s.entsize != 8 || s.size % 8 != 0 {
+                return Bad("array entry is not ELF64 address")
+            }
+            binary.range(f, s.off, s.size)?
+        } else if s.kind == 7 {
+            let raw = if tail_off >= 0 && s.off >= tail_off && s.off + s.size <= tail_end {
+                let rel = s.off - tail_off
+                tail_raw[rel..rel + s.size]
+            } else {
+                binary.read(f, s.off, s.size)?
+            }
+            var at: int = 0
+            while at < s.size {
+                if s.size - at < 12 { return Bad("truncated SHT_NOTE header") }
+                let ns = binary.bounded(binary.u32_at(raw, at), s.size - at - 12)?
+                let ds = binary.bounded(binary.u32_at(raw, at + 4), s.size - at - 12)?
+                let _ntype = binary.u32_at(raw, at + 8)
+                let npad = (ns + 3) / 4 * 4
+                let dpad = (ds + 3) / 4 * 4
+                if npad > s.size - at - 12 || dpad > s.size - at - 12 - npad {
+                    return Bad("truncated SHT_NOTE payload")
+                }
+                at += 12 + npad + dpad
+            }
+        }
+    }
+    shstr
 }
