@@ -1,0 +1,270 @@
+//! member: false
+
+use binary
+use front
+use resolve
+use writer
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+fn build_reloc_debug_obj(
+    sym_name: str,
+    dbg_size: int,
+    n_relocs: int,
+    bad_kind: int,
+    tag: int,
+) -> List[byte] {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let text_name = shstr.len
+    push_bytes(mut shstr, ".text")
+    (mut shstr).push(0 as byte)
+    let dbg_name = shstr.len
+    push_bytes(mut shstr, ".debug_info")
+    (mut shstr).push(0 as byte)
+    let rdbg_name = shstr.len
+    push_bytes(mut shstr, ".rela.debug_info")
+    (mut shstr).push(0 as byte)
+    let shstr_name = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let symtab_name = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let strtab_name = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    var text: List[byte] = [
+        184 as byte,
+        60 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        49 as byte,
+        255 as byte,
+        15 as byte,
+        5 as byte,
+        195 as byte,
+    ]
+    var dbg = List[byte]()
+    (mut dbg).reserve(dbg_size)
+    for i in 0..dbg_size { (mut dbg).push((i + tag & 255) as byte) }
+
+    var rdbg = List[byte]()
+    (mut rdbg).reserve(n_relocs * 24)
+    for i in 0..n_relocs {
+        let off = i * 16
+        let kind = if bad_kind != 0 && i == n_relocs - 1 then bad_kind else 1
+        push_le(mut rdbg, off as u64, 8)
+        push_le(mut rdbg, 1 as u64 << 32 | kind as u64, 8)
+        push_le(mut rdbg, (i * 3 + tag) as u64, 8)
+    }
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    let sym_ni = strtab.len
+    push_bytes(mut strtab, sym_name)
+    (mut strtab).push(0 as byte)
+
+    var symtab = List[byte]()
+    for _ in 0..24 { (mut symtab).push(0 as byte) }
+    push_le(mut symtab, sym_ni as u64, 4)
+    push_le(mut symtab, 18, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, 1, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, text.len as u64, 8)
+
+    let text_off: int = 64
+    let dbg_off = (text_off + text.len + 7) / 8 * 8
+    let rdbg_off = (dbg_off + dbg.len + 7) / 8 * 8
+    let shstr_off = rdbg_off + rdbg.len
+    let symtab_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let strtab_off = symtab_off + symtab.len
+    let shoff = (strtab_off + strtab.len + 7) / 8 * 8
+
+    var out = List[byte]()
+    (mut out).reserve(shoff + 7 * 64)
+    (mut out).push(127 as byte)
+    (mut out).push(69 as byte)
+    (mut out).push(76 as byte)
+    (mut out).push(70 as byte)
+    (mut out).push(2 as byte)
+    (mut out).push(1 as byte)
+    (mut out).push(1 as byte)
+    for _ in 0..9 { (mut out).push(0 as byte) }
+    push_le(mut out, 1, 2)
+    push_le(mut out, 62, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, 0, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, shoff as u64, 8)
+    push_le(mut out, 0, 4)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 7, 2)
+    push_le(mut out, 4, 2)
+
+    for b in text { (mut out).push(b) }
+    while out.len < dbg_off { (mut out).push(0 as byte) }
+    for b in dbg { (mut out).push(b) }
+    while out.len < rdbg_off { (mut out).push(0 as byte) }
+    for b in rdbg { (mut out).push(b) }
+    for b in shstr { (mut out).push(b) }
+    while out.len < symtab_off { (mut out).push(0 as byte) }
+    for b in symtab { (mut out).push(b) }
+    for b in strtab { (mut out).push(b) }
+    while out.len < shoff { (mut out).push(0 as byte) }
+
+    push_shdr(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut out, text_name, 1, 6, text_off, text.len, 0, 0, 16, 0)
+    push_shdr(mut out, dbg_name, 1, 0, dbg_off, dbg.len, 0, 0, 1, 0)
+    push_shdr(mut out, rdbg_name, 4, 0, rdbg_off, rdbg.len, 5, 2, 8, 24)
+    push_shdr(mut out, shstr_name, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut out, symtab_name, 2, 0, symtab_off, symtab.len, 6, 1, 8, 24)
+    push_shdr(mut out, strtab_name, 3, 0, strtab_off, strtab.len, 0, 0, 1, 0)
+    out
+}
+
+fn measure_link_bytes(obj_paths: List[str], out_path: str) -> int ! {Bad(str)} {
+    var argv: List[str] = ["-nostdlib", "--gc-sections", "-o", out_path]
+    for p in obj_paths { (mut argv).push(p) }
+    let plan = front.parse(argv)?
+    var used: int = 0
+    var failure = List[str]()
+    region link_r {
+        var state = resolve.empty()
+        defer resolve.finish(state)
+        for _ in 0..1 {
+            resolve.run(mut state, plan) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            resolve.settle(mut state)
+            writer.link(state, plan, "ligature test") else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            used = region_bytes(link_r)
+        }
+    }
+    if failure.len > 0 { return Bad(failure[0]) }
+    writer.verify_output(out_path)?
+    used
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let small_obj = "target/def-stream-small.o"
+    let big_obj = "target/def-stream-big.o"
+    let small_out = "target/def-stream-small.elf"
+    let big_out = "target/def-stream-big.elf"
+    defer fs_remove(small_obj) else |_| {}
+    defer fs_remove(big_obj) else |_| {}
+    defer fs_remove(small_out) else |_| {}
+    defer fs_remove(big_out) else |_| {}
+
+    fs_write_bytes(small_obj, build_reloc_debug_obj("_start", 8192, 64, 0, 1)) else |_| {
+        return Bad("cannot write small debug fixture")
+    }
+    fs_write_bytes(big_obj, build_reloc_debug_obj("_start", 524288, 64, 0, 1)) else |_| {
+        return Bad("cannot write big debug fixture")
+    }
+
+    let small_bytes = measure_link_bytes([small_obj], small_out)?
+    let big_bytes = measure_link_bytes([big_obj], big_out)?
+    let growth = big_bytes - small_bytes
+
+    // Multi-object parallel streaming check (> 256 KiB total across 6 deferred debug sections).
+    var multi_objs = List[str]()
+    let multi_out = "target/def-stream-multi.elf"
+    let multi_bad_out = "target/def-stream-sentinel.elf"
+    defer fs_remove(multi_out) else |_| {}
+    defer fs_remove(multi_bad_out) else |_| {}
+    for k in 0..6 {
+        let p = "target/def-stream-m{k}.o"
+        let sname = if k == 0 then "_start" else "fn_{k}"
+        fs_write_bytes(p, build_reloc_debug_obj(sname, 65536, 32, 0, k + 1)) else |_| {
+            return Bad("cannot write multi fixture")
+        }
+        (mut multi_objs).push(p)
+    }
+    let _multi_bytes = measure_link_bytes(multi_objs, multi_out)?
+
+    // Corrupt relocation in one of the parallel deferred atoms must refuse without touching sentinel.
+    let bad_obj = "target/def-stream-m5-bad.o"
+    fs_write_bytes(bad_obj, build_reloc_debug_obj("fn_5", 65536, 32, 12, 6)) else |_| {
+        return Bad("cannot write bad multi fixture")
+    }
+    defer fs_remove(bad_obj) else |_| {}
+    let sentinel: List[byte] = [83 as byte, 69 as byte, 78 as byte, 84 as byte]
+    fs_write_bytes(multi_bad_out, sentinel) else |_| { return Bad("cannot write sentinel") }
+    var bad_argv: List[str] = ["-nostdlib", "--gc-sections", "-o", multi_bad_out]
+    for k in 0..5 { (mut bad_argv).push(multi_objs[k]) }
+    (mut bad_argv).push(bad_obj)
+    let bad_plan = front.parse(bad_argv)?
+    var bad_state = resolve.empty()
+    defer resolve.finish(bad_state)
+    resolve.run(mut bad_state, bad_plan)?
+    resolve.settle(mut bad_state)
+    var refused = false
+    writer.link(bad_state, bad_plan, "ligature test") else |e| match e {
+        Bad(why) => {
+            assert(why.contains("unsupported R_X86_64 relocation 12"))
+            refused = true
+        },
+    }
+    assert(refused)
+    let sfd = fs_open(multi_bad_out) else |_| { return Bad("sentinel vanished") }
+    defer fs_close(sfd) else |_| {}
+    let after = binary.read(binary.Input { fd: sfd, base: 0, size: 4 }, 0, 4)?
+    assert(after.len == 4 && after[0] == 83 as byte && after[3] == 84 as byte)
+
+    for p in multi_objs { fs_remove(p) else |_| {} }
+
+    // Streaming deferred .debug_* relocation must not retain the 512 KiB debug payload in the
+    // outer link region (growth from 8 KiB -> 512 KiB debug section must be bounded).
+    assert(growth < 32768)
+    print(
+        "deferred-stream-work: relocated debug section streamed within budget ({growth} bytes, {small_bytes} vs {big_bytes}); 0 SKIP",
+    )
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
