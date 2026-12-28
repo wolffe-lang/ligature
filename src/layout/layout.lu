@@ -419,10 +419,8 @@ pub fn read_plan_gc(
     (mut l.atoms).reserve(atom_est)
     (mut l.relocs).reserve(entries)
     var rela_secs = List[int]()
-    var pending_sec = List[int]()
-    var pending_atom = List[int]()
-    var disk_sec = List[int]()
-    var disk_atom = List[int]()
+    var all_sec = List[int]()
+    var all_atom = List[int]()
     for oi in 0..s.objects.len {
         (mut l.object_atoms).push(l.atoms.len)
         (mut l.object_relocs).push(l.relocs.len)
@@ -515,8 +513,8 @@ pub fn read_plan_gc(
             if lazy_gc { (mut l.atom_rela_sec).push(-1) }
         }
         (mut l.locations).push(take here)
-        (mut pending_sec).reset()
-        (mut pending_atom).reset()
+        (mut all_sec).reset()
+        (mut all_atom).reset()
         for si in rela_secs {
             let sinfo = s.objects[oi].image.sections[si].info
             let atom = location(l, oi, sinfo)
@@ -544,114 +542,45 @@ pub fn read_plan_gc(
                 let prev_si = l.atom_rela_sec[atom]
                 if prev_si == -1 {
                     l.atom_rela_sec[atom] = si
-                    continue
-                }
-                if prev_si >= 0 {
+                } else if prev_si >= 0 {
                     l.atom_rela_sec[atom] = -2
-                    (mut pending_sec).push(prev_si)
-                    (mut pending_atom).push(atom)
                 }
             }
-            (mut pending_sec).push(si)
-            (mut pending_atom).push(atom)
+            (mut all_sec).push(si)
+            (mut all_atom).push(atom)
         }
-        if lazy_gc && pending_atom.len > 0 {
+        if lazy_gc && all_atom.len > 0 {
             let eo_lo = l.eager_atom.len
-            for pk in 0..pending_atom.len {
-                let pa = pending_atom[pk]
+            for pk in 0..all_atom.len {
+                let pa = all_atom[pk]
+                if l.atom_rela_sec[pa] >= 0 { continue }
                 var seen = false
                 for ek in eo_lo..l.eager_atom.len {
                     if l.eager_atom[ek] == pa { seen = true; break }
                 }
                 if !seen {
                     (mut l.eager_atom).push(pa)
-                    (mut l.eager_sec).push(pending_sec[pk])
+                    (mut l.eager_sec).push(all_sec[pk])
                 }
             }
         }
-        // Decode RELA tables from cached object bytes when within the cached prefix, and coalesce
-        // positional reads for any remaining RELA tables.
-        (mut disk_sec).reset()
-        (mut disk_atom).reset()
-        if raw_len > 0 || tail_len > 0 {
-            for k in 0..pending_sec.len {
-                let si = pending_sec[k]
-                let roff = s.objects[oi].image.sections[si].off
-                let rsize = s.objects[oi].image.sections[si].size
-                if roff + rsize <= raw_len {
-                    rela_records_slice(
-                        mut l.relocs,
-                        l.machine,
-                        l.atoms[pending_atom[k]].size,
-                        s,
-                        oi,
-                        pending_atom[k],
-                        s.objects[oi].image.sections[si].link,
-                        s.object_raw[oi],
-                        roff,
-                        rsize,
-                    )?
-                } else if tail_len > 0 && roff >= tail_off && roff + rsize <= tail_off + tail_len {
-                    rela_records_slice(
-                        mut l.relocs,
-                        l.machine,
-                        l.atoms[pending_atom[k]].size,
-                        s,
-                        oi,
-                        pending_atom[k],
-                        s.objects[oi].image.sections[si].link,
-                        s.object_tail[oi],
-                        roff - tail_off,
-                        rsize,
-                    )?
-                } else {
-                    (mut disk_sec).push(si)
-                    (mut disk_atom).push(pending_atom[k])
-                }
-            }
-        } else {
-            for k in 0..pending_sec.len {
-                (mut disk_sec).push(pending_sec[k])
-                (mut disk_atom).push(pending_atom[k])
-            }
-        }
-        var p: int = 0
-        while p < disk_sec.len {
-            let p_si = disk_sec[p]
-            let span_off = s.objects[oi].image.sections[p_si].off
-            var span_end = span_off + s.objects[oi].image.sections[p_si].size
-            var q = p + 1
-            while q < disk_sec.len {
-                let q_si = disk_sec[q]
-                let n_off = s.objects[oi].image.sections[q_si].off
-                let n_size = s.objects[oi].image.sections[q_si].size
-                if n_off < span_off || n_off > span_end + 8192 { break }
-                let cand_end = if n_off + n_size > span_end { n_off + n_size } else { span_end }
-                if cand_end - span_off > 114688 { break }
-                span_end = cand_end
-                q += 1
-            }
-            var failure = List[str]()
-            region table {
-                read_rela_span(
-                    mut l.relocs,
-                    l.machine,
-                    l.atoms,
-                    s,
-                    oi,
-                    disk_sec,
-                    disk_atom,
-                    p,
-                    q,
-                    span_off,
-                    span_end - span_off,
-                ) else |e| match e {
-                    Bad(why) => { (mut failure).push(copy why) },
-                }
-            }
-            if failure.len > 0 { return Bad(failure[0]) }
-            p = q
-        }
+        // Decode eager RELA tables and validate lazy-GC RELA tables in strict section order so
+        // discarded sections receive the same relocation refusals as eager decoding, while
+        // keeping Reloc allocation zero for lazy single-RELA sections until reachability.
+        process_object_relas(
+            mut l.relocs,
+            l.machine,
+            l.atoms,
+            l.atom_rela_sec,
+            lazy_gc,
+            s,
+            oi,
+            raw_len,
+            tail_len,
+            tail_off,
+            all_sec,
+            all_atom,
+        )?
     }
     (mut l.object_atoms).push(l.atoms.len)
     (mut l.object_relocs).push(l.relocs.len)
@@ -659,14 +588,183 @@ pub fn read_plan_gc(
     l
 }
 
-fn read_rela_span(
+fn validate_rela_chunked(
+    machine: int,
+    atom_size: int,
+    s: resolve.State,
+    oi: int,
+    roff: int,
+    rsize: int,
+    link: int,
+) -> () ! {Bad(str)} {
+    let total_entries = rsize / 24
+    var done: int = 0
+    var failure = List[str]()
+    while done < total_entries {
+        let chunk = if total_entries - done > 4778 then 4778 else total_entries - done
+        region table {
+            for _ in 0..1 {
+                let raw = binary.read(
+                    s.objects[oi].file,
+                    roff + done * 24,
+                    chunk * 24,
+                ) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+                validate_rela_slice(
+                    machine,
+                    atom_size,
+                    s,
+                    oi,
+                    link,
+                    raw,
+                    0,
+                    chunk * 24,
+                ) else |e| match e {
+                    Bad(why) => { (mut failure).push(copy why); break },
+                }
+            }
+        }
+        if failure.len > 0 { return Bad(failure[0]) }
+        done += chunk
+    }
+}
+
+fn process_object_relas(
     mut dst: List[Reloc],
     machine: int,
     atoms: List[Atom],
+    atom_rela_sec: List[int],
+    lazy_gc: bool,
     s: resolve.State,
     oi: int,
-    pending_sec: List[int],
-    pending_atom: List[int],
+    raw_len: int,
+    tail_len: int,
+    tail_off: int,
+    all_sec: List[int],
+    all_atom: List[int],
+) -> () ! {Bad(str)} {
+    var k: int = 0
+    while k < all_sec.len {
+        let si = all_sec[k]
+        let a = all_atom[k]
+        let roff = s.objects[oi].image.sections[si].off
+        let rsize = s.objects[oi].image.sections[si].size
+        let link = s.objects[oi].image.sections[si].link
+        let eager = !lazy_gc || atom_rela_sec[a] < 0
+        if roff + rsize <= raw_len {
+            if eager {
+                rela_records_slice(
+                    mut dst,
+                    machine,
+                    atoms[a].size,
+                    s,
+                    oi,
+                    a,
+                    link,
+                    s.object_raw[oi],
+                    roff,
+                    rsize,
+                )?
+            } else {
+                validate_rela_slice(
+                    machine,
+                    atoms[a].size,
+                    s,
+                    oi,
+                    link,
+                    s.object_raw[oi],
+                    roff,
+                    rsize,
+                )?
+            }
+            k += 1
+            continue
+        }
+        if tail_len > 0 && roff >= tail_off && roff + rsize <= tail_off + tail_len {
+            if eager {
+                rela_records_slice(
+                    mut dst,
+                    machine,
+                    atoms[a].size,
+                    s,
+                    oi,
+                    a,
+                    link,
+                    s.object_tail[oi],
+                    roff - tail_off,
+                    rsize,
+                )?
+            } else {
+                validate_rela_slice(
+                    machine,
+                    atoms[a].size,
+                    s,
+                    oi,
+                    link,
+                    s.object_tail[oi],
+                    roff - tail_off,
+                    rsize,
+                )?
+            }
+            k += 1
+            continue
+        }
+        if !eager && rsize > 114688 {
+            validate_rela_chunked(machine, atoms[a].size, s, oi, roff, rsize, link)?
+            k += 1
+            continue
+        }
+        let span_off = roff
+        var span_end = roff + rsize
+        var q = k + 1
+        while q < all_sec.len {
+            let q_si = all_sec[q]
+            let n_off = s.objects[oi].image.sections[q_si].off
+            let n_size = s.objects[oi].image.sections[q_si].size
+            if n_off + n_size <= raw_len { break }
+            if tail_len > 0 && n_off >= tail_off && n_off + n_size <= tail_off + tail_len { break }
+            if n_off < span_off || n_off > span_end + 8192 { break }
+            let cand_end = if n_off + n_size > span_end { n_off + n_size } else { span_end }
+            if cand_end - span_off > 114688 { break }
+            span_end = cand_end
+            q += 1
+        }
+        var failure = List[str]()
+        region table {
+            read_or_validate_rela_span(
+                mut dst,
+                machine,
+                atoms,
+                atom_rela_sec,
+                lazy_gc,
+                s,
+                oi,
+                all_sec,
+                all_atom,
+                k,
+                q,
+                span_off,
+                span_end - span_off,
+            ) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why) },
+            }
+        }
+        if failure.len > 0 { return Bad(failure[0]) }
+        k = q
+    }
+}
+
+fn read_or_validate_rela_span(
+    mut dst: List[Reloc],
+    machine: int,
+    atoms: List[Atom],
+    atom_rela_sec: List[int],
+    lazy_gc: bool,
+    s: resolve.State,
+    oi: int,
+    all_sec: List[int],
+    all_atom: List[int],
     lo: int,
     hi: int,
     span_off: int,
@@ -674,17 +772,86 @@ fn read_rela_span(
 ) -> () ! {Bad(str)} {
     let raw = binary.read(s.objects[oi].file, span_off, span_len)?
     for k in lo..hi {
-        let si = pending_sec[k]
+        let si = all_sec[k]
         let base = s.objects[oi].image.sections[si].off - span_off
         let size = s.objects[oi].image.sections[si].size
         let link = s.objects[oi].image.sections[si].link
-        let a = pending_atom[k]
+        let a = all_atom[k]
         let atom_size = atoms[a].size
-        if base == 0 {
-            rela_records_zero(mut dst, machine, atom_size, s, oi, a, link, raw, size)?
+        if !lazy_gc || atom_rela_sec[a] < 0 {
+            if base == 0 {
+                rela_records_zero(mut dst, machine, atom_size, s, oi, a, link, raw, size)?
+            } else {
+                rela_records_slice(mut dst, machine, atom_size, s, oi, a, link, raw, base, size)?
+            }
         } else {
-            rela_records_slice(mut dst, machine, atom_size, s, oi, a, link, raw, base, size)?
+            validate_rela_slice(machine, atom_size, s, oi, link, raw, base, size)?
         }
+    }
+}
+
+// Validate one RELA table's entries in raw[base..base + size] without allocating Reloc records,
+// refusing unsupported kinds, bad symbol indices, and out-of-range offsets in entry order.
+fn validate_rela_slice(
+    machine: int,
+    atom_size: int,
+    s: resolve.State,
+    oi: int,
+    link: int,
+    raw: List[byte],
+    base: int,
+    size: int,
+) -> () ! {Bad(str)} {
+    let count = size / 24
+    let sym_base = if link >= 0 && link < s.objects[oi].symbol_base.len {
+        s.objects[oi].symbol_base[link]
+    } else {
+        -1
+    }
+    let sym_limit = if sym_base >= 0 {
+        (s.objects[oi].image.sections[link].size / 24) as u64
+    } else {
+        0
+    }
+    let x86_mask: u64 = 4398062898710
+    let atom_size_u = atom_size as u64
+    var p = base
+    for _ in 0..count {
+        if p < 0 { return Bad("truncated range (gABI ch.4)") }
+        if p > raw.len - 24 { return Bad("truncated range (gABI ch.4)") }
+        let off_u = raw[p] as int as u64 |
+            raw[p + 1] as int as u64 << 8 |
+            raw[p + 2] as int as u64 << 16 |
+            raw[p + 3] as int as u64 << 24 |
+            raw[p + 4] as int as u64 << 32 |
+            raw[p + 5] as int as u64 << 40 |
+            raw[p + 6] as int as u64 << 48 |
+            raw[p + 7] as int as u64 << 56
+        let info = raw[p + 8] as int as u64 |
+            raw[p + 9] as int as u64 << 8 |
+            raw[p + 10] as int as u64 << 16 |
+            raw[p + 11] as int as u64 << 24 |
+            raw[p + 12] as int as u64 << 32 |
+            raw[p + 13] as int as u64 << 40 |
+            raw[p + 14] as int as u64 << 48 |
+            raw[p + 15] as int as u64 << 56
+        p += 24
+        let kind = (info & 4294967295) as int
+        if !(machine == 62 && kind >= 0 && kind <= 42 && x86_mask >> kind as u64 & 1 != 0) &&
+            !supported(machine, kind) {
+            if machine == 183 {
+                return Bad("unsupported AArch64 relocation {kind} (AAELF64 2025Q1 section 6)")
+            }
+            return Bad("unsupported R_X86_64 relocation {kind} (AMD64 psABI table 4.9)")
+        }
+        let sidx = info >> 32
+        if sym_base < 0 || sidx >= sym_limit {
+            return Bad("relocation symbol index outside table")
+        }
+        let width = if kind == 1 || kind == 17 || kind == 257 then 8 else 4
+        if off_u > atom_size_u { return Bad("offset exceeds input (gABI ch.4)") }
+        let offset = off_u as int
+        if width > atom_size - offset { return Bad("relocation extends past section") }
     }
 }
 
