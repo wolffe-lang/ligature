@@ -208,7 +208,7 @@ def main():
             'strace',
             '-f',
             '-e',
-            'trace=mmap',
+            'trace=openat,close,pread64,mmap,munmap',
             str(linker),
             '-nostdlib',
             '--gc-sections',
@@ -221,23 +221,48 @@ def main():
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         assert res.returncode == 0, (res.returncode, res.stderr[-2000:])
 
-        big_anon_mmaps = 0
-        sizes = []
+        ar_fd = None
+        max_ar_pread = 0
+        non_pow2_mmaps = []
         for ln in res.stderr.splitlines():
-            m = re.search(r'mmap\(NULL,\s*(\d+),\s*PROT_READ\|PROT_WRITE,\s*MAP_PRIVATE\|MAP_ANONYMOUS,\s*-1,\s*0\)', ln)
+            m = re.search(r'openat\([^,]+,\s*"([^"]+)".*?\)\s*=\s*(\d+)', ln)
+            if m:
+                fd = int(m.group(2))
+                if m.group(1).endswith('bigidx.a'):
+                    ar_fd = fd
+                elif fd == ar_fd:
+                    ar_fd = None
+                continue
+            m = re.search(r'close\((\d+)\)\s*=\s*0', ln)
+            if m and int(m.group(1)) == ar_fd:
+                ar_fd = None
+                continue
+            if ar_fd is not None:
+                m = re.search(r'pread64\((\d+),.*?\)\s*=\s*(\d+)', ln)
+                if m and int(m.group(1)) == ar_fd:
+                    n = int(m.group(2))
+                    if n > max_ar_pread:
+                        max_ar_pread = n
+            m = re.search(
+                r'mmap\(NULL,\s*(\d+),\s*PROT_READ\|PROT_WRITE,\s*MAP_PRIVATE\|MAP_ANONYMOUS,\s*-1,\s*0\)',
+                ln,
+            )
             if m:
                 sz = int(m.group(1))
-                if 262144 <= sz <= 1048576:
-                    big_anon_mmaps += 1
-                    sizes.append(sz)
+                # wolf_rt pooled arena chunks are exact powers of two plus one 4 KiB guard page;
+                # non-power-of-two mmaps in [256 KiB, 1 MiB] come from oversized > 112 KiB buffers.
+                payload = sz - 4096
+                is_pow2_chunk = payload > 0 and (payload & (payload - 1)) == 0
+                if 262144 <= sz <= 1048576 and not is_pow2_chunk:
+                    non_pow2_mmaps.append(sz)
 
         ver = subprocess.run([str(linker), 'verify', str(out)], capture_output=True, text=True, timeout=60)
         assert ver.returncode == 0, ver.stderr
 
-        print(f'index-mmap-work: big_anon_mmaps={big_anon_mmaps} sizes={sizes}')
-        assert big_anon_mmaps == 0, (
-            f'large anonymous mmaps during archive index streaming ({big_anon_mmaps}: {sizes}); '
-            'expected library_load to stream symbol strings in <= 112 KiB chunks'
+        print(f'index-mmap-work: max_ar_pread={max_ar_pread} non_pow2_mmaps={non_pow2_mmaps}')
+        assert max_ar_pread <= 114688 and len(non_pow2_mmaps) == 0, (
+            f'archive index streamed with max_ar_pread={max_ar_pread} and '
+            f'non_pow2_mmaps={non_pow2_mmaps}; expected <= 114688-byte chunks and zero oversized mmaps'
         )
     finally:
         shutil.rmtree(work, ignore_errors=True)
