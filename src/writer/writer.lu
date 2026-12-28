@@ -14,6 +14,94 @@ fn append(mut dst: List[byte], bytes: List[byte]) {
     for b in bytes { (mut dst).push(b) }
 }
 
+fn zero_list(n: int) -> List[byte] {
+    if n <= 0 { return List[byte]() }
+    copy region z { "\0".repeat(n).bytes() }
+}
+
+fn write_cstring_at(mut strings: List[byte], pos: int, name: str) -> int {
+    var at = pos as wrapping[int]
+    var hi: int = 0
+    for b in name.bytes() {
+        let v = b as int
+        if v < 128 {
+            strings[at as int] = b
+            at = at + 1
+        } else if v >= 224 {
+            at = pos as wrapping[int]
+            for c in name.chars() {
+                strings[at as int] = c as int as byte
+                at = at + 1
+            }
+            break
+        } else if hi == 0 {
+            hi = v & 3
+        } else {
+            strings[at as int] = (hi << 6 | v & 63) as byte
+            at = at + 1
+            hi = 0
+        }
+    }
+    strings[at as int] = 0 as byte
+    (at + 1) as int
+}
+
+fn write_sym_at(
+    mut table: List[byte],
+    base: int,
+    mut strings: List[byte],
+    str_pos: int,
+    name: str,
+    binding: int,
+    kind: int,
+    other: int,
+    section: int,
+    value: u64,
+    size: u64,
+) -> int ! {Bad(str)} {
+    let ni = str_pos as u64
+    let next_str = write_cstring_at(mut strings, str_pos, name)
+    let info = binding << 4 | kind
+    if ni > 4294967295 ||
+        info < 0 ||
+        info > 255 ||
+        other < 0 ||
+        other > 255 ||
+        section < 0 ||
+        section > 65535 {
+        return Bad("integer does not fit field")
+    }
+    let o = base as wrapping[int]
+    let _ = table[(o + 23) as int]
+    table[o as int] = (ni & 255) as int as byte
+    table[(o + 1) as int] = (ni >> 8 & 255) as int as byte
+    table[(o + 2) as int] = (ni >> 16 & 255) as int as byte
+    table[(o + 3) as int] = (ni >> 24 & 255) as int as byte
+    table[(o + 4) as int] = info as byte
+    table[(o + 5) as int] = other as byte
+    table[(o + 6) as int] = (section & 255) as byte
+    table[(o + 7) as int] = (section >> 8 & 255) as byte
+    table[(o + 8) as int] = (value & 255) as int as byte
+    table[(o + 9) as int] = (value >> 8 & 255) as int as byte
+    table[(o + 10) as int] = (value >> 16 & 255) as int as byte
+    table[(o + 11) as int] = (value >> 24 & 255) as int as byte
+    let vhi = value >> 32
+    table[(o + 12) as int] = (vhi & 255) as int as byte
+    table[(o + 13) as int] = (vhi >> 8 & 255) as int as byte
+    table[(o + 14) as int] = (vhi >> 16 & 255) as int as byte
+    table[(o + 15) as int] = (vhi >> 24 & 255) as int as byte
+    table[(o + 16) as int] = (size & 255) as int as byte
+    table[(o + 17) as int] = (size >> 8 & 255) as int as byte
+    table[(o + 18) as int] = (size >> 16 & 255) as int as byte
+    table[(o + 19) as int] = (size >> 24 & 255) as int as byte
+    let shi = size >> 32
+    table[(o + 20) as int] = (shi & 255) as int as byte
+    table[(o + 21) as int] = (shi >> 8 & 255) as int as byte
+    table[(o + 22) as int] = (shi >> 16 & 255) as int as byte
+    table[(o + 23) as int] = (shi >> 24 & 255) as int as byte
+    next_str
+}
+
 fn cstring(mut strings: List[byte], name: str) -> int {
     let offset = strings.len
     // Resolver keys are byte-preserving Latin-1; decode UTF-8 in one zero-allocation pass.
@@ -42,55 +130,6 @@ fn field(mut out: List[byte], value: u64, width: int) -> () ! {Bad(str)} {
     var n = value
     for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
     if n != 0 { return Bad("integer does not fit field") }
-}
-
-fn symbol(
-    mut table: List[byte],
-    mut strings: List[byte],
-    name: str,
-    binding: int,
-    kind: int,
-    other: int,
-    section: int,
-    value: u64,
-    size: u64,
-) -> () ! {Bad(str)} {
-    let ni = cstring(mut strings, name) as u64
-    let info = binding << 4 | kind
-    if ni > 4294967295 ||
-        info < 0 ||
-        info > 255 ||
-        other < 0 ||
-        other > 255 ||
-        section < 0 ||
-        section > 65535 {
-        return Bad("integer does not fit field")
-    }
-    // An Elf64_Sym, the fields in order (binary.encode's checks, without its lists).
-    (mut table).push((ni & 255) as int as byte)
-    (mut table).push((ni >> 8 & 255) as int as byte)
-    (mut table).push((ni >> 16 & 255) as int as byte)
-    (mut table).push((ni >> 24 & 255) as int as byte)
-    (mut table).push(info as byte)
-    (mut table).push(other as byte)
-    (mut table).push((section & 255) as byte)
-    (mut table).push((section >> 8 & 255) as byte)
-    (mut table).push((value & 255) as int as byte)
-    (mut table).push((value >> 8 & 255) as int as byte)
-    (mut table).push((value >> 16 & 255) as int as byte)
-    (mut table).push((value >> 24 & 255) as int as byte)
-    (mut table).push((value >> 32 & 255) as int as byte)
-    (mut table).push((value >> 40 & 255) as int as byte)
-    (mut table).push((value >> 48 & 255) as int as byte)
-    (mut table).push((value >> 56 & 255) as int as byte)
-    (mut table).push((size & 255) as int as byte)
-    (mut table).push((size >> 8 & 255) as int as byte)
-    (mut table).push((size >> 16 & 255) as int as byte)
-    (mut table).push((size >> 24 & 255) as int as byte)
-    (mut table).push((size >> 32 & 255) as int as byte)
-    (mut table).push((size >> 40 & 255) as int as byte)
-    (mut table).push((size >> 48 & 255) as int as byte)
-    (mut table).push((size >> 56 & 255) as int as byte)
 }
 
 fn section_of(l: layout.Layout, s: resolve.State, id: int, bss_out: int) -> int {
@@ -128,13 +167,13 @@ fn build_symbols(
     }
     var indices = List[int]()
     var needed = List[bool]()
-    (mut indices).reserve(nsyms)
-    (mut needed).reserve(nsyms)
-    for _ in 0..nsyms {
-        (mut indices).push(-1)
-        (mut needed).push(false)
-    }
     if witnesses {
+        (mut indices).reserve(nsyms)
+        (mut needed).reserve(nsyms)
+        for _ in 0..nsyms {
+            (mut indices).push(-1)
+            (mut needed).push(false)
+        }
         for r in l.relocs {
             if l.atoms[r.atom].live { needed[layout.target(s, r.symbol)?] = true }
         }
@@ -188,18 +227,16 @@ fn build_symbols(
     }
     for name in s.alias_names { str_est += name.len + 1 }
     let extra_kernel = if l.kernel then layout.kernel_symbols().len else 0
+    if l.kernel { for name in layout.kernel_symbols() { str_est += name.len + 1 } }
     let total_syms = 1 +
         local_ids.len +
         witness_ids.len +
         global_ids.len +
         s.alias_names.len +
         extra_kernel
-    var table = List[byte]()
-    (mut table).reserve(total_syms * 24)
-    for _ in 0..24 { (mut table).push(0 as byte) }
-    var strings = List[byte]()
-    (mut strings).reserve(str_est)
-    (mut strings).push(0 as byte)
+    var table = zero_list(total_syms * 24)
+    var strings = zero_list(str_est)
+    var str_pos: int = 1
     var count: int = 1
     for k in 0..local_ids.len {
         let id = local_ids[k]
@@ -208,9 +245,11 @@ fn build_symbols(
         } else {
             layout.address(l, s, id, false)?
         }
-        symbol(
+        str_pos = write_sym_at(
             mut table,
+            count * 24,
             mut strings,
+            str_pos,
             s.symbols[id].name,
             0,
             s.symbols[id].kind,
@@ -219,7 +258,7 @@ fn build_symbols(
             value,
             s.symbols[id].size,
         )?
-        indices[id] = count
+        if witnesses { indices[id] = count }
         count += 1
     }
     // Preserve undefined, synthetic and discarded targets too. They are local
@@ -230,9 +269,11 @@ fn build_symbols(
         } else {
             layout.address(l, s, id, true)?
         }
-        symbol(
+        str_pos = write_sym_at(
             mut table,
+            count * 24,
             mut strings,
+            str_pos,
             s.symbols[id].name,
             0,
             s.symbols[id].kind,
@@ -252,9 +293,11 @@ fn build_symbols(
         } else {
             layout.address(l, s, id, false)?
         }
-        symbol(
+        str_pos = write_sym_at(
             mut table,
+            count * 24,
             mut strings,
+            str_pos,
             s.symbols[id].name,
             s.symbols[id].binding,
             s.symbols[id].kind,
@@ -263,7 +306,7 @@ fn build_symbols(
             value,
             s.symbols[id].size,
         )?
-        indices[id] = count
+        if witnesses { indices[id] = count }
         count += 1
     }
     for name in s.alias_names {
@@ -271,9 +314,11 @@ fn build_symbols(
         let id = resolve.global(s, target_name)
         if id < 0 { return Bad("undefined alias target {target_name}") }
         let v = layout.address(l, s, id, false)?
-        symbol(
+        str_pos = write_sym_at(
             mut table,
+            count * 24,
             mut strings,
+            str_pos,
             name,
             1,
             s.symbols[id].kind,
@@ -286,13 +331,27 @@ fn build_symbols(
     }
     if l.kernel {
         for name in layout.kernel_symbols() {
-            symbol(mut table, mut strings, name, 1, 0, 0, 65521, l.synthetics[name] else 0, 0)?
+            str_pos = write_sym_at(
+                mut table,
+                count * 24,
+                mut strings,
+                str_pos,
+                name,
+                1,
+                0,
+                0,
+                65521,
+                l.synthetics[name] else 0,
+                0,
+            )?
+            count += 1
         }
     }
+    let final_strings = if str_pos == strings.len then strings else strings[0..str_pos]
     BuiltSymbols {
         indices: indices,
         table: table,
-        strings: strings,
+        strings: final_strings,
         first_global: first_global,
     }
 }
@@ -433,14 +492,8 @@ struct Sink {
 }
 
 fn sink(hashing: bool, fd: int) -> Sink {
-    var zeros = List[byte]()
-    (mut zeros).reserve(16384)
-    for _ in 0..16384 { (mut zeros).push(0 as byte) }
-    var staged = List[byte]()
-    if fd >= 0 {
-        (mut staged).reserve(114688)
-        for _ in 0..114688 { (mut staged).push(0 as byte) }
-    }
+    let zeros = zero_list(16384)
+    let staged = if fd >= 0 then zero_list(114688) else List[byte]()
     Sink {
         hashing: hashing,
         fd: fd,
@@ -649,9 +702,7 @@ fn run_deferred_worker(
 ) {
     var err_out = List[str]()
     region worker_r {
-        var staged = List[byte]()
-        (mut staged).reserve(114688)
-        for _ in 0..114688 { (mut staged).push(0 as byte) }
+        var staged = zero_list(114688)
         var staged_len: int = 0
         var staged_off: int = -1
         var fd_off: int = -1

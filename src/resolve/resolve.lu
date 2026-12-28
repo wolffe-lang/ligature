@@ -1154,6 +1154,7 @@ fn parse_object_entry(
     from_ar: bool,
     ar_header: int,
     ar_nmem: int,
+    ar_span: int,
     ar_names_raw: List[byte],
     ar_parent: int,
     ar_sym: str,
@@ -1209,7 +1210,13 @@ fn parse_object_entry(
                     break
                 }
                 let large_lib = ar_nmem > 0 && f.size / ar_nmem >= 32768
-                let probe_cap = if large_lib then 124 else 8192
+                let probe_cap = if ar_span >= 60 && ar_span <= 65596 {
+                    ar_span
+                } else if large_lib {
+                    124
+                } else {
+                    8192
+                }
                 let probe_len = if avail < probe_cap then avail else probe_cap
                 let probe = binary.read(f, ar_header, probe_len) else |e| match e {
                     Bad(why) => { (mut failure).push(copy why); break },
@@ -1572,7 +1579,7 @@ fn parse_object_entry(
             }
             (mut grp_starts).push(grp_members.len)
             if s.cache_small_raw {
-                if !s.strip_debug && whole.len <= 24576 {
+                if !s.strip_debug && whole.len <= 49152 {
                     (mut s.object_raw).push(copy whole)
                     cached_raw = true
                 } else {
@@ -1632,13 +1639,7 @@ fn parse_object_entry(
                             if end > tail_hi { tail_hi = end }
                         }
                     }
-                    let cap = if !from_ar {
-                        65536
-                    } else if s.strip_debug {
-                        8192
-                    } else {
-                        12288
-                    }
+                    let cap = if !from_ar then 98304 else 16384
                     if keep_end > 0 && keep_end <= cap && keep_end <= whole.len {
                         (mut s.object_raw).push(copy whole[0..keep_end])
                         cached_raw = true
@@ -2377,6 +2378,7 @@ fn run_inner_in(mut s: State, p: front.Plan, out_reg: region) -> () ! {Bad(str)}
                         false,
                         0,
                         0,
+                        0,
                         List[byte](),
                         -1,
                         "",
@@ -2403,6 +2405,12 @@ fn run_inner_in(mut s: State, p: front.Plan, out_reg: region) -> () ! {Bad(str)}
                     let p_hdr = sc.libraries[p_lib].member_offs[p_mem]
                     let p_file = copy sc.libraries[p_lib].file
                     let p_nmem = sc.libraries[p_lib].member_offs.len
+                    let p_next = if p_mem + 1 < p_nmem {
+                        sc.libraries[p_lib].member_offs[p_mem + 1]
+                    } else {
+                        p_file.size
+                    }
+                    let p_span = p_next - p_hdr
                     let p_path = in out_reg { "{sc.libraries[p_lib].path}" }
                     let first = in out_reg {
                         parse_object_entry(
@@ -2412,6 +2420,7 @@ fn run_inner_in(mut s: State, p: front.Plan, out_reg: region) -> () ! {Bad(str)}
                             true,
                             p_hdr,
                             p_nmem,
+                            p_span,
                             sc.libraries[p_lib].index.names_raw,
                             sc.last_parent,
                             pending_sym,
@@ -2541,6 +2550,7 @@ fn run_inner(mut s: State, p: front.Plan) -> () ! {Bad(str)} {
                 false,
                 0,
                 0,
+                0,
                 List[byte](),
                 -1,
                 "",
@@ -2563,6 +2573,12 @@ fn run_inner(mut s: State, p: front.Plan) -> () ! {Bad(str)} {
                 let p_hdr = sc.libraries[p_lib].member_offs[p_mem]
                 let p_file = copy sc.libraries[p_lib].file
                 let p_nmem = sc.libraries[p_lib].member_offs.len
+                let p_next = if p_mem + 1 < p_nmem {
+                    sc.libraries[p_lib].member_offs[p_mem + 1]
+                } else {
+                    p_file.size
+                }
+                let p_span = p_next - p_hdr
                 let p_path = "{sc.libraries[p_lib].path}"
                 let first = parse_object_entry(
                     mut s,
@@ -2571,6 +2587,7 @@ fn run_inner(mut s: State, p: front.Plan) -> () ! {Bad(str)} {
                     true,
                     p_hdr,
                     p_nmem,
+                    p_span,
                     sc.libraries[p_lib].index.names_raw,
                     sc.last_parent,
                     pending_sym,

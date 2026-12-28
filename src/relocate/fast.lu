@@ -550,13 +550,13 @@ fn deferred_site_names(obj_label: str, atom_name: str, offset: int, kind: int) -
 }
 
 // Register-friendly zero-based hot loop for R_X86_64_32 (10) and R_X86_64_64 (1) deferred
-// relocations. Constant start `p = 0`, pre-clamped symbol/offset bounds, and kind == 10 first
-// let LLVM fuse 24 read bytes into 3 wide loads and inline stores with minimal bounds checks.
+// relocations. Relies on SymCache encoding `flags == 2` as `u64::MAX` in `addrs`, dropping
+// the `flags` array so pointers stay in registers and `(fv | add_u) >= 2^63` guards sentinel,
+// high-bit, and negative-addend fallbacks in one branch.
 fn apply_deferred_hot(
     mut data: List[byte],
     atom_size: int,
     addrs: List[u64],
-    flags: List[byte],
     sym_base: int,
     sym_limit: u64,
     raw: List[byte],
@@ -567,16 +567,12 @@ fn apply_deferred_hot(
         count < 0 ||
         count * 24 > raw.len ||
         sym_base < 0 ||
-        sym_base > flags.len ||
         sym_base > addrs.len {
         return 0
     }
     let lim = (atom_size - 8) as u64
-    let fl_rem = (flags.len - sym_base) as u64
     let ad_rem = (addrs.len - sym_base) as u64
-    var max_sidx = sym_limit
-    if fl_rem < max_sidx { max_sidx = fl_rem }
-    if ad_rem < max_sidx { max_sidx = ad_rem }
+    let max_sidx = if ad_rem < sym_limit then ad_rem else sym_limit
     let end_p = count * 24
     var p: int = 0
     while p < end_p {
@@ -609,14 +605,15 @@ fn apply_deferred_hot(
         let sidx = info >> 32
         if sidx >= max_sidx { return p / 24 }
         let sym = (sym_base as wrapping[int] + sidx as int as wrapping[int]) as int
-        if flags[sym] > 1 as byte { return p / 24 }
         let fv = addrs[sym]
         let uval = (fv as wrapping[u64] + add_u as wrapping[u64]) as u64
-        let neg = add_u >= 9223372036854775808
-        if neg != (uval < fv) { return p / 24 }
+        if uval < fv || uval >= 9223372036854775808 { return p / 24 }
         let kind = (info & 4294967295) as int
-        if kind != 10 && kind != 1 { return p / 24 }
-        if kind == 10 && uval > 4294967295 { return p / 24 }
+        if kind == 10 {
+            if uval > 4294967295 { return p / 24 }
+        } else if kind != 1 {
+            return p / 24
+        }
         let o = off_u as int as wrapping[int]
         let _ = data[(o + 7) as int]
         data[o as int] = (uval & 255) as int as byte
@@ -829,16 +826,7 @@ fn apply_deferred_buf(
         let rem = count - start
         if hot_ok && (cur_off == 0 || rem >= 32) {
             let stop = if cur_off == 0 {
-                apply_deferred_hot(
-                    mut data,
-                    atom_size,
-                    cache.addrs,
-                    cache.flags,
-                    sym_base,
-                    sym_limit,
-                    raw,
-                    rem,
-                )
+                apply_deferred_hot(mut data, atom_size, cache.addrs, sym_base, sym_limit, raw, rem)
             } else {
                 region hot_tail {
                     let sub = raw[cur_off..cur_off + rem * 24]
@@ -846,7 +834,6 @@ fn apply_deferred_buf(
                         mut data,
                         atom_size,
                         cache.addrs,
-                        cache.flags,
                         sym_base,
                         sym_limit,
                         sub,
@@ -1062,7 +1049,6 @@ fn apply_deferred_k(
                     mut l.atoms[atom].data,
                     atom_size,
                     cache.addrs,
-                    cache.flags,
                     sym_base,
                     sym_limit,
                     raw,
@@ -1075,7 +1061,6 @@ fn apply_deferred_k(
                         mut l.atoms[atom].data,
                         atom_size,
                         cache.addrs,
-                        cache.flags,
                         sym_base,
                         sym_limit,
                         sub,

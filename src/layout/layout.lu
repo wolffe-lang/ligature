@@ -2327,12 +2327,12 @@ pub fn sym_cache(l: Layout, s: resolve.State) -> SymCache {
         }
         if sec == 65522 {
             let off = l.common[w] else {
-                (mut addrs).push(0)
+                (mut addrs).push(18446744073709551615)
                 (mut flags).push(2 as byte)
                 continue
             }
             if !has_bss || off < 0 || bss_addr > 18446744073709551615 - off as u64 {
-                (mut addrs).push(0)
+                (mut addrs).push(18446744073709551615)
                 (mut flags).push(2 as byte)
                 continue
             }
@@ -2353,14 +2353,14 @@ pub fn sym_cache(l: Layout, s: resolve.State) -> SymCache {
             sval > 9223372036854775807 ||
             base > 18446744073709551615 - aoff as u64 ||
             base + aoff as u64 > 18446744073709551615 - sval {
-            (mut addrs).push(0)
+            (mut addrs).push(18446744073709551615)
             (mut flags).push(2 as byte)
             continue
         }
         let v = base + aoff as u64 + sval
         if s.symbols[w].kind == 6 {
             if l.atoms[atom].flags & 1024 == 0 || v < l.tls_address {
-                (mut addrs).push(0)
+                (mut addrs).push(18446744073709551615)
                 (mut flags).push(2 as byte)
                 continue
             }
