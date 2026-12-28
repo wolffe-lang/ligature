@@ -100,7 +100,10 @@ pub fn ranges(
 pub fn members_by_offset(l: layout.Layout) -> List[List[int]] {
     var members = List[List[int]]()
     (mut members).reserve(l.outputs.len)
-    for _ in 0..l.outputs.len { (mut members).push(List[int]()) }
+    for _ in 0..l.outputs.len {
+        let row = List[int]()
+        (mut members).push(take row)
+    }
     for ai in 1..l.atoms.len {
         if l.atoms[ai].live && l.atoms[ai].output > 0 && l.atoms[ai].output < l.outputs.len {
             (mut members[l.atoms[ai].output]).push(ai)

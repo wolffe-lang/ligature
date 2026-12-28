@@ -302,11 +302,11 @@ fn symbols(
     syms.entsize = 24
     syms.link = symidx + 1
     syms.info = built.first_global
-    (mut l.outputs).push(syms)
+    (mut l.outputs).push(take syms)
     var strs = layout.output(".strtab", 3, 0, 1)
     strs.data = built.strings
     strs.size = strs.data.len
-    (mut l.outputs).push(strs)
+    (mut l.outputs).push(take strs)
     built.indices
 }
 
@@ -345,11 +345,11 @@ fn retained(
             // Reserved once it is in place: a reservation made before the push does not travel.
             if embed {
                 tables[target] = l.outputs.len
-                (mut l.outputs).push(out)
+                (mut l.outputs).push(take out)
                 (mut l.outputs[tables[target]].data).reserve(entries[target] * 24)
             } else {
                 tables[target] = side.len
-                (mut side).push(out)
+                (mut side).push(take out)
                 (mut side[tables[target]].data).reserve(entries[target] * 24)
             }
         }
@@ -1250,7 +1250,8 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
             if fd2 >= 0 {
                 (mut worker_owned).reserve(l.atoms.len)
                 for _ in 0..l.atoms.len { (mut worker_owned).push(false) }
-                let target_w = total_def_work * 82 / 100
+                let w_pct = if l.data_file_end > 1048576 then 88 else 82
+                let target_w = total_def_work * w_pct / 100
                 var cur_w: int = 0
                 // Order output sections by file offset so the worker's writes advance monotonically.
                 var sec_done = List[bool]()
@@ -1388,16 +1389,18 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
         note_index = l.outputs.len
         var note = layout.output(".note.wolf.link", 7, 0, 4)
         note.size = 116
-        (mut l.outputs).push(note)
+        (mut l.outputs).push(take note)
         if embed {
             manifest_index = l.outputs.len
-            (mut l.outputs).push(layout.output(".wolf.link.manifest", 1, 0, 1))
+            let man = layout.output(".wolf.link.manifest", 1, 0, 1)
+            (mut l.outputs).push(take man)
         }
         inputs = provenance.inputs(s)?
     }
     if table.failed { return Bad("provenance patch outside input") }
     let shstr = l.outputs.len
-    (mut l.outputs).push(layout.output(".shstrtab", 3, 0, 1))
+    let shstr_o = layout.output(".shstrtab", 3, 0, 1)
+    (mut l.outputs).push(take shstr_o)
     var names: List[byte] = [0 as byte]
     var name_offsets = List[int]()
     for o in l.outputs { (mut name_offsets).push(cstring(mut names, o.name)) }

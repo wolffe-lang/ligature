@@ -326,7 +326,7 @@ pub fn read_plan_gc(
         has_reloc: List[bool](),
         atom_rela_sec: List[int](),
     }
-    (mut l.atoms).push(Atom {
+    let atom0 = Atom {
         object: 0,
         index: 0,
         name: "",
@@ -339,11 +339,13 @@ pub fn read_plan_gc(
         live: false,
         output: 0,
         offset: 0,
-    })
+    }
+    (mut l.atoms).push(take atom0)
     (mut l.deferred_sec_of).push(-1)
     (mut l.has_reloc).push(false)
     if lazy_gc { (mut l.atom_rela_sec).push(-1) }
-    (mut l.outputs).push(output("", 0, 0, 0))
+    let out0 = output("", 0, 0, 0)
+    (mut l.outputs).push(take out0)
     var atom_est: int = 1
     var entries: int = 0
     for o in s.objects {
@@ -403,7 +405,6 @@ pub fn read_plan_gc(
         var here = List[int]()
         (mut here).reserve(nsec)
         for _ in 0..nsec { (mut here).push(0) }
-        (mut l.locations).push(here)
         let raw_len = if s.object_raw.len == s.objects.len then s.object_raw[oi].len else 0
         let tail_len = if s.object_tail.len == s.objects.len then s.object_tail[oi].len else 0
         let tail_off = if tail_len > 0 then s.object_tail_off[oi] else 0
@@ -467,8 +468,8 @@ pub fn read_plan_gc(
                     off += length + 4
                 }
             }
-            l.locations[oi][si] = l.atoms.len
-            (mut l.atoms).push(Atom {
+            here[si] = l.atoms.len
+            let atom_val = Atom {
                 object: oi,
                 index: si,
                 name: name,
@@ -481,11 +482,13 @@ pub fn read_plan_gc(
                 live: false,
                 output: 0,
                 offset: 0,
-            })
+            }
+            (mut l.atoms).push(take atom_val)
             (mut l.deferred_sec_of).push(-1)
             (mut l.has_reloc).push(false)
             if lazy_gc { (mut l.atom_rela_sec).push(-1) }
         }
+        (mut l.locations).push(take here)
         (mut pending_sec).reset()
         (mut pending_atom).reset()
         for si in rela_secs {
@@ -1421,7 +1424,8 @@ fn reach(mut l: Layout, s: resolve.State, p: front.Plan) -> () ! {Bad(str)} {
                         (mut win_off).push(span_off)
                         (mut win_end).push(span_end)
                         (mut win_loaded).push(false)
-                        (mut win_raw).push(List[byte]())
+                        let empty_w = List[byte]()
+                        (mut win_raw).push(take empty_w)
                         sp = sq
                     }
                     win_hi[oi] = win_off.len
@@ -1963,7 +1967,8 @@ pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
         var idx = find_output(l, disc_by_name, disc_next, name, h, flags, kind)
         if idx < 0 {
             idx = l.outputs.len
-            (mut l.outputs).push(output(name, kind, flags, l.atoms[i].align))
+            let out_s = output(name, kind, flags, l.atoms[i].align)
+            (mut l.outputs).push(take out_s)
             let prev = nameidx.lookup_hashed(disc_by_name, name, h)
             (mut disc_next).push(prev)
             nameidx.set_hashed(mut disc_by_name, name, h, idx)
@@ -1990,13 +1995,15 @@ pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
         for j in 1..l.outputs.len { if at == 0 && l.outputs[j].name == ".comment" { at = j } }
         if at == 0 {
             at = l.outputs.len
-            (mut l.outputs).push(output(".comment", 1, 48, 1))
+            let out_c = output(".comment", 1, 48, 1)
+            (mut l.outputs).push(take out_c)
         }
         l.outputs[at].data = copy l.comment
         l.outputs[at].size = l.comment.len
         if l.outputs[at].flags & 48 == 48 { l.outputs[at].entsize = 1 }
     }
-    (mut l.outputs).push(output(".got", 1, 3, 8))
+    let out_got = output(".got", 1, 3, 8)
+    (mut l.outputs).push(take out_got)
     var common_needed = false
     for i in 0..s.symbols.len {
         if s.symbols[i].section == 65522 && resolve.global_or(s, s.symbols[i].name, 0) == i {
@@ -2006,7 +2013,10 @@ pub fn place(mut l: Layout, s: resolve.State) -> () ! {Bad(str)} {
     if common_needed {
         var found = false
         for o in l.outputs { if o.name == ".bss" && o.kind == 8 && o.flags == 3 { found = true } }
-        if !found { (mut l.outputs).push(output(".bss", 8, 3, 1)) }
+        if !found {
+            let out_bss = output(".bss", 8, 3, 1)
+            (mut l.outputs).push(take out_bss)
+        }
     }
     // Sort output indices by rank without copying Output structs during swaps.
     let nout = l.outputs.len
