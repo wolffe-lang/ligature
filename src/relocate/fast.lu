@@ -1601,9 +1601,14 @@ pub fn apply_deferred(mut l: layout.Layout, s: resolve.State, cache: layout.SymC
 } {
     let n = l.deferred_obj.len
     if n == 0 { return }
+    let has_sec_of = l.deferred_sec_of.len == l.atoms.len
     let tls_end = layout.align(l.tls_size, l.tls_align)
     var p: int = 0
     while p < n {
+        if has_sec_of && l.deferred_sec_of[l.deferred_atom[p]] >= 0 {
+            p += 1
+            continue
+        }
         let oi = l.deferred_obj[p]
         let s0 = copy s.objects[oi].image.sections[l.deferred_sec[p]]
         if s0.size > 98304 {
@@ -1646,6 +1651,7 @@ pub fn apply_deferred(mut l: layout.Layout, s: resolve.State, cache: layout.SymC
         var span_end = span_off + s0.size
         var q = p + 1
         while q < n && l.deferred_obj[q] == oi {
+            if has_sec_of && l.deferred_sec_of[l.deferred_atom[q]] >= 0 { break }
             let sq = copy s.objects[oi].image.sections[l.deferred_sec[q]]
             if sq.off < span_off || sq.off > span_end + 8192 { break }
             let cand_end = if sq.off + sq.size > span_end { sq.off + sq.size } else { span_end }
