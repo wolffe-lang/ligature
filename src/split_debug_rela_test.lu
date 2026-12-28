@@ -1,0 +1,382 @@
+//! member: false
+
+use binary
+use elf
+use front
+use resolve
+use writer
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+fn push_sym(
+    mut out: List[byte],
+    name: int,
+    info: int,
+    other: int,
+    shndx: int,
+    value: u64,
+    size: u64,
+) {
+    push_le(mut out, name as u64, 4)
+    (mut out).push(info as byte)
+    (mut out).push(other as byte)
+    push_le(mut out, shndx as u64, 2)
+    push_le(mut out, value, 8)
+    push_le(mut out, size, 8)
+}
+
+fn push_rela(mut out: List[byte], off: u64, sym: u64, kind: u64, addend: u64) {
+    push_le(mut out, off, 8)
+    push_le(mut out, sym << 32 | kind, 8)
+    push_le(mut out, addend, 8)
+}
+
+// Build an ET_REL object with:
+//   1: .text (_start, referencing d_sym so .data stays live under --gc-sections)
+//   2: .rela.text
+//   3: .data (d_sym)
+//   4: .debug_info (32 bytes, targeted by TWO .rela.debug_info tables: sec 5 and sec 8)
+//   5: .rela.debug_info (first half: offsets 0 and 8)
+//   6: .debug_dead (8 bytes, targeted by ONE .rela.debug_dead table: sec 7)
+//   7: .rela.debug_dead (sits between sec 5 and sec 8, matching dbg-split.o)
+//   8: .rela.debug_info (second half: offsets 16 and 24, or overwriting offset 0 when overlap=true)
+//   9..9+2*extra_dbg-1: optional extra single-RELA .debug_line + .rela.debug_line pairs
+//   shstrtab, symtab, strtab
+fn write_split_debug_obj(path: str, overlap: bool, extra_dbg: int, extra_sz: int) -> () ! {
+    Bad(str),
+} {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let nm_text = shstr.len
+    push_bytes(mut shstr, ".text")
+    (mut shstr).push(0 as byte)
+    let nm_rtext = shstr.len
+    push_bytes(mut shstr, ".rela.text")
+    (mut shstr).push(0 as byte)
+    let nm_data = shstr.len
+    push_bytes(mut shstr, ".data")
+    (mut shstr).push(0 as byte)
+    let nm_dinfo = shstr.len
+    push_bytes(mut shstr, ".debug_info")
+    (mut shstr).push(0 as byte)
+    let nm_rdinfo = shstr.len
+    push_bytes(mut shstr, ".rela.debug_info")
+    (mut shstr).push(0 as byte)
+    let nm_ddead = shstr.len
+    push_bytes(mut shstr, ".debug_dead")
+    (mut shstr).push(0 as byte)
+    let nm_rddead = shstr.len
+    push_bytes(mut shstr, ".rela.debug_dead")
+    (mut shstr).push(0 as byte)
+    let nm_dline = shstr.len
+    push_bytes(mut shstr, ".debug_line")
+    (mut shstr).push(0 as byte)
+    let nm_rdline = shstr.len
+    push_bytes(mut shstr, ".rela.debug_line")
+    (mut shstr).push(0 as byte)
+    let nm_shstr = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let nm_sym = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let nm_str = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    let shstr_idx = 9 + 2 * extra_dbg
+    let sym_idx = shstr_idx + 1
+    let str_idx = shstr_idx + 2
+    let shnum = str_idx + 1
+
+    // lea d_sym(%rip), %rax; xor %edi, %edi; mov $60, %eax; syscall
+    let text_bytes: List[byte] = [
+        72 as byte,
+        141 as byte,
+        5 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        49 as byte,
+        255 as byte,
+        184 as byte,
+        60 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        15 as byte,
+        5 as byte,
+    ]
+    let data_bytes: List[byte] = [
+        1 as byte,
+        2 as byte,
+        3 as byte,
+        4 as byte,
+        5 as byte,
+        6 as byte,
+        7 as byte,
+        8 as byte,
+    ]
+    var dinfo_bytes = List[byte]()
+    for _ in 0..32 { (mut dinfo_bytes).push(0 as byte) }
+    var ddead_bytes = List[byte]()
+    for _ in 0..8 { (mut ddead_bytes).push(0 as byte) }
+
+    // Symtab: 0=null, 1=_start (.text = sec 1), 2=d_sym (.data = sec 3)
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    let s_start = strtab.len
+    push_bytes(mut strtab, "_start")
+    (mut strtab).push(0 as byte)
+    let s_data = strtab.len
+    push_bytes(mut strtab, "d_sym")
+    (mut strtab).push(0 as byte)
+
+    var symtab = List[byte]()
+    push_sym(mut symtab, 0, 0, 0, 0, 0, 0)
+    push_sym(mut symtab, s_start, 18, 0, 1, 0, text_bytes.len as u64)
+    push_sym(mut symtab, s_data, 17, 0, 3, 0, data_bytes.len as u64)
+
+    var rtext = List[byte]()
+    push_rela(mut rtext, 3, 2, 2, 18446744073709551612)
+
+    var rdinfo1 = List[byte]()
+    push_rela(mut rdinfo1, 0, 1, 1, 1)
+    push_rela(mut rdinfo1, 8, 2, 1, 2)
+
+    var rddead = List[byte]()
+    push_rela(mut rddead, 0, 1, 1, 5)
+
+    var rdinfo2 = List[byte]()
+    if overlap {
+        push_rela(mut rdinfo2, 0, 2, 1, 9)
+        push_rela(mut rdinfo2, 16, 1, 1, 3)
+        push_rela(mut rdinfo2, 24, 2, 1, 4)
+    } else {
+        push_rela(mut rdinfo2, 16, 1, 1, 3)
+        push_rela(mut rdinfo2, 24, 2, 1, 4)
+    }
+
+    var rdline = List[byte]()
+    push_rela(mut rdline, 0, 2, 1, 11)
+
+    let text_off: int = 64
+    let data_off = text_off + text_bytes.len
+    let dinfo_off = data_off + data_bytes.len
+    let ddead_off = dinfo_off + dinfo_bytes.len
+    let rtext_off = ddead_off + ddead_bytes.len
+    let rdinfo1_off = rtext_off + rtext.len
+    let rddead_off = rdinfo1_off + rdinfo1.len
+    let rdinfo2_off = rddead_off + rddead.len
+    var cur = rdinfo2_off + rdinfo2.len
+    var extra_offs = List[int]()
+    var extra_roffs = List[int]()
+    for _ in 0..extra_dbg {
+        (mut extra_offs).push(cur)
+        cur += extra_sz
+        (mut extra_roffs).push(cur)
+        cur += rdline.len
+    }
+    let shstr_off = cur
+    let sym_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let str_off = sym_off + symtab.len
+    let shoff = (str_off + strtab.len + 7) / 8 * 8
+
+    var head = List[byte]()
+    (mut head).push(127 as byte)
+    push_bytes(mut head, "ELF")
+    (mut head).push(2 as byte)
+    (mut head).push(1 as byte)
+    (mut head).push(1 as byte)
+    for _ in 0..9 { (mut head).push(0 as byte) }
+    push_le(mut head, 1, 2)
+    push_le(mut head, 62, 2)
+    push_le(mut head, 1, 4)
+    push_le(mut head, 0, 8)
+    push_le(mut head, 0, 8)
+    push_le(mut head, shoff as u64, 8)
+    push_le(mut head, 0, 4)
+    push_le(mut head, 64, 2)
+    push_le(mut head, 0, 2)
+    push_le(mut head, 0, 2)
+    push_le(mut head, 64, 2)
+    push_le(mut head, shnum as u64, 2)
+    push_le(mut head, shstr_idx as u64, 2)
+    for b in text_bytes { (mut head).push(b) }
+    for b in data_bytes { (mut head).push(b) }
+    for b in dinfo_bytes { (mut head).push(b) }
+    for b in ddead_bytes { (mut head).push(b) }
+    for b in rtext { (mut head).push(b) }
+    for b in rdinfo1 { (mut head).push(b) }
+    for b in rddead { (mut head).push(b) }
+    for b in rdinfo2 { (mut head).push(b) }
+
+    var tail = List[byte]()
+    for b in shstr { (mut tail).push(b) }
+    while shstr_off + tail.len < sym_off { (mut tail).push(0 as byte) }
+    for b in symtab { (mut tail).push(b) }
+    for b in strtab { (mut tail).push(b) }
+    while shstr_off + tail.len < shoff { (mut tail).push(0 as byte) }
+
+    push_shdr(mut tail, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut tail, nm_text, 1, 6, text_off, text_bytes.len, 0, 0, 16, 0)
+    push_shdr(mut tail, nm_rtext, 4, 0, rtext_off, rtext.len, sym_idx, 1, 8, 24)
+    push_shdr(mut tail, nm_data, 1, 3, data_off, data_bytes.len, 0, 0, 8, 0)
+    push_shdr(mut tail, nm_dinfo, 1, 0, dinfo_off, dinfo_bytes.len, 0, 0, 1, 0)
+    push_shdr(mut tail, nm_rdinfo, 4, 0, rdinfo1_off, rdinfo1.len, sym_idx, 4, 8, 24)
+    push_shdr(mut tail, nm_ddead, 1, 0, ddead_off, ddead_bytes.len, 0, 0, 1, 0)
+    push_shdr(mut tail, nm_rddead, 4, 0, rddead_off, rddead.len, sym_idx, 6, 8, 24)
+    push_shdr(mut tail, nm_rdinfo, 4, 0, rdinfo2_off, rdinfo2.len, sym_idx, 4, 8, 24)
+    for i in 0..extra_dbg {
+        let d_si = 9 + 2 * i
+        push_shdr(mut tail, nm_dline, 1, 0, extra_offs[i], extra_sz, 0, 0, 1, 0)
+        push_shdr(mut tail, nm_rdline, 4, 0, extra_roffs[i], rdline.len, sym_idx, d_si, 8, 24)
+    }
+    push_shdr(mut tail, nm_shstr, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut tail, nm_sym, 2, 0, sym_off, symtab.len, str_idx, 1, 8, 24)
+    push_shdr(mut tail, nm_str, 3, 0, str_off, strtab.len, 0, 0, 1, 0)
+
+    let fd = fs_create(path) else |_| { return Bad("cannot create fixture") }
+    defer fs_close(fd) else |_| {}
+    fs_write_chunk(fd, head) else |_| { return Bad("cannot write head") }
+    if extra_dbg > 0 {
+        let chunk_zeros = "\0".repeat(extra_sz).bytes()
+        for _ in 0..extra_dbg {
+            fs_write_chunk(fd, chunk_zeros) else |_| { return Bad("cannot write extra debug") }
+            fs_write_chunk(fd, rdline) else |_| { return Bad("cannot write extra rela") }
+        }
+    }
+    fs_write_chunk(fd, tail) else |_| { return Bad("cannot write tail") }
+}
+
+fn run_link(args: List[str]) -> () ! {Bad(str)} {
+    let plan = front.parse(args)?
+    let err = copy region linking {
+        var msg = ""
+        for _ in 0..1 {
+            var state = resolve.empty()
+            defer resolve.finish(state)
+            resolve.run_link_in(mut state, plan, linking) else |e| match e {
+                Bad(why) => { msg = why; break },
+            }
+            resolve.settle(mut state)
+            if plan.strip != "all" { resolve.visibility(mut state) }
+            writer.link_in(state, plan, "ligature test", linking) else |e| match e {
+                Bad(why) => { msg = why; break },
+            }
+        }
+        msg
+    }
+    if err.len != 0 { return Bad(err) }
+    writer.verify_output(plan.output)?
+}
+
+fn check_linked_debug(out_path: str, overlap: bool, extra_dbg: int, extra_sz: int) -> () ! {
+    Bad(str),
+} {
+    let fd = fs_open(out_path) else |_| { return Bad("cannot open linked output") }
+    defer fs_close(fd) else |_| {}
+    let sz = fs_size(out_path) else |_| { return Bad("cannot stat linked output") }
+    let input = binary.Input { fd: fd, base: 0, size: sz }
+    let img = elf.parse(input)?
+    let shstr = elf.shstrtab(input, img)?
+    var text_addr: u64 = 0
+    var data_addr: u64 = 0
+    var dinfo_off: int = -1
+    var ddead_off: int = -1
+    var dline_off: int = -1
+    for sec in img.sections {
+        let nm = str_from_utf8(elf.name_from(img, shstr, sec)?) else ""
+        if nm == ".text" { text_addr = sec.addr }
+        if nm == ".data" { data_addr = sec.addr }
+        if nm == ".debug_info" { dinfo_off = sec.off }
+        if nm == ".debug_dead" { ddead_off = sec.off }
+        if nm == ".debug_line" { dline_off = sec.off }
+    }
+    assert(text_addr != 0)
+    assert(data_addr != 0)
+    assert(dinfo_off >= 0)
+    assert(ddead_off >= 0)
+    let dinfo = binary.read(input, dinfo_off, 32)?
+    let ddead = binary.read(input, ddead_off, 8)?
+    let want0 = if overlap then data_addr + 9 else text_addr + 1
+    assert(binary.u64_at(dinfo, 0) == want0)
+    assert(binary.u64_at(dinfo, 8) == data_addr + 2)
+    assert(binary.u64_at(dinfo, 16) == text_addr + 3)
+    assert(binary.u64_at(dinfo, 24) == data_addr + 4)
+    assert(binary.u64_at(ddead, 0) == text_addr + 5)
+    if extra_dbg > 0 {
+        assert(dline_off >= 0)
+        for i in 0..extra_dbg {
+            let entry = binary.read(input, dline_off + i * extra_sz, 8)?
+            assert(binary.u64_at(entry, 0) == data_addr + 11)
+        }
+    }
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let obj = "target/split-debug-rela.o"
+    let out = "target/split-debug-rela.elf"
+    defer fs_remove(obj) else |_| {}
+    defer fs_remove(out) else |_| {}
+
+    // 1. Disjoint split .rela.debug_info tables interleaved with a single-RELA .debug_dead.
+    write_split_debug_obj(obj, false, 0, 0)?
+    run_link(["-nostdlib", "-o", out, obj])?
+    check_linked_debug(out, false, 0, 0)?
+    run_link(["-nostdlib", "--gc-sections", "-o", out, obj])?
+    check_linked_debug(out, false, 0, 0)?
+
+    // 2. Overlapping site across the two .rela.debug_info tables: later table wins.
+    write_split_debug_obj(obj, true, 0, 0)?
+    run_link(["-nostdlib", "--gc-sections", "-o", out, obj])?
+    check_linked_debug(out, true, 0, 0)?
+
+    // 3. Parallel deferred worker path (>= 4 deferred atoms, >= 256 KiB total) combined with a
+    //    preloaded multi-RELA .debug_info section.
+    write_split_debug_obj(obj, false, 4, 70000)?
+    run_link(["-nostdlib", "--gc-sections", "-o", out, obj])?
+    check_linked_debug(out, false, 4, 70000)?
+
+    print("split-debug-rela: all 3 split debug relocation table rows passed; 0 SKIP")
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
