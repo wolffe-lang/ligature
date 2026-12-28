@@ -1,0 +1,167 @@
+//! member: false
+
+use front
+use layout
+use resolve
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+// Build a >64 KiB ET_REL object with `count` `.text.*` sections so `parse_object_large` and
+// `layout.read_plan_gc` exercise moving per-object section/atom tables into state without
+// deep-copying their backing lists.
+fn build_many_section_object(count: int) -> List[byte] {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let text_name = shstr.len
+    push_bytes(mut shstr, ".text.f")
+    (mut shstr).push(0 as byte)
+    let shstr_name = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let symtab_name = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let strtab_name = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    let start_ni = strtab.len
+    push_bytes(mut strtab, "_start")
+    (mut strtab).push(0 as byte)
+
+    var symtab = List[byte]()
+    for _ in 0..24 { (mut symtab).push(0 as byte) }
+    push_le(mut symtab, start_ni as u64, 4)
+    push_le(mut symtab, 18, 1)
+    push_le(mut symtab, 0, 1)
+    push_le(mut symtab, 1, 2)
+    push_le(mut symtab, 0, 8)
+    push_le(mut symtab, 4, 8)
+
+    let shnum = count + 4
+    let code_off: int = 64
+    let code_len: int = 4
+    let shstr_off = code_off + code_len
+    let symtab_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let strtab_off = symtab_off + symtab.len
+    let shoff = (strtab_off + strtab.len + 7) / 8 * 8
+
+    var out = List[byte]()
+    (mut out).reserve(shoff + shnum * 64)
+    (mut out).push(127 as byte)
+    (mut out).push(69 as byte)
+    (mut out).push(76 as byte)
+    (mut out).push(70 as byte)
+    (mut out).push(2 as byte)
+    (mut out).push(1 as byte)
+    (mut out).push(1 as byte)
+    for _ in 0..9 { (mut out).push(0 as byte) }
+    push_le(mut out, 1, 2)
+    push_le(mut out, 62, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, 0, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, shoff as u64, 8)
+    push_le(mut out, 0, 4)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 64, 2)
+    push_le(mut out, shnum as u64, 2)
+    push_le(mut out, (count + 1) as u64, 2)
+
+    (mut out).push(195 as byte)
+    (mut out).push(144 as byte)
+    (mut out).push(144 as byte)
+    (mut out).push(144 as byte)
+    for b in shstr { (mut out).push(b) }
+    while out.len < symtab_off { (mut out).push(0 as byte) }
+    for b in symtab { (mut out).push(b) }
+    for b in strtab { (mut out).push(b) }
+    while out.len < shoff { (mut out).push(0 as byte) }
+
+    push_shdr(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    for _ in 0..count { push_shdr(mut out, text_name, 1, 6, code_off, code_len, 0, 0, 1, 0) }
+    push_shdr(mut out, shstr_name, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut out, symtab_name, 2, 0, symtab_off, symtab.len, count + 3, 1, 8, 24)
+    push_shdr(mut out, strtab_name, 3, 0, strtab_off, strtab.len, 0, 0, 1, 0)
+    out
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let path = "target/zero-copy-push-work.o"
+    let count: int = 1200
+    let raw = build_many_section_object(count)
+    assert(raw.len > 65536)
+    fs_write_bytes(path, raw) else |_| { return Bad("cannot write zero-copy push fixture") }
+    defer fs_remove(path) else |_| {}
+
+    let plan = front.parse(["-nostdlib", "--gc-sections", "--strip-all", path])?
+    var res_bytes: int = 0
+    var lay_delta: int = 0
+    var failure = List[str]()
+    region work_r {
+        var state = resolve.empty()
+        defer resolve.finish(state)
+        for _ in 0..1 {
+            resolve.run_link_in(mut state, plan, work_r) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            assert(state.objects.len == 1)
+            assert(state.objects[0].image.sections.len == count + 4)
+            res_bytes = region_bytes(work_r)
+            let l = layout.read_plan_gc(state, false, true, false, true) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            assert(l.atoms.len == count + 1)
+            lay_delta = region_bytes(work_r) - res_bytes
+        }
+    }
+    if failure.len > 0 { return Bad(failure[0]) }
+    print("zero-copy-push-work: res_bytes={res_bytes} lay_delta={lay_delta}")
+    // Moving Object and Atom values with `take` avoids deep-copying section tables and
+    // per-atom empty data/records lists into the link region.
+    assert(res_bytes <= 150000)
+    assert(lay_delta <= 320000)
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
