@@ -807,7 +807,7 @@ fn parse_object_large(
                         let disc = sec_flags & 2147483648 != 0
                         (mut discarded).push(disc)
                         if disc ||
-                            sec_kind == 0 ||
+                            si == 0 ||
                             sec_kind == 2 ||
                             sec_kind == 3 ||
                             sec_kind == 4 ||
@@ -1556,22 +1556,18 @@ fn parse_object_entry(
                 let sh_end = sh_base + slen
                 if s.canonical_sections && slen > 0 && whole[sh_end - 1] == 0 as byte {
                     var bad_sh = false
-                    for sec in sections {
+                    for si in 0..sections.len {
                         (mut symbol_base).push(-1)
-                        let ni = sec.name_index
+                        let ni = sections[si].name_index
                         if ni < 0 || ni >= slen {
                             (mut failure).push("string index outside SHT_STRTAB (gABI ch.4)")
                             bad_sh = true
                             break
                         }
-                        let disc = sec.flags & 2147483648 != 0
+                        let disc = sections[si].flags & 2147483648 != 0
                         (mut discarded).push(disc)
-                        if disc ||
-                            sec.kind == 0 ||
-                            sec.kind == 2 ||
-                            sec.kind == 3 ||
-                            sec.kind == 4 ||
-                            sec.kind == 17 {
+                        let sk = sections[si].kind
+                        if disc || si == 0 || sk == 2 || sk == 3 || sk == 4 || sk == 17 {
                             (mut names).push("")
                             continue
                         }
