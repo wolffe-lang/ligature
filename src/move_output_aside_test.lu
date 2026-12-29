@@ -38,6 +38,23 @@ fn witness() -> () ! {Bad(str)} {
         )
     }
     print("PASS displaced-output-directory")
+    fs_remove_dir_all(output) else |_| { return Bad("cannot remove directory fixture") }
+
+    // The link stands for one that takes the output's place while the program is being linked;
+    // a link found there at the start is written through and never moved.
+    let kept = "{root}/kept"
+    fs_write_text(kept, "link target") else |_| { return Bad("cannot write fixture") }
+    fs_symlink("kept", output) else |_| { return Bad("cannot create link fixture") }
+    refusal = ""
+    let moved_link = writer.move_output_aside(output, aside) else |e| match e {
+        Bad(why) => { refusal = why; false },
+    }
+    let st = fs_lstat(output) else |_| List[int]()
+    let is_link = st.len > 0 && st[0] == 3
+    if moved_link || refusal != "cannot write {output}" || !is_link || fs_exists(aside) {
+        return Bad("displaced-output-link: moved={moved_link}, refusal={refusal}, link={is_link}")
+    }
+    print("PASS displaced-output-link")
 }
 
 fn main() -> int {
