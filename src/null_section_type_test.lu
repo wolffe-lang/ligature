@@ -1,0 +1,320 @@
+//! member: false
+
+use front
+use resolve
+use writer
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+fn push_sym(
+    mut out: List[byte],
+    name: int,
+    info: int,
+    other: int,
+    shndx: int,
+    value: u64,
+    size: u64,
+) {
+    push_le(mut out, name as u64, 4)
+    (mut out).push(info as byte)
+    (mut out).push(other as byte)
+    push_le(mut out, shndx as u64, 2)
+    push_le(mut out, value, 8)
+    push_le(mut out, size, 8)
+}
+
+// Build an ET_REL object with:
+//   1: .text (_start)
+//   2: .debug_info (kind = dinfo_kind)
+//   3: .debug_str (kind = dstr_kind)
+//   4: .note.GNU-stack (kind = gstack_kind)
+//   5: .text.bad (optional if bad_null, SHT_NULL; otherwise omitted via SHT_PROGBITS empty)
+//   optional pad_bytes of SHT_PROGBITS .debug_line to exceed 112 KiB (parse_object_large)
+fn write_null_sec_obj(
+    path: str,
+    dinfo_kind: int,
+    dstr_kind: int,
+    gstack_kind: int,
+    bad_kind: int,
+    pad_bytes: int,
+) -> () ! {Bad(str)} {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let nm_text = shstr.len
+    push_bytes(mut shstr, ".text")
+    (mut shstr).push(0 as byte)
+    let nm_dinfo = shstr.len
+    push_bytes(mut shstr, ".debug_info")
+    (mut shstr).push(0 as byte)
+    let nm_dstr = shstr.len
+    push_bytes(mut shstr, ".debug_str")
+    (mut shstr).push(0 as byte)
+    let nm_gstack = shstr.len
+    push_bytes(mut shstr, ".note.GNU-stack")
+    (mut shstr).push(0 as byte)
+    let nm_bad = shstr.len
+    push_bytes(mut shstr, ".text.bad")
+    (mut shstr).push(0 as byte)
+    let nm_dline = shstr.len
+    push_bytes(mut shstr, ".debug_line")
+    (mut shstr).push(0 as byte)
+    let nm_shstr = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let nm_sym = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let nm_str = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    let has_pad = pad_bytes > 0
+    let shstr_idx = if has_pad then 7 else 6
+    let sym_idx = shstr_idx + 1
+    let str_idx = shstr_idx + 2
+    let shnum = str_idx + 1
+
+    let text_bytes: List[byte] = [
+        49 as byte,
+        255 as byte,
+        184 as byte,
+        60 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        15 as byte,
+        5 as byte,
+        195 as byte,
+    ]
+    let dinfo_bytes: List[byte] = [1 as byte, 2 as byte, 3 as byte, 4 as byte]
+    let dstr_bytes: List[byte] = [97 as byte, 0 as byte]
+    let bad_bytes: List[byte] = [144 as byte]
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    let s_start = strtab.len
+    push_bytes(mut strtab, "_start")
+    (mut strtab).push(0 as byte)
+
+    var symtab = List[byte]()
+    push_sym(mut symtab, 0, 0, 0, 0, 0, 0)
+    push_sym(mut symtab, s_start, 18, 0, 1, 0, text_bytes.len as u64)
+
+    let text_off: int = 64
+    let dinfo_off = text_off + text_bytes.len
+    let dstr_off = dinfo_off + dinfo_bytes.len
+    let gstack_off = dstr_off + dstr_bytes.len
+    let bad_off = gstack_off
+    let pad_off = bad_off + bad_bytes.len
+    let shstr_off = pad_off + pad_bytes
+    let sym_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let str_off = sym_off + symtab.len
+    let shoff = (str_off + strtab.len + 7) / 8 * 8
+
+    var head = List[byte]()
+    (mut head).push(127 as byte)
+    push_bytes(mut head, "ELF")
+    (mut head).push(2 as byte)
+    (mut head).push(1 as byte)
+    (mut head).push(1 as byte)
+    for _ in 0..9 { (mut head).push(0 as byte) }
+    push_le(mut head, 1, 2)
+    push_le(mut head, 62, 2)
+    push_le(mut head, 1, 4)
+    push_le(mut head, 0, 8)
+    push_le(mut head, 0, 8)
+    push_le(mut head, shoff as u64, 8)
+    push_le(mut head, 0, 4)
+    push_le(mut head, 64, 2)
+    push_le(mut head, 0, 2)
+    push_le(mut head, 0, 2)
+    push_le(mut head, 64, 2)
+    push_le(mut head, shnum as u64, 2)
+    push_le(mut head, shstr_idx as u64, 2)
+    for b in text_bytes { (mut head).push(b) }
+    for b in dinfo_bytes { (mut head).push(b) }
+    for b in dstr_bytes { (mut head).push(b) }
+    for b in bad_bytes { (mut head).push(b) }
+
+    var tail = List[byte]()
+    for b in shstr { (mut tail).push(b) }
+    while shstr_off + tail.len < sym_off { (mut tail).push(0 as byte) }
+    for b in symtab { (mut tail).push(b) }
+    for b in strtab { (mut tail).push(b) }
+    while shstr_off + tail.len < shoff { (mut tail).push(0 as byte) }
+
+    push_shdr(mut tail, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut tail, nm_text, 1, 6, text_off, text_bytes.len, 0, 0, 16, 0)
+    push_shdr(mut tail, nm_dinfo, dinfo_kind, 0, dinfo_off, dinfo_bytes.len, 0, 0, 1, 0)
+    push_shdr(mut tail, nm_dstr, dstr_kind, 0, dstr_off, dstr_bytes.len, 0, 0, 1, 0)
+    push_shdr(mut tail, nm_gstack, gstack_kind, 0, gstack_off, 0, 0, 0, 1, 0)
+    push_shdr(mut tail, nm_bad, bad_kind, 6, bad_off, bad_bytes.len, 0, 0, 1, 0)
+    if has_pad { push_shdr(mut tail, nm_dline, 1, 0, pad_off, pad_bytes, 0, 0, 1, 0) }
+    push_shdr(mut tail, nm_shstr, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut tail, nm_sym, 2, 0, sym_off, symtab.len, str_idx, 1, 8, 24)
+    push_shdr(mut tail, nm_str, 3, 0, str_off, strtab.len, 0, 0, 1, 0)
+
+    let fd = fs_create(path) else |_| { return Bad("cannot create fixture") }
+    defer fs_close(fd) else |_| {}
+    fs_write_chunk(fd, head) else |_| { return Bad("cannot write head") }
+    if has_pad {
+        let zeros = "\0".repeat(pad_bytes).bytes()
+        fs_write_chunk(fd, zeros) else |_| { return Bad("cannot write pad") }
+    }
+    fs_write_chunk(fd, tail) else |_| { return Bad("cannot write tail") }
+}
+
+fn attempt_link(args: List[str]) -> str {
+    let plan = front.parse(args) else |e| match e {
+        Bad(why) => { return why },
+    }
+    copy region linking {
+        var msg = ""
+        for _ in 0..1 {
+            var state = resolve.empty()
+            defer resolve.finish(state)
+            resolve.run_link_in(mut state, plan, linking) else |e| match e {
+                Bad(why) => { msg = why; break },
+            }
+            resolve.settle(mut state)
+            if plan.strip != "all" { resolve.visibility(mut state) }
+            writer.link_in(state, plan, "ligature test", linking) else |e| match e {
+                Bad(why) => { msg = why; break },
+            }
+        }
+        msg
+    }
+}
+
+fn assert_same_bytes(a: str, b: str) -> () ! {Bad(str)} {
+    let ba = fs_read_bytes(a) else |_| { return Bad("cannot read {a}") }
+    let bb = fs_read_bytes(b) else |_| { return Bad("cannot read {b}") }
+    assert(ba.len == bb.len)
+    for i in 0..ba.len { assert(ba[i] == bb[i]) }
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let ref_obj = "target/null-sec-ref.o"
+    let obj = "target/null-sec-test.o"
+    let ref_out = "target/null-sec-ref.elf"
+    let out = "target/null-sec-test.elf"
+    defer fs_remove(ref_obj) else |_| {}
+    defer fs_remove(obj) else |_| {}
+    defer fs_remove(ref_out) else |_| {}
+    defer fs_remove(out) else |_| {}
+
+    let sentinel: List[byte] = [83 as byte, 69 as byte, 78 as byte, 84 as byte]
+
+    // Baseline valid object (all SHT_PROGBITS = 1)
+    write_null_sec_obj(ref_obj, 1, 1, 1, 1, 0)?
+
+    // 1. Small object (parse_object_entry): SHT_NULL on .debug_info & .debug_str under strip modes
+    for mode in ["--strip-all", "--strip-debug"] {
+        assert(attempt_link(["-nostdlib", "--gc-sections", mode, "-o", ref_out, ref_obj]) == "")
+
+        write_null_sec_obj(obj, 0, 1, 1, 1, 0)?
+        let e1 = attempt_link(["-nostdlib", "--gc-sections", mode, "-o", out, obj])
+        if e1.len != 0 { eprint("small .debug_info SHT_NULL ({mode}): err={e1}") }
+        assert(e1 == "")
+        assert_same_bytes(out, ref_out)?
+
+        write_null_sec_obj(obj, 1, 0, 1, 1, 0)?
+        let e2 = attempt_link(["-nostdlib", "--gc-sections", mode, "-o", out, obj])
+        if e2.len != 0 { eprint("small .debug_str SHT_NULL ({mode}): err={e2}") }
+        assert(e2 == "")
+        assert_same_bytes(out, ref_out)?
+    }
+
+    // 2. Small object: SHT_NULL on .debug_info in default (non-strip) mode is still refused
+    write_null_sec_obj(obj, 0, 1, 1, 1, 0)?
+    fs_write_bytes(out, sentinel) else |_| { return Bad("cannot write sentinel") }
+    let e_def = attempt_link(["-nostdlib", "--gc-sections", "-o", out, obj])
+    assert(e_def == ".debug_info: unsupported writer section type 0 (gABI Sections)")
+    let after1 = fs_read_bytes(out) else |_| { return Bad("cannot read sentinel") }
+    assert(after1.len == sentinel.len)
+    for i in 0..sentinel.len { assert(after1[i] == sentinel[i]) }
+
+    // 3. Small object: SHT_NULL on .note.GNU-stack links in every mode (default, strip-all, strip-debug)
+    write_null_sec_obj(obj, 1, 1, 0, 1, 0)?
+    assert(attempt_link(["-nostdlib", "-o", ref_out, ref_obj]) == "")
+    let eg0 = attempt_link(["-nostdlib", "-o", out, obj])
+    if eg0.len != 0 { eprint("small .note.GNU-stack SHT_NULL (default): err={eg0}") }
+    assert(eg0 == "")
+    assert_same_bytes(out, ref_out)?
+
+    for mode in ["--strip-all", "--strip-debug"] {
+        assert(attempt_link(["-nostdlib", "--gc-sections", mode, "-o", ref_out, ref_obj]) == "")
+        let eg = attempt_link(["-nostdlib", "--gc-sections", mode, "-o", out, obj])
+        if eg.len != 0 { eprint("small .note.GNU-stack SHT_NULL ({mode}): err={eg}") }
+        assert(eg == "")
+        assert_same_bytes(out, ref_out)?
+    }
+
+    // 4. Small object: SHT_NULL on an ordinary section (.text.bad) is still refused in all modes
+    write_null_sec_obj(obj, 1, 1, 1, 0, 0)?
+    fs_write_bytes(out, sentinel) else |_| { return Bad("cannot write sentinel") }
+    let eb1 = attempt_link(["-nostdlib", "--gc-sections", "--strip-all", "-o", out, obj])
+    assert(eb1 == ".text.bad: unsupported writer section type 0 (gABI Sections)")
+    let after2 = fs_read_bytes(out) else |_| { return Bad("cannot read sentinel") }
+    assert(after2.len == sentinel.len)
+    for i in 0..sentinel.len { assert(after2[i] == sentinel[i]) }
+
+    // 5. Large object (> 112 KiB, parse_object_large): SHT_NULL on .debug_info, .debug_str, .note.GNU-stack
+    write_null_sec_obj(obj, 0, 0, 0, 1, 120000)?
+    for mode in ["--strip-all", "--strip-debug"] {
+        let el = attempt_link(["-nostdlib", "--gc-sections", mode, "-o", out, obj])
+        if el.len != 0 { eprint("large SHT_NULL debug+gstack ({mode}): err={el}") }
+        assert(el == "")
+        writer.verify_output(out)?
+    }
+    write_null_sec_obj(obj, 1, 1, 0, 1, 120000)?
+    let elg = attempt_link(["-nostdlib", "-o", out, obj])
+    if elg.len != 0 { eprint("large .note.GNU-stack SHT_NULL (default): err={elg}") }
+    assert(elg == "")
+    writer.verify_output(out)?
+
+    write_null_sec_obj(obj, 1, 1, 1, 0, 120000)?
+    let elb = attempt_link(["-nostdlib", "--gc-sections", "--strip-all", "-o", out, obj])
+    assert(elb == ".text.bad: unsupported writer section type 0 (gABI Sections)")
+
+    print("null-section-type: small and large SHT_NULL debug and GNU-stack rows passed; 0 SKIP")
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
