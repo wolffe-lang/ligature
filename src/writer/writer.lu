@@ -1492,7 +1492,6 @@ fn link_body_in(
 ) -> int ! {Bad(str)} {
     // A link is written through in place, never replaced: /dev/stdout is one.
     let through_link = check_target_kind(p.output)?
-    if through_link { check_target_follow(p.output)? }
     let _ = check_target_kind("{p.output}.provenance")?
     let displaced = link_body_in_mode(
         s,
