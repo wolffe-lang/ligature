@@ -1646,7 +1646,6 @@ fn link_body_in_mode(
                         Bad(message) => { main_err = message; 0 },
                     }
                     if main_err.len != 0 { break }
-                    fs_remove("{p.output}.provenance") else |_| {}
                     // Validate any zero-size or non-live deferred atoms that `content` will skip.
                     for k in 0..l.deferred_obj.len {
                         let ai = l.deferred_atom[k]
@@ -1716,7 +1715,6 @@ fn link_body_in_mode(
             relocate.got(mut l, s)?
             if entryid < 0 { return Bad("undefined entry _start") }
             let entry = layout.address(l, s, entryid, false)?
-            fs_remove("{p.output}.provenance") else |_| {}
             for k in 0..l.deferred_obj.len {
                 let ai = l.deferred_atom[k]
                 if l.deferred_sec_of[ai] >= 0 && (!l.atoms[ai].live || l.atoms[ai].size == 0) {
@@ -1796,6 +1794,8 @@ fn link_body_in_mode(
                 fs_remove(tmp_path) else |_| {}
                 return Bad("cannot write {p.output}")
             }
+            // A sidecar left beside the output by an earlier link no longer describes it.
+            fs_remove("{p.output}.provenance") else |_| {}
             return has_old
         }
         fs_remove(p.output) else |_| {}
@@ -1803,6 +1803,8 @@ fn link_body_in_mode(
             fs_remove(tmp_path) else |_| {}
             return Bad("cannot write {p.output}")
         }
+        // A sidecar left beside the output by an earlier link no longer describes it.
+        fs_remove("{p.output}.provenance") else |_| {}
         return false
     }
     // Relocate object by object, attributing each object's patch rows from its pristine bytes;
