@@ -1494,7 +1494,14 @@ fn link_body_in(
     let through_link = check_target_kind(p.output)?
     if through_link { check_target_follow(p.output)? }
     let _ = check_target_kind("{p.output}.provenance")?
-    let displaced = link_body_in_mode(s, p, linker, keep_old, out_reg, !through_link) else |e| match e {
+    let displaced = link_body_in_mode(
+        s,
+        p,
+        linker,
+        keep_old,
+        out_reg,
+        !through_link,
+    ) else |e| match e {
         Bad(why) => {
             if why == "__ligature_defer_fallback__" {
                 return link_body_in_mode(s, p, linker, keep_old, out_reg, false)?
