@@ -1442,6 +1442,34 @@ pub fn link_keep_old_in(s: resolve.State, p: front.Plan, linker: str, out_reg: r
     link_body_in(s, p, linker, true, out_reg)?
 }
 
+// Refuse before opening, moving, or writing unless `path` is missing (`not_found`), a regular
+// file (kind 0), or a symbolic link (kind 3). Special files (directories, FIFOs, sockets,
+// character/block devices) are refused with trunk's message and left untouched.
+fn check_target_kind(path: str) -> () ! {Bad(str)} {
+    var missing = false
+    let st = fs_lstat(path) else |e| match e {
+        not_found => { missing = true; List[int]() },
+        denied => { return Bad("cannot write {path}") },
+        io => { return Bad("cannot write {path}") },
+    }
+    if missing { return }
+    if st.len == 0 || st[0] != 0 && st[0] != 3 { return Bad("cannot write {path}") }
+}
+
+// Before opening `path` in place (which follows a final symlink), refuse unless the resolved
+// target is also missing or a regular file so a symlink to a FIFO, device, socket, or directory
+// cannot block or be written through.
+fn check_target_follow(path: str) -> () ! {Bad(str)} {
+    var missing = false
+    let st = fs_stat(path) else |e| match e {
+        not_found => { missing = true; List[int]() },
+        denied => { return Bad("cannot write {path}") },
+        io => { return Bad("cannot write {path}") },
+    }
+    if missing { return }
+    if st.len == 0 || st[0] != 0 { return Bad("cannot write {path}") }
+}
+
 fn link_body_in(
     s: resolve.State,
     p: front.Plan,
@@ -1449,6 +1477,8 @@ fn link_body_in(
     keep_old: bool,
     out_reg: region,
 ) -> int ! {Bad(str)} {
+    check_target_kind(p.output)?
+    check_target_kind("{p.output}.provenance")?
     let displaced = link_body_in_mode(s, p, linker, keep_old, out_reg, true) else |e| match e {
         Bad(why) => {
             if why == "__ligature_defer_fallback__" {
@@ -1997,6 +2027,7 @@ fn link_body_in_mode(
         fs_remove("{p.output}.provenance") else |_| {}
     } else {
         let path = "{p.output}.provenance"
+        check_target_follow(path)?
         let sfd = fs_create(path) else |_| { return Bad("cannot write {path}") }
         var both = sink(true, sfd)
         sidecar(mut both, total, side, m, table) else |e| match e {
@@ -2063,6 +2094,7 @@ fn link_body_in_mode(
             l.outputs[note_index].data[76 + i] = whole_digest[i]
         }
     }
+    check_target_follow(p.output)?
     let fd = fs_create(p.output) else |_| { return Bad("cannot write {p.output}") }
     var written = sink(false, fd)
     file(
