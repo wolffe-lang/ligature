@@ -1500,7 +1500,7 @@ fn link_body_in(
         linker,
         keep_old,
         out_reg,
-        !through_link,
+        true,
     ) else |e| match e {
         Bad(why) => {
             if why == "__ligature_defer_fallback__" {
