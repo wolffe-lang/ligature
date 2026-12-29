@@ -3,8 +3,8 @@
 
 Covers:
 1. Exclusive sibling temp/old naming: pre-existing OUTPUT.ligature.tmp and OUTPUT.ligature.old
-   files are never opened or clobbered, and a symbolic link or hard link at OUTPUT is replaced
-   rather than written through.
+   files are never opened or clobbered, and a hard link at OUTPUT is replaced rather than
+   written through.
 2. Read-only directory fallback: a writable output in a 0555 directory links cleanly in place
    (byte-identical to a normal directory) on both single-threaded and parallel streaming inputs,
    while a refused link leaves the existing output untouched.
