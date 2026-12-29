@@ -62,8 +62,9 @@ and extraction paths; `--dependencies SYMBOL` shows section relocation causes an
 fail by name on stderr. ELF32, big-endian ELF, REL relocations, BSD archives, thin archives and extended
 ELF numbering are not supported. The reader uses bounded positional reads,
 not memory mapping. The output and sidecar paths must be absent, regular files,
-or symbolic links (directories, pipes, sockets and devices are refused before
-anything is opened, moved or written). When the output directory is writable,
+or symbolic links. An output symlink to a directory, pipe, socket or device is
+refused and left in place. A directory, pipe, socket or device at `OUTPUT.provenance`
+stops every link, even when provenance is not requested. When the output directory is writable,
 default links write through an exclusive sibling temporary file and rename it
 into place, so a symbolic link, hard link or read-only output is replaced and
 not written through; when replacing an existing output, a kill between the two
