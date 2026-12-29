@@ -1478,6 +1478,7 @@ fn link_body_in(
     out_reg: region,
 ) -> int ! {Bad(str)} {
     check_target_kind(p.output)?
+    check_target_follow(p.output)?
     check_target_kind("{p.output}.provenance")?
     let displaced = link_body_in_mode(s, p, linker, keep_old, out_reg, true) else |e| match e {
         Bad(why) => {
