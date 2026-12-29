@@ -454,6 +454,9 @@ def main():
                 out = d / 'prog'
                 dest = target.name if target.parent == d else str(target)
                 out.symlink_to(dest)
+                # Refused before anything is touched: an earlier sidecar stays as well.
+                side = d / 'prog.provenance'
+                side.write_bytes(b'OLD-SIDE')
                 before = out.lstat()
                 target_before = target.stat()
                 entries = sorted(os.listdir(d))
