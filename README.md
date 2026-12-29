@@ -64,13 +64,16 @@ ELF numbering are not supported. The reader uses bounded positional reads,
 not memory mapping. The output and sidecar paths must be absent, regular files,
 or symbolic links. An output symlink to a directory, pipe, socket or device is
 refused and left in place. A directory, pipe, socket or device at `OUTPUT.provenance`
-stops every link, even when provenance is not requested. When the output directory is writable,
-default links write through an exclusive sibling temporary file and rename it
-into place, so a symbolic link, hard link or read-only output is replaced and
+stops every link, even when provenance is not requested. An output that is a
+symbolic link, `/dev/stdout` for example, stays one: the program is written in
+place to its target. When the output directory is writable,
+default links of inputs with debug sections write through an exclusive sibling temporary file and rename it
+into place, so a hard link or read-only output is replaced and
 not written through; when replacing an existing output, a kill between the two
 renames can leave no file at the output's name while the old and the new file
-lie beside it. Where a link writes in place (`--strip-all`, `--provenance`, or
-a read-only output directory), a symbolic link writes its target.
+lie beside it. Every other link (`--strip-all`, `--provenance`, no debug sections,
+a symbolic link or a read-only output directory) writes in place, and a kill
+while it writes can leave an incomplete output.
 `src/` is one Wolf package; Python and shell are test and
 oracle automation, not the linker implementation.
 
