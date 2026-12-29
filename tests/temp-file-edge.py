@@ -14,10 +14,16 @@ Covers:
    (kind 9 in worker-owned .debug_info) and a failing worker-triggered second pass where main
    simultaneously hits a later relocation overflow (worker kind 19 in .debug_info must trigger
    pass 2 and report the earlier TLS addend refusal, matching --provenance=sidecar).
+5. Special files at OUTPUT and OUTPUT.provenance (directory, named pipe, character device,
+   socket) are refused before anything is opened, moved, or written and left unchanged by inode
+   and mode.
+6. Ordinary relink removes an old sidecar left behind by an earlier --provenance=sidecar link.
 """
 import argparse
 import os
 import pathlib
+import socket
+import stat
 import struct
 import subprocess
 import tempfile
@@ -397,7 +403,173 @@ def main():
             sorted(os.listdir(d4b)),
         )
 
-    print('temp-file-edge: exclusive temp, ro-dir fallback, refusal cleanup, and worker fallback passed; 0 SKIP')
+        # 5. Special files at OUTPUT and OUTPUT.provenance (directory, named pipe, character
+        #    device, socket) must be refused before anything is opened, moved, or written, and
+        #    must remain completely unchanged by inode and mode.
+        skips = []
+
+        def make_special(kind, path):
+            if kind == 'dir':
+                path.mkdir()
+                (path / 'keep').write_bytes(b'KEEP')
+            elif kind == 'fifo':
+                os.mkfifo(path)
+            elif kind == 'socket':
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    sock.bind(str(path))
+                finally:
+                    sock.close()
+            elif kind == 'chr':
+                os.mknod(path, stat.S_IFCHR | 0o600, os.makedev(1, 3))
+            else:
+                raise AssertionError(kind)
+
+        def check_special_refused(case_label, target_path, cmd, dir_path, expect_entries, out_sentinel=None):
+            st_before = os.lstat(target_path)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            assert res.returncode == 1, (case_label, res.returncode, res.stderr)
+            want = f'ligature: cannot write {target_path}'
+            assert res.stderr.strip() == want, (case_label, repr(res.stderr.strip()), repr(want))
+            st_after = os.lstat(target_path)
+            assert st_after.st_ino == st_before.st_ino and st_after.st_mode == st_before.st_mode, (
+                case_label,
+                (st_before.st_ino, oct(st_before.st_mode)),
+                (st_after.st_ino, oct(st_after.st_mode)),
+            )
+            if stat.S_ISDIR(st_before.st_mode):
+                assert (target_path / 'keep').read_bytes() == b'KEEP', (case_label, 'dir contents changed')
+            if out_sentinel is not None:
+                out_path, sentinel_bytes = out_sentinel
+                assert out_path.read_bytes() == sentinel_bytes, (case_label, 'existing output changed')
+            if dir_path is not None:
+                assert sorted(os.listdir(dir_path)) == sorted(expect_entries), (
+                    case_label,
+                    'unexpected directory entries',
+                    sorted(os.listdir(dir_path)),
+                )
+
+        obj_s5 = work / 'special-single.o'
+        obj_p5 = work / 'special-parallel.o'
+        obj_s5.write_bytes(build_debug_obj(dbg_kind=1, extra_dbg=0))
+        obj_p5.write_bytes(build_debug_obj(dbg_kind=1, extra_dbg=4))
+
+        # 5a. Special files at OUTPUT (dir, fifo, socket, plus char device)
+        for mode_lbl, obj_p in (('single', obj_s5), ('parallel', obj_p5)):
+            for kind in ('dir', 'fifo', 'socket'):
+                d = work / f'out-{kind}-{mode_lbl}'
+                d.mkdir()
+                out_p = d / 'prog'
+                make_special(kind, out_p)
+                for extra in ([], ['--strip-all'], ['--provenance=sidecar']):
+                    check_special_refused(
+                        f'output-{kind}-{mode_lbl}-{extra}',
+                        out_p,
+                        [str(linker), '-nostdlib', '--gc-sections', *extra, '-o', str(out_p), str(obj_p)],
+                        d,
+                        ['prog'],
+                    )
+            # /dev/null is always a real character device on Linux even when not root.
+            dev_null = pathlib.Path('/dev/null')
+            assert stat.S_ISCHR(os.lstat(dev_null).st_mode)
+            for extra in ([], ['--strip-all'], ['--provenance=sidecar']):
+                check_special_refused(
+                    f'output-dev-null-{mode_lbl}-{extra}',
+                    dev_null,
+                    [str(linker), '-nostdlib', '--gc-sections', *extra, '-o', str(dev_null), str(obj_p)],
+                    None,
+                    None,
+                )
+        if os.geteuid() == 0:
+            for mode_lbl, obj_p in (('single', obj_s5), ('parallel', obj_p5)):
+                d = work / f'out-chr-{mode_lbl}'
+                d.mkdir()
+                out_p = d / 'prog'
+                make_special('chr', out_p)
+                for extra in ([], ['--strip-all'], ['--provenance=sidecar']):
+                    check_special_refused(
+                        f'output-chr-mknod-{mode_lbl}-{extra}',
+                        out_p,
+                        [str(linker), '-nostdlib', '--gc-sections', *extra, '-o', str(out_p), str(obj_p)],
+                        d,
+                        ['prog'],
+                    )
+        else:
+            skips.append('output-chr-mknod(not-root)')
+
+        # 5b. Special files at OUTPUT.provenance (dir, fifo, socket, plus char device)
+        for mode_lbl, obj_p in (('single', obj_s5), ('parallel', obj_p5)):
+            for kind in ('dir', 'fifo', 'socket'):
+                d = work / f'side-{kind}-{mode_lbl}'
+                d.mkdir()
+                out_p = d / 'prog'
+                side_p = d / 'prog.provenance'
+                out_p.write_bytes(b'OLD-OUT-SPECIAL-SIDE')
+                make_special(kind, side_p)
+                for extra in ([], ['--strip-all'], ['--provenance=sidecar'], ['--provenance=embed']):
+                    check_special_refused(
+                        f'sidecar-{kind}-{mode_lbl}-{extra}',
+                        side_p,
+                        [str(linker), '-nostdlib', '--gc-sections', *extra, '-o', str(out_p), str(obj_p)],
+                        d,
+                        ['prog', 'prog.provenance'],
+                        out_sentinel=(out_p, b'OLD-OUT-SPECIAL-SIDE'),
+                    )
+        if os.geteuid() == 0:
+            for mode_lbl, obj_p in (('single', obj_s5), ('parallel', obj_p5)):
+                d = work / f'side-chr-{mode_lbl}'
+                d.mkdir()
+                out_p = d / 'prog'
+                side_p = d / 'prog.provenance'
+                out_p.write_bytes(b'OLD-OUT-CHR-SIDE')
+                make_special('chr', side_p)
+                for extra in ([], ['--strip-all'], ['--provenance=sidecar'], ['--provenance=embed']):
+                    check_special_refused(
+                        f'sidecar-chr-mknod-{mode_lbl}-{extra}',
+                        side_p,
+                        [str(linker), '-nostdlib', '--gc-sections', *extra, '-o', str(out_p), str(obj_p)],
+                        d,
+                        ['prog', 'prog.provenance'],
+                        out_sentinel=(out_p, b'OLD-OUT-CHR-SIDE'),
+                    )
+        else:
+            skips.append('sidecar-chr-mknod(not-root)')
+
+        # 6. Ordinary relink removes an old sidecar left behind by an earlier --provenance=sidecar link.
+        for mode_lbl, obj_p in (('single', obj_s5), ('parallel', obj_p5)):
+            for relink_extra in ([], ['--strip-all']):
+                d = work / f'relink-sidecar-{mode_lbl}-{len(relink_extra)}'
+                d.mkdir()
+                out_p = d / 'prog'
+                side_p = d / 'prog.provenance'
+                r_prov = subprocess.run(
+                    [str(linker), '-nostdlib', '--gc-sections', '--provenance=sidecar', '-o', str(out_p), str(obj_p)],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                assert r_prov.returncode == 0, (mode_lbl, 'seed sidecar', r_prov.stderr)
+                assert side_p.is_file(), (mode_lbl, 'expected seed sidecar')
+                v1 = subprocess.run([str(linker), 'verify', str(out_p)], capture_output=True, text=True, timeout=60)
+                assert v1.returncode == 0, v1.stderr
+
+                r_ord = subprocess.run(
+                    [str(linker), '-nostdlib', '--gc-sections', *relink_extra, '-o', str(out_p), str(obj_p)],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                assert r_ord.returncode == 0, (mode_lbl, relink_extra, r_ord.stderr)
+                assert not side_p.exists(), (mode_lbl, relink_extra, 'old sidecar was not removed on ordinary relink')
+                v2 = subprocess.run([str(linker), 'verify', str(out_p)], capture_output=True, text=True, timeout=60)
+                assert v2.returncode == 0, v2.stderr
+                assert sorted(os.listdir(d)) == ['prog'], (mode_lbl, relink_extra, sorted(os.listdir(d)))
+
+    skip_note = f'{len(skips)} SKIP ({", ".join(skips)})' if skips else '0 SKIP'
+    print(
+        'temp-file-edge: exclusive temp, ro-dir fallback, refusal cleanup, worker fallback, '
+        f'special target/sidecar refusals, and relink sidecar removal passed; {skip_note}'
+    )
 
 
 if __name__ == '__main__':
