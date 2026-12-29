@@ -1,0 +1,364 @@
+//! member: false
+
+use front
+use resolve
+use writer
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+fn push_sym(
+    mut out: List[byte],
+    name: int,
+    info: int,
+    other: int,
+    shndx: int,
+    value: u64,
+    size: u64,
+) {
+    push_le(mut out, name as u64, 4)
+    (mut out).push(info as byte)
+    (mut out).push(other as byte)
+    push_le(mut out, shndx as u64, 2)
+    push_le(mut out, value, 8)
+    push_le(mut out, size, 8)
+}
+
+fn push_rela(mut out: List[byte], off: u64, sym: u64, kind: u64, addend: u64) {
+    push_le(mut out, off, 8)
+    push_le(mut out, sym << 32 | kind, 8)
+    push_le(mut out, addend, 8)
+}
+
+// Build an ET_REL object with _start in .text.tls_bad containing a TLSLD (20) or TLSGD (19)
+// relocation with addend -4 at offset 4 over NOP bytes (invalid TLS prefix).
+fn write_bad_tls_prefix_obj(path: str, kind: u64) -> () ! {Bad(str)} {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let nm_text = shstr.len
+    push_bytes(mut shstr, ".text.tls_bad")
+    (mut shstr).push(0 as byte)
+    let nm_rtext = shstr.len
+    push_bytes(mut shstr, ".rela.text.tls_bad")
+    (mut shstr).push(0 as byte)
+    let nm_tdata = shstr.len
+    push_bytes(mut shstr, ".tdata")
+    (mut shstr).push(0 as byte)
+    let nm_shstr = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let nm_sym = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let nm_str = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    // 16 NOP bytes: neither TLSGD (66 48 8d 3d) nor TLSLD (48 8d 3d) prefix.
+    var text_bytes = List[byte]()
+    for _ in 0..16 { (mut text_bytes).push(144 as byte) }
+    let tdata_bytes: List[byte] = [
+        1 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+    ]
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    let s_start = strtab.len
+    push_bytes(mut strtab, "_start")
+    (mut strtab).push(0 as byte)
+    let s_t = strtab.len
+    push_bytes(mut strtab, "t")
+    (mut strtab).push(0 as byte)
+
+    var symtab = List[byte]()
+    push_sym(mut symtab, 0, 0, 0, 0, 0, 0)
+    push_sym(mut symtab, s_start, 18, 0, 1, 0, text_bytes.len as u64)
+    push_sym(mut symtab, s_t, 22, 0, 3, 0, 8)
+
+    var rtext = List[byte]()
+    // addend = -4 (0xfffffffffffffffc)
+    push_rela(mut rtext, 4, 2, kind, 18446744073709551612)
+
+    let text_off: int = 64
+    let tdata_off = text_off + text_bytes.len
+    let rtext_off = tdata_off + tdata_bytes.len
+    let shstr_off = rtext_off + rtext.len
+    let sym_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let str_off = sym_off + symtab.len
+    let shoff = (str_off + strtab.len + 7) / 8 * 8
+
+    var out = List[byte]()
+    (mut out).push(127 as byte)
+    push_bytes(mut out, "ELF")
+    (mut out).push(2 as byte)
+    (mut out).push(1 as byte)
+    (mut out).push(1 as byte)
+    for _ in 0..9 { (mut out).push(0 as byte) }
+    push_le(mut out, 1, 2)
+    push_le(mut out, 62, 2)
+    push_le(mut out, 1, 4)
+    push_le(mut out, 0, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, shoff as u64, 8)
+    push_le(mut out, 0, 4)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 0, 2)
+    push_le(mut out, 64, 2)
+    push_le(mut out, 7, 2)
+    push_le(mut out, 4, 2)
+    for b in text_bytes { (mut out).push(b) }
+    for b in tdata_bytes { (mut out).push(b) }
+    for b in rtext { (mut out).push(b) }
+    for b in shstr { (mut out).push(b) }
+    while out.len < sym_off { (mut out).push(0 as byte) }
+    for b in symtab { (mut out).push(b) }
+    for b in strtab { (mut out).push(b) }
+    while out.len < shoff { (mut out).push(0 as byte) }
+
+    push_shdr(mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut out, nm_text, 1, 6, text_off, text_bytes.len, 0, 0, 16, 0)
+    push_shdr(mut out, nm_rtext, 4, 0, rtext_off, rtext.len, 5, 1, 8, 24)
+    push_shdr(mut out, nm_tdata, 1, 1027, tdata_off, tdata_bytes.len, 0, 0, 8, 0)
+    push_shdr(mut out, nm_shstr, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut out, nm_sym, 2, 0, sym_off, symtab.len, 6, 1, 8, 24)
+    push_shdr(mut out, nm_str, 3, 0, str_off, strtab.len, 0, 0, 1, 0)
+    fs_write_bytes(path, out) else |_| { return Bad("cannot write tls fixture") }
+}
+
+// Build an ET_REL object with an SHT_GROUP (17) section whose flag, link, info, and member word
+// are controlled directly; pad_bytes > 114688 exercises parse_object_large.
+fn write_group_obj(
+    path: str,
+    grp_flag: u64,
+    grp_member: u64,
+    grp_link: int,
+    grp_info: int,
+    pad_bytes: int,
+) -> () ! {Bad(str)} {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let nm_text = shstr.len
+    push_bytes(mut shstr, ".text")
+    (mut shstr).push(0 as byte)
+    let nm_grp = shstr.len
+    push_bytes(mut shstr, ".data")
+    (mut shstr).push(0 as byte)
+    let nm_pad = shstr.len
+    push_bytes(mut shstr, ".debug_pad")
+    (mut shstr).push(0 as byte)
+    let nm_shstr = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let nm_sym = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let nm_str = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    let has_pad = pad_bytes > 0
+    let shstr_idx = if has_pad then 4 else 3
+    let sym_idx = shstr_idx + 1
+    let str_idx = shstr_idx + 2
+    let shnum = str_idx + 1
+
+    let text_bytes: List[byte] = [195 as byte]
+    var grp_bytes = List[byte]()
+    push_le(mut grp_bytes, grp_flag, 4)
+    push_le(mut grp_bytes, grp_member, 4)
+
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    let s_start = strtab.len
+    push_bytes(mut strtab, "_start")
+    (mut strtab).push(0 as byte)
+
+    var symtab = List[byte]()
+    push_sym(mut symtab, 0, 0, 0, 0, 0, 0)
+    push_sym(mut symtab, s_start, 18, 0, 1, 0, text_bytes.len as u64)
+
+    let text_off: int = 64
+    let grp_off = text_off + text_bytes.len
+    let pad_off = grp_off + grp_bytes.len
+    let shstr_off = pad_off + pad_bytes
+    let sym_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let str_off = sym_off + symtab.len
+    let shoff = (str_off + strtab.len + 7) / 8 * 8
+
+    var head = List[byte]()
+    (mut head).push(127 as byte)
+    push_bytes(mut head, "ELF")
+    (mut head).push(2 as byte)
+    (mut head).push(1 as byte)
+    (mut head).push(1 as byte)
+    for _ in 0..9 { (mut head).push(0 as byte) }
+    push_le(mut head, 1, 2)
+    push_le(mut head, 62, 2)
+    push_le(mut head, 1, 4)
+    push_le(mut head, 0, 8)
+    push_le(mut head, 0, 8)
+    push_le(mut head, shoff as u64, 8)
+    push_le(mut head, 0, 4)
+    push_le(mut head, 64, 2)
+    push_le(mut head, 0, 2)
+    push_le(mut head, 0, 2)
+    push_le(mut head, 64, 2)
+    push_le(mut head, shnum as u64, 2)
+    push_le(mut head, shstr_idx as u64, 2)
+    for b in text_bytes { (mut head).push(b) }
+    for b in grp_bytes { (mut head).push(b) }
+
+    var tail = List[byte]()
+    for b in shstr { (mut tail).push(b) }
+    while shstr_off + tail.len < sym_off { (mut tail).push(0 as byte) }
+    for b in symtab { (mut tail).push(b) }
+    for b in strtab { (mut tail).push(b) }
+    while shstr_off + tail.len < shoff { (mut tail).push(0 as byte) }
+
+    let real_link = if grp_link < 0 then sym_idx else grp_link
+    push_shdr(mut tail, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut tail, nm_text, 1, 6, text_off, text_bytes.len, 0, 0, 16, 0)
+    push_shdr(mut tail, nm_grp, 17, 0, grp_off, grp_bytes.len, real_link, grp_info, 4, 4)
+    if has_pad { push_shdr(mut tail, nm_pad, 1, 0, pad_off, pad_bytes, 0, 0, 1, 0) }
+    push_shdr(mut tail, nm_shstr, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut tail, nm_sym, 2, 0, sym_off, symtab.len, str_idx, 1, 8, 24)
+    push_shdr(mut tail, nm_str, 3, 0, str_off, strtab.len, 0, 0, 1, 0)
+
+    let fd = fs_create(path) else |_| { return Bad("cannot create group fixture") }
+    defer fs_close(fd) else |_| {}
+    fs_write_chunk(fd, head) else |_| { return Bad("cannot write group head") }
+    if has_pad {
+        let zeros = "\0".repeat(pad_bytes).bytes()
+        fs_write_chunk(fd, zeros) else |_| { return Bad("cannot write group pad") }
+    }
+    fs_write_chunk(fd, tail) else |_| { return Bad("cannot write group tail") }
+}
+
+fn attempt_link(args: List[str]) -> str {
+    let plan = front.parse(args) else |e| match e {
+        Bad(why) => { return why },
+    }
+    copy region linking {
+        var msg = ""
+        for _ in 0..1 {
+            var state = resolve.empty()
+            defer resolve.finish(state)
+            resolve.run_link_in(mut state, plan, linking) else |e| match e {
+                Bad(why) => { msg = why; break },
+            }
+            resolve.settle(mut state)
+            if plan.strip != "all" { resolve.visibility(mut state) }
+            writer.link_in(state, plan, "ligature test", linking) else |e| match e {
+                Bad(why) => { msg = why; break },
+            }
+        }
+        msg
+    }
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let obj = "target/refusal-msg-parity.o"
+    let out = "target/refusal-msg-parity.elf"
+    defer fs_remove(obj) else |_| {}
+    defer fs_remove(out) else |_| {}
+    defer fs_remove("{out}.provenance") else |_| {}
+
+    // 4a. R_X86_64_TLSLD (20) invalid prefix must omit "(psABI 11.1)", matching base and
+    //     provenance path; R_X86_64_TLSGD (19) invalid prefix must keep "(psABI 11.1)".
+    write_bad_tls_prefix_obj(obj, 20)?
+    let want_ld = "unrecognized TLSLD prefix at {obj}:.text.tls_bad+4 type 20"
+    let ld_def = attempt_link(["-nostdlib", "-o", out, obj])
+    if ld_def != want_ld { eprint("TLSLD default: got={ld_def}; want={want_ld}") }
+    assert(ld_def == want_ld)
+    let ld_strip = attempt_link(["-nostdlib", "--gc-sections", "--strip-all", "-o", out, obj])
+    if ld_strip != want_ld { eprint("TLSLD strip-all: got={ld_strip}; want={want_ld}") }
+    assert(ld_strip == want_ld)
+    let ld_prov = attempt_link(["-nostdlib", "--provenance=sidecar", "-o", out, obj])
+    assert(ld_prov == want_ld)
+
+    write_bad_tls_prefix_obj(obj, 19)?
+    let want_gd = "unrecognized TLSGD prefix at {obj}:.text.tls_bad+4 type 19 (psABI 11.1)"
+    assert(attempt_link(["-nostdlib", "-o", out, obj]) == want_gd)
+    assert(attempt_link(["-nostdlib", "--provenance=sidecar", "-o", out, obj]) == want_gd)
+
+    // 4b. SHT_GROUP with invalid signature (link=0 or info out of range) AND invalid member index
+    //     must report "missing COMDAT signature" before "invalid COMDAT member" on both small
+    //     (parse_object_entry) and large (> 112 KiB, parse_object_large) objects.
+    for pad in [0, 120000] {
+        // link=0, member=0 (mimics a .data/.debug_info section retyped to SHT_GROUP)
+        write_group_obj(obj, 1, 0, 0, 0, pad)?
+        let g1 = attempt_link(["-nostdlib", "-o", out, obj])
+        if g1 != "missing COMDAT signature" {
+            eprint("pad={pad} link=0 member=0: got={g1}; want=missing COMDAT signature")
+        }
+        assert(g1 == "missing COMDAT signature")
+        assert(
+            attempt_link(["-nostdlib", "--gc-sections", "--strip-all", "-o", out, obj]) ==
+                "missing COMDAT signature",
+        )
+
+        // link=symtab, info=99 (outside symtab), member=99999 (invalid member)
+        write_group_obj(obj, 1, 99999, -1, 99, pad)?
+        let g2 = attempt_link(["-nostdlib", "-o", out, obj])
+        if g2 != "missing COMDAT signature" {
+            eprint("pad={pad} bad info: got={g2}; want=missing COMDAT signature")
+        }
+        assert(g2 == "missing COMDAT signature")
+
+        // Valid signature (link=symtab, info=1), invalid member=99999 -> "invalid COMDAT member"
+        write_group_obj(obj, 1, 99999, -1, 1, pad)?
+        assert(attempt_link(["-nostdlib", "-o", out, obj]) == "invalid COMDAT member")
+
+        // Invalid flag=2 still reports "unknown SHT_GROUP flags" before signature/member checks
+        write_group_obj(obj, 2, 99999, 0, 0, pad)?
+        assert(attempt_link(["-nostdlib", "-o", out, obj]) == "unknown SHT_GROUP flags")
+    }
+
+    print("refusal-message-parity: TLSLD prefix and COMDAT signature-vs-member rows passed; 0 SKIP")
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
