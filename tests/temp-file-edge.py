@@ -21,13 +21,13 @@ Covers:
 """
 import argparse
 import contextlib
+import errno
 import os
 import pathlib
 import socket
 import stat
 import struct
 import subprocess
-import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -409,7 +409,15 @@ def main():
         #    device, socket) must be refused before anything is opened, moved, or written, and
         #    must remain completely unchanged by inode and mode.
         skips = []
-        can_mknod = sys.platform == 'linux' and os.geteuid() == 0
+        # Linux lets every user create the empty 0:0 character device, also in a rootless
+        # container. Where a system or a file system refuses it, those rows are skipped by name.
+        mknod_refused = ''
+        probe = work / 'chr-probe'
+        try:
+            os.mknod(probe, stat.S_IFCHR | 0o600, os.makedev(0, 0))
+            probe.unlink()
+        except OSError as e:
+            mknod_refused = errno.errorcode.get(e.errno, str(e.errno))
 
         def make_special(kind, path):
             if kind == 'dir':
@@ -422,7 +430,6 @@ def main():
                 with contextlib.chdir(path.parent), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                     sock.bind(path.name)
             elif kind == 'chr':
-                # A 0:0 character device can be created by root in a rootless container.
                 os.mknod(path, stat.S_IFCHR | 0o600, os.makedev(0, 0))
             else:
                 raise AssertionError(kind)
@@ -464,7 +471,7 @@ def main():
                 d = work / name
                 d.mkdir()
                 target = d / 'target'
-                if kind == 'chr' and not can_mknod:
+                if kind == 'chr' and mknod_refused:
                     target = pathlib.Path('/dev/null')
                     assert stat.S_ISCHR(target.stat().st_mode)
                 else:
@@ -545,7 +552,7 @@ def main():
                         d,
                         ['prog'],
                     )
-            # /dev/null is always a real character device on Linux even when not root.
+            # /dev/null is always a real character device, whatever mknod allows.
             dev_null = pathlib.Path('/dev/null')
             assert stat.S_ISCHR(os.lstat(dev_null).st_mode)
             for extra in ([], ['--strip-all'], ['--provenance=sidecar']):
@@ -556,7 +563,7 @@ def main():
                     None,
                     None,
                 )
-        if can_mknod:
+        if not mknod_refused:
             for mode_lbl, obj_p in (('single', obj_s5), ('parallel', obj_p5)):
                 d = work / f'out-chr-{mode_lbl}'
                 d.mkdir()
@@ -571,7 +578,7 @@ def main():
                         ['prog'],
                     )
         else:
-            skips.append('output-chr-mknod(not-root)')
+            skips.append(f'output-chr-mknod({mknod_refused})')
 
         # 5b. Special files at OUTPUT.provenance (dir, fifo, socket, plus char device)
         for mode_lbl, obj_p in (('single', obj_s5), ('parallel', obj_p5)):
@@ -591,7 +598,7 @@ def main():
                         ['prog', 'prog.provenance'],
                         out_sentinel=(out_p, b'OLD-OUT-SPECIAL-SIDE'),
                     )
-        if can_mknod:
+        if not mknod_refused:
             for mode_lbl, obj_p in (('single', obj_s5), ('parallel', obj_p5)):
                 d = work / f'side-chr-{mode_lbl}'
                 d.mkdir()
@@ -609,7 +616,7 @@ def main():
                         out_sentinel=(out_p, b'OLD-OUT-CHR-SIDE'),
                     )
         else:
-            skips.append('sidecar-chr-mknod(not-root)')
+            skips.append(f'sidecar-chr-mknod({mknod_refused})')
 
         # 6. Ordinary relink removes an old sidecar left behind by an earlier --provenance=sidecar link.
         for mode_lbl, obj_p in (('single', obj_s5), ('parallel', obj_p5)):
