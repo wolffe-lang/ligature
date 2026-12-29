@@ -1,0 +1,48 @@
+//! member: false
+
+use writer
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| { return Bad("cannot create target directory") }
+    let root = "target/move-output-aside-{os_pid()}"
+    fs_create_dir(root) else |_| { return Bad("cannot create witness directory") }
+    defer fs_remove_dir_all(root) else |_| {}
+    let output = "{root}/output"
+    let aside = "{root}/output.old"
+
+    fs_write_text(output, "regular output") else |_| { return Bad("cannot write fixture") }
+    let regular = writer.move_output_aside(output, aside)?
+    let saved = fs_read_text(aside) else |_| ""
+    if !regular || fs_exists(output) || saved != "regular output" {
+        return Bad("regular output was not moved aside")
+    }
+    fs_remove(aside) else |_| { return Bad("cannot remove regular fixture") }
+
+    // Exercise the move itself with a special entry already at the destination.
+    // No subprocess or timing hook is required to test the post-move guard.
+    fs_create_dir(output) else |_| { return Bad("cannot create directory fixture") }
+    fs_write_text("{output}/keep", "directory contents") else |_| {
+        return Bad("cannot write fixture")
+    }
+    var refusal = ""
+    let moved = writer.move_output_aside(output, aside) else |e| match e {
+        Bad(why) => { refusal = why; false },
+    }
+    let restored = fs_read_text("{output}/keep") else |_| ""
+    if moved ||
+        refusal != "cannot write {output}" ||
+        restored != "directory contents" ||
+        fs_exists(aside) {
+        return Bad(
+            "displaced-output-directory: moved={moved}, refusal={refusal}, restored={restored}",
+        )
+    }
+    print("PASS displaced-output-directory")
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(why) => { eprint("FAIL {why}"); return 1 },
+    }
+    0
+}

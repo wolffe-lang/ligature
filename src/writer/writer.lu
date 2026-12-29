@@ -1415,6 +1415,12 @@ fn unused_sibling_seq(base_path: str, suffix: str, start_seq: int) -> int {
     tf.seq
 }
 
+/// Move the existing output aside, returning false if the rename did not happen.
+pub fn move_output_aside(path: str, aside: str) -> bool ! {Bad(str)} {
+    fs_rename(path, aside) else |_| { return false }
+    true
+}
+
 /// Build and write a static ET_EXEC, naming `linker` in .comment; `verify_output` re-reads it
 /// before success is reported.
 pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
@@ -1868,8 +1874,12 @@ fn link_body_in_mode(
                 let old_seq = unused_sibling_seq(p.output, ".ligature.old", tmp_seq)
                 if old_seq >= 0 {
                     let old_path = "{p.output}.{os_pid()}.{old_seq}.ligature.old"
-                    var moved_old = true
-                    fs_rename(p.output, old_path) else |_| { moved_old = false }
+                    let moved_old = move_output_aside(p.output, old_path) else |e| match e {
+                        Bad(why) => {
+                            fs_remove(tmp_path) else |_| {}
+                            return Bad(why)
+                        },
+                    }
                     if moved_old {
                         fs_rename(tmp_path, p.output) else |_| {
                             fs_rename(old_path, p.output) else |_| {}
