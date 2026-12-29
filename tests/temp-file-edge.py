@@ -16,16 +16,18 @@ Covers:
    pass 2 and report the earlier TLS addend refusal, matching --provenance=sidecar).
 5. Special files at OUTPUT and OUTPUT.provenance (directory, named pipe, character device,
    socket) are refused before anything is opened, moved, or written and left unchanged by inode
-   and mode.
+   and mode. Default links also refuse output symlinks to those file kinds, preserving the links.
 6. Ordinary relink removes an old sidecar left behind by an earlier --provenance=sidecar link.
 """
 import argparse
+import contextlib
 import os
 import pathlib
 import socket
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -407,6 +409,7 @@ def main():
         #    device, socket) must be refused before anything is opened, moved, or written, and
         #    must remain completely unchanged by inode and mode.
         skips = []
+        can_mknod = sys.platform == 'linux' and os.geteuid() == 0
 
         def make_special(kind, path):
             if kind == 'dir':
@@ -415,13 +418,12 @@ def main():
             elif kind == 'fifo':
                 os.mkfifo(path)
             elif kind == 'socket':
-                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                try:
-                    sock.bind(str(path))
-                finally:
-                    sock.close()
+                # AF_UNIX limits the encoded bind name, not the checkout's full path.
+                with contextlib.chdir(path.parent), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                    sock.bind(path.name)
             elif kind == 'chr':
-                os.mknod(path, stat.S_IFCHR | 0o600, os.makedev(1, 3))
+                # A 0:0 character device can be created by root in a rootless container.
+                os.mknod(path, stat.S_IFCHR | 0o600, os.makedev(0, 0))
             else:
                 raise AssertionError(kind)
 
@@ -454,6 +456,80 @@ def main():
         obj_s5.write_bytes(build_debug_obj(dbg_kind=1, extra_dbg=0))
         obj_p5.write_bytes(build_debug_obj(dbg_kind=1, extra_dbg=4))
 
+        # Report both paths for every kind even when an earlier row fails.
+        failed = False
+        for mode_lbl, obj_p in (('single', obj_s5), ('parallel', obj_p5)):
+            for kind in ('dir', 'fifo', 'socket', 'chr'):
+                name = f'output-symlink-{kind}-{mode_lbl}'
+                d = work / name
+                d.mkdir()
+                target = d / 'target'
+                if kind == 'chr' and not can_mknod:
+                    target = pathlib.Path('/dev/null')
+                    assert stat.S_ISCHR(target.stat().st_mode)
+                else:
+                    make_special(kind, target)
+                out = d / 'prog'
+                dest = target.name if target.parent == d else str(target)
+                out.symlink_to(dest)
+                before = out.lstat()
+                target_before = target.stat()
+                entries = sorted(os.listdir(d))
+                res = subprocess.run(
+                    [str(linker), '-nostdlib', '-o', str(out), str(obj_p)],
+                    capture_output=True, text=True, timeout=15,
+                )
+                after = out.lstat() if os.path.lexists(out) else None
+                intact = (
+                    after is not None and stat.S_ISLNK(after.st_mode)
+                    and (after.st_ino, after.st_mode) == (before.st_ino, before.st_mode)
+                    and os.readlink(out) == dest
+                )
+                target_after = target.stat()
+                target_intact = (target_after.st_ino, target_after.st_mode) == (
+                    target_before.st_ino, target_before.st_mode,
+                )
+                if kind == 'dir':
+                    target_intact = target_intact and (target / 'keep').read_bytes() == b'KEEP'
+                if (
+                    res.returncode == 1 and res.stderr == f'ligature: cannot write {out}\n'
+                    and intact and target_intact and sorted(os.listdir(d)) == entries
+                ):
+                    print(f'PASS {name}')
+                else:
+                    print(f'FAIL {name}: exit={res.returncode} stderr={res.stderr!r} '
+                          f'link-intact={intact} target-intact={target_intact}')
+                    failed = True
+        if failed:
+            raise SystemExit(1)
+
+        # A regular or missing target keeps the existing semantics: default links
+        # replace the symlink, while in-place links write through it.
+        for flags in ([], ['--strip-all']):
+            for existing in (False, True):
+                d = work / f'out-symlink-control-{len(flags)}-{existing}'
+                d.mkdir()
+                out = d / 'prog'
+                target = d / 'target'
+                if existing:
+                    target.write_bytes(b'KEEP')
+                out.symlink_to(target.name)
+                res = subprocess.run(
+                    [str(linker), '-nostdlib', *flags, '-o', str(out), str(obj_s5)],
+                    capture_output=True, text=True, timeout=15,
+                )
+                assert res.returncode == 0, (flags, existing, res.returncode, res.stderr)
+                assert out.is_symlink() == bool(flags), (flags, existing, out)
+                if flags:
+                    assert os.readlink(out) == target.name
+                    assert target.read_bytes().startswith(b'\x7fELF')
+                elif existing:
+                    assert target.read_bytes() == b'KEEP'
+                else:
+                    assert not target.exists()
+                assert out.read_bytes().startswith(b'\x7fELF')
+        print('PASS output-symlink-regular-and-missing')
+
         # 5a. Special files at OUTPUT (dir, fifo, socket, plus char device)
         for mode_lbl, obj_p in (('single', obj_s5), ('parallel', obj_p5)):
             for kind in ('dir', 'fifo', 'socket'):
@@ -480,7 +556,7 @@ def main():
                     None,
                     None,
                 )
-        if os.geteuid() == 0:
+        if can_mknod:
             for mode_lbl, obj_p in (('single', obj_s5), ('parallel', obj_p5)):
                 d = work / f'out-chr-{mode_lbl}'
                 d.mkdir()
@@ -515,7 +591,7 @@ def main():
                         ['prog', 'prog.provenance'],
                         out_sentinel=(out_p, b'OLD-OUT-SPECIAL-SIDE'),
                     )
-        if os.geteuid() == 0:
+        if can_mknod:
             for mode_lbl, obj_p in (('single', obj_s5), ('parallel', obj_p5)):
                 d = work / f'side-chr-{mode_lbl}'
                 d.mkdir()
