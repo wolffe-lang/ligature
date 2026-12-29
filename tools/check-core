@@ -50,5 +50,6 @@ python3 -I tests/strip.py
 python3 -I tests/strip-oracles.py
 python3 -I tests/archive-many-symbols-edge.py
 python3 -I tests/debug-rela-chunk-edge.py
+python3 -I tests/gc-discarded-chunk-edge.py
 # Read the public runtime too; it is glibc-targeted, not the PAX runtime.
 tools/check-runtime
