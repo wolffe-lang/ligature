@@ -1,0 +1,394 @@
+//! member: false
+
+use binary
+use elf
+use front
+use resolve
+use writer
+
+fn push_bytes(mut out: List[byte], text: str) {
+    for b in text.bytes() { (mut out).push(b) }
+}
+
+fn push_le(mut out: List[byte], value: u64, width: int) {
+    var n = value
+    for _ in 0..width { (mut out).push((n & 255) as int as byte); n = n >> 8 }
+}
+
+fn push_shdr(
+    mut out: List[byte],
+    name: int,
+    kind: int,
+    flags: u64,
+    off: int,
+    size: int,
+    link: int,
+    info: int,
+    align: int,
+    entsize: int,
+) {
+    push_le(mut out, name as u64, 4)
+    push_le(mut out, kind as u64, 4)
+    push_le(mut out, flags, 8)
+    push_le(mut out, 0, 8)
+    push_le(mut out, off as u64, 8)
+    push_le(mut out, size as u64, 8)
+    push_le(mut out, link as u64, 4)
+    push_le(mut out, info as u64, 4)
+    push_le(mut out, align as u64, 8)
+    push_le(mut out, entsize as u64, 8)
+}
+
+fn push_sym(
+    mut out: List[byte],
+    name: int,
+    info: int,
+    other: int,
+    shndx: int,
+    value: u64,
+    size: u64,
+) {
+    push_le(mut out, name as u64, 4)
+    (mut out).push(info as byte)
+    (mut out).push(other as byte)
+    push_le(mut out, shndx as u64, 2)
+    push_le(mut out, value, 8)
+    push_le(mut out, size, 8)
+}
+
+fn push_rela(mut out: List[byte], off: u64, sym: u64, kind: u64, addend: u64) {
+    push_le(mut out, off, 8)
+    push_le(mut out, sym << 32 | kind, 8)
+    push_le(mut out, addend, 8)
+}
+
+// Build an ET_REL object with .text, .data, .tdata, and .debug_info:
+//   1: .text (_start, referencing v and t so .data and .tdata stay live under --gc-sections)
+//   2: .rela.text
+//   3: .data (v)
+//   4: .tdata (t, STT_TLS)
+//   5: .debug_info (24 bytes; offset 0: R_X86_64_64(v), offset 8: dbg_kind(target_sym))
+//   6: .rela.debug_info
+//   7..7+2*extra_dbg-1: optional extra .debug_line + .rela.debug_line (to trigger parallel worker)
+//   shstrtab, symtab, strtab
+fn write_dbg_kind_obj(
+    path: str,
+    dbg_sym: u64,
+    dbg_kind: u64,
+    extra_dbg: int,
+    extra_sz: int,
+) -> () ! {Bad(str)} {
+    var shstr = List[byte]()
+    (mut shstr).push(0 as byte)
+    let nm_text = shstr.len
+    push_bytes(mut shstr, ".text")
+    (mut shstr).push(0 as byte)
+    let nm_rtext = shstr.len
+    push_bytes(mut shstr, ".rela.text")
+    (mut shstr).push(0 as byte)
+    let nm_data = shstr.len
+    push_bytes(mut shstr, ".data")
+    (mut shstr).push(0 as byte)
+    let nm_tdata = shstr.len
+    push_bytes(mut shstr, ".tdata")
+    (mut shstr).push(0 as byte)
+    let nm_dinfo = shstr.len
+    push_bytes(mut shstr, ".debug_info")
+    (mut shstr).push(0 as byte)
+    let nm_rdinfo = shstr.len
+    push_bytes(mut shstr, ".rela.debug_info")
+    (mut shstr).push(0 as byte)
+    let nm_dline = shstr.len
+    push_bytes(mut shstr, ".debug_line")
+    (mut shstr).push(0 as byte)
+    let nm_rdline = shstr.len
+    push_bytes(mut shstr, ".rela.debug_line")
+    (mut shstr).push(0 as byte)
+    let nm_shstr = shstr.len
+    push_bytes(mut shstr, ".shstrtab")
+    (mut shstr).push(0 as byte)
+    let nm_sym = shstr.len
+    push_bytes(mut shstr, ".symtab")
+    (mut shstr).push(0 as byte)
+    let nm_str = shstr.len
+    push_bytes(mut shstr, ".strtab")
+    (mut shstr).push(0 as byte)
+
+    let shstr_idx = 7 + 2 * extra_dbg
+    let sym_idx = shstr_idx + 1
+    let str_idx = shstr_idx + 2
+    let shnum = str_idx + 1
+
+    // .text: lea v(%rip), %rax; mov $t@tpoff, %ecx; xor %edi,%edi; mov $60,%eax; syscall
+    let text_bytes: List[byte] = [
+        72 as byte,
+        141 as byte,
+        5 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        185 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        49 as byte,
+        255 as byte,
+        184 as byte,
+        60 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        15 as byte,
+        5 as byte,
+        195 as byte,
+        144 as byte,
+        144 as byte,
+    ]
+    let data_bytes: List[byte] = [
+        1 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+    ]
+    let tdata_bytes: List[byte] = [
+        7 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+        0 as byte,
+    ]
+    var dinfo_bytes = List[byte]()
+    for _ in 0..24 { (mut dinfo_bytes).push(0 as byte) }
+
+    // Symtab: 0=null, 1=_start (sec 1), 2=v (sec 3), 3=t (STT_TLS, sec 4)
+    var strtab = List[byte]()
+    (mut strtab).push(0 as byte)
+    let s_start = strtab.len
+    push_bytes(mut strtab, "_start")
+    (mut strtab).push(0 as byte)
+    let s_v = strtab.len
+    push_bytes(mut strtab, "v")
+    (mut strtab).push(0 as byte)
+    let s_t = strtab.len
+    push_bytes(mut strtab, "t")
+    (mut strtab).push(0 as byte)
+
+    var symtab = List[byte]()
+    push_sym(mut symtab, 0, 0, 0, 0, 0, 0)
+    push_sym(mut symtab, s_start, 18, 0, 1, 0, text_bytes.len as u64)
+    push_sym(mut symtab, s_v, 17, 0, 3, 0, 8)
+    push_sym(mut symtab, s_t, 22, 0, 4, 0, 8)
+
+    var rtext = List[byte]()
+    push_rela(mut rtext, 3, 2, 2, 18446744073709551612)
+    push_rela(mut rtext, 8, 3, 23, 0)
+
+    var rdinfo = List[byte]()
+    push_rela(mut rdinfo, 0, 2, 1, 0)
+    push_rela(mut rdinfo, 8, dbg_sym, dbg_kind, 0)
+
+    var rdline = List[byte]()
+    push_rela(mut rdline, 0, 2, 1, 3)
+
+    let text_off: int = 64
+    let data_off = text_off + text_bytes.len
+    let tdata_off = data_off + data_bytes.len
+    let dinfo_off = tdata_off + tdata_bytes.len
+    let rtext_off = dinfo_off + dinfo_bytes.len
+    let rdinfo_off = rtext_off + rtext.len
+    var cur = rdinfo_off + rdinfo.len
+    var extra_offs = List[int]()
+    var extra_roffs = List[int]()
+    for _ in 0..extra_dbg {
+        (mut extra_offs).push(cur)
+        cur += extra_sz
+        (mut extra_roffs).push(cur)
+        cur += rdline.len
+    }
+    let shstr_off = cur
+    let sym_off = (shstr_off + shstr.len + 7) / 8 * 8
+    let str_off = sym_off + symtab.len
+    let shoff = (str_off + strtab.len + 7) / 8 * 8
+
+    var head = List[byte]()
+    (mut head).push(127 as byte)
+    push_bytes(mut head, "ELF")
+    (mut head).push(2 as byte)
+    (mut head).push(1 as byte)
+    (mut head).push(1 as byte)
+    for _ in 0..9 { (mut head).push(0 as byte) }
+    push_le(mut head, 1, 2)
+    push_le(mut head, 62, 2)
+    push_le(mut head, 1, 4)
+    push_le(mut head, 0, 8)
+    push_le(mut head, 0, 8)
+    push_le(mut head, shoff as u64, 8)
+    push_le(mut head, 0, 4)
+    push_le(mut head, 64, 2)
+    push_le(mut head, 0, 2)
+    push_le(mut head, 0, 2)
+    push_le(mut head, 64, 2)
+    push_le(mut head, shnum as u64, 2)
+    push_le(mut head, shstr_idx as u64, 2)
+    for b in text_bytes { (mut head).push(b) }
+    for b in data_bytes { (mut head).push(b) }
+    for b in tdata_bytes { (mut head).push(b) }
+    for b in dinfo_bytes { (mut head).push(b) }
+    for b in rtext { (mut head).push(b) }
+    for b in rdinfo { (mut head).push(b) }
+
+    var tail = List[byte]()
+    for b in shstr { (mut tail).push(b) }
+    while shstr_off + tail.len < sym_off { (mut tail).push(0 as byte) }
+    for b in symtab { (mut tail).push(b) }
+    for b in strtab { (mut tail).push(b) }
+    while shstr_off + tail.len < shoff { (mut tail).push(0 as byte) }
+
+    push_shdr(mut tail, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    push_shdr(mut tail, nm_text, 1, 6, text_off, text_bytes.len, 0, 0, 16, 0)
+    push_shdr(mut tail, nm_rtext, 4, 0, rtext_off, rtext.len, sym_idx, 1, 8, 24)
+    push_shdr(mut tail, nm_data, 1, 3, data_off, data_bytes.len, 0, 0, 8, 0)
+    push_shdr(mut tail, nm_tdata, 1, 1027, tdata_off, tdata_bytes.len, 0, 0, 8, 0)
+    push_shdr(mut tail, nm_dinfo, 1, 0, dinfo_off, dinfo_bytes.len, 0, 0, 1, 0)
+    push_shdr(mut tail, nm_rdinfo, 4, 0, rdinfo_off, rdinfo.len, sym_idx, 5, 8, 24)
+    for i in 0..extra_dbg {
+        let d_si = 7 + 2 * i
+        push_shdr(mut tail, nm_dline, 1, 0, extra_offs[i], extra_sz, 0, 0, 1, 0)
+        push_shdr(mut tail, nm_rdline, 4, 0, extra_roffs[i], rdline.len, sym_idx, d_si, 8, 24)
+    }
+    push_shdr(mut tail, nm_shstr, 3, 0, shstr_off, shstr.len, 0, 0, 1, 0)
+    push_shdr(mut tail, nm_sym, 2, 0, sym_off, symtab.len, str_idx, 1, 8, 24)
+    push_shdr(mut tail, nm_str, 3, 0, str_off, strtab.len, 0, 0, 1, 0)
+
+    let fd = fs_create(path) else |_| { return Bad("cannot create fixture") }
+    defer fs_close(fd) else |_| {}
+    fs_write_chunk(fd, head) else |_| { return Bad("cannot write head") }
+    if extra_dbg > 0 {
+        let zeros = "\0".repeat(extra_sz).bytes()
+        for _ in 0..extra_dbg {
+            fs_write_chunk(fd, zeros) else |_| { return Bad("cannot write extra debug") }
+            fs_write_chunk(fd, rdline) else |_| { return Bad("cannot write extra rela") }
+        }
+    }
+    fs_write_chunk(fd, tail) else |_| { return Bad("cannot write tail") }
+}
+
+fn attempt_link(args: List[str]) -> str {
+    let plan = front.parse(args) else |e| match e {
+        Bad(why) => { return why },
+    }
+    copy region linking {
+        var msg = ""
+        for _ in 0..1 {
+            var state = resolve.empty()
+            defer resolve.finish(state)
+            resolve.run_link_in(mut state, plan, linking) else |e| match e {
+                Bad(why) => { msg = why; break },
+            }
+            resolve.settle(mut state)
+            if plan.strip != "all" { resolve.visibility(mut state) }
+            writer.link_in(state, plan, "ligature test", linking) else |e| match e {
+                Bad(why) => { msg = why; break },
+            }
+        }
+        msg
+    }
+}
+
+fn read_sec(out_path: str, want_name: str) -> List[byte] ! {Bad(str)} {
+    let fd = fs_open(out_path) else |_| { return Bad("cannot open output") }
+    defer fs_close(fd) else |_| {}
+    let sz = fs_size(out_path) else |_| { return Bad("cannot stat output") }
+    let input = binary.Input { fd: fd, base: 0, size: sz }
+    let img = elf.parse(input)?
+    let shstr = elf.shstrtab(input, img)?
+    for sec in img.sections {
+        let nm = str_from_utf8(elf.name_from(img, shstr, sec)?) else ""
+        if nm == want_name { return binary.read(input, sec.off, sec.size)? }
+    }
+    Bad("missing section {want_name}")
+}
+
+fn witness() -> () ! {Bad(str)} {
+    fs_create_dir_all("target") else |_| {}
+    let obj = "target/dbg-reloc-kinds.o"
+    let out = "target/dbg-reloc-kinds.elf"
+    let out_prov = "target/dbg-reloc-kinds-prov.elf"
+    defer fs_remove(obj) else |_| {}
+    defer fs_remove(out) else |_| {}
+    defer fs_remove(out_prov) else |_| {}
+    defer fs_remove("{out_prov}.provenance") else |_| {}
+
+    let sentinel: List[byte] = [83 as byte, 69 as byte, 78 as byte, 84 as byte]
+
+    // 1. Kinds 9 (GOTPCREL), 22 (GOTTPOFF), and 42 (REX_GOTPCRELX) in .debug_info must link
+    //    cleanly against both normal symbol v (2) and TLS symbol t (3), allocating identical .got
+    //    and .debug_info bytes as the non-deferred provenance path.
+    for sym_idx in [2, 3] {
+        for kind in [9, 22, 42] {
+            write_dbg_kind_obj(obj, sym_idx as u64, kind as u64, 0, 0)?
+            let err = attempt_link(["-nostdlib", "--gc-sections", "-o", out, obj])
+            if err.len != 0 { eprint("sym={sym_idx} kind={kind}: unexpected err={err}") }
+            assert(err == "")
+            writer.verify_output(out)?
+
+            let perr = attempt_link(
+                ["-nostdlib", "--gc-sections", "--provenance=sidecar", "-o", out_prov, obj],
+            )
+            assert(perr == "")
+            let d_fast = read_sec(out, ".debug_info")?
+            let d_prov = read_sec(out_prov, ".debug_info")?
+            assert(d_fast.len == d_prov.len)
+            for i in 0..d_fast.len { assert(d_fast[i] == d_prov[i]) }
+            let g_fast = read_sec(out, ".got")?
+            let g_prov = read_sec(out_prov, ".got")?
+            assert(g_fast.len == 8)
+            assert(g_fast.len == g_prov.len)
+            for i in 0..g_fast.len { assert(g_fast[i] == g_prov[i]) }
+        }
+    }
+
+    // 2. Parallel worker path (>= 4 deferred atoms, >= 256 KiB total) with kind 9 in .debug_info
+    //    must cleanly fall back and link with identical .got and .debug_info bytes.
+    write_dbg_kind_obj(obj, 2, 9, 4, 70000)?
+    let werr = attempt_link(["-nostdlib", "--gc-sections", "-o", out, obj])
+    if werr.len != 0 { eprint("parallel worker kind 9: unexpected err={werr}") }
+    assert(werr == "")
+    writer.verify_output(out)?
+    let g_par = read_sec(out, ".got")?
+    assert(g_par.len == 8)
+
+    // 3. Kinds 19 (TLSGD) and 20 (TLSLD) with addend 0 in .debug_info must report the exact
+    //    TLS addend refusal message (not "unsupported R_X86_64 relocation") and leave sentinel.
+    for sym_idx in [2, 3] {
+        for kind in [19, 20] {
+            write_dbg_kind_obj(obj, sym_idx as u64, kind as u64, 0, 0)?
+            fs_write_bytes(out, sentinel) else |_| { return Bad("cannot write sentinel") }
+            let got = attempt_link(["-nostdlib", "--gc-sections", "-o", out, obj])
+            let want = "unsupported TLS addend at {obj}:.debug_info+8 type {kind} (psABI 4.5)"
+            if got != want { eprint("sym={sym_idx} kind={kind}: got={got}; want={want}") }
+            assert(got == want)
+            let after = fs_read_bytes(out) else |_| { return Bad("cannot read sentinel") }
+            assert(after.len == sentinel.len)
+            for i in 0..sentinel.len { assert(after[i] == sentinel[i]) }
+        }
+    }
+
+    print("debug-reloc-kinds: kinds 9, 19, 20, 22, 42 in .debug_info verified; 0 SKIP")
+}
+
+fn main() -> int {
+    witness() else |e| match e {
+        Bad(message) => { eprint(message); return 1 },
+    }
+    0
+}
