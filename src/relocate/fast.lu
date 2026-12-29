@@ -588,7 +588,7 @@ pub fn object_fast(
                     }
                 } else {
                     if !matches(original[k], begin, [72, 141, 61]) {
-                        return Bad("unrecognized TLSLD prefix at {site(l, s, ri)} (psABI 11.1)")
+                        return Bad("unrecognized TLSLD prefix at {site(l, s, ri)}")
                     }
                     if !matches(original[k], begin + 7, [232]) {
                         if !matches(original[k], begin + 7, [255, 21]) {

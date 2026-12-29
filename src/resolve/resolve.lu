@@ -1294,9 +1294,15 @@ fn parse_object_large(
                             (mut grp_fail).push("unknown SHT_GROUP flags")
                             break
                         }
+                        let glink = image.sections[sk].link
+                        let ginfo = image.sections[sk].info
+                        if group_signature(symbol_base, image, glink, ginfo) < 0 {
+                            (mut grp_fail).push("missing COMDAT signature")
+                            break
+                        }
                         (mut grp_flags).push(flag as int)
-                        (mut grp_links).push(image.sections[sk].link)
-                        (mut grp_infos).push(image.sections[sk].info)
+                        (mut grp_links).push(glink)
+                        (mut grp_infos).push(ginfo)
                         (mut grp_starts).push(grp_members.len)
                         for j in 1..sz / 4 {
                             let member = binary.u32_at(grp_raw, base + j * 4) as int
@@ -1827,9 +1833,20 @@ fn parse_object_entry(
                         grp_failed = true
                         break
                     }
+                    let glink = sec.link
+                    let ginfo = sec.info
+                    if glink < 0 ||
+                        glink >= symbol_base.len ||
+                        symbol_base[glink] < 0 ||
+                        ginfo < 0 ||
+                        ginfo >= sections[glink].size / 24 {
+                        (mut failure).push("missing COMDAT signature")
+                        grp_failed = true
+                        break
+                    }
                     (mut grp_flags).push(flag as int)
-                    (mut grp_links).push(sec.link)
-                    (mut grp_infos).push(sec.info)
+                    (mut grp_links).push(glink)
+                    (mut grp_infos).push(ginfo)
                     (mut grp_starts).push(grp_members.len)
                     for j in 1..sec.size / 4 {
                         let member = binary.u32_at(whole, gbase + j * 4) as int
