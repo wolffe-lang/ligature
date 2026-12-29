@@ -58,18 +58,21 @@ fn execute(args: List[str]) -> () ! {Bad(str)} {
     // concurrently with closing input descriptors and verifying the new executable — joining
     // before the link region frees its mappings so region teardown runs single-threaded.
     if plan.strip == "none" && plan.provenance == "none" {
-        let old_path = "{plan.output}.ligature.old"
-        var has_old = false
+        let out_path = plan.output
+        let pid = os_pid()
         let problem = copy region clean_r {
             var p_err = ""
             scope clean {
                 p_err = copy region linking {
                     var err = ""
-                    has_old = linked_keep_old(plan, linking, old_path) else |e| match e {
-                        Bad(message) => { err = message; false },
+                    let old_seq = linked_keep_old(plan, linking) else |e| match e {
+                        Bad(message) => { err = message; -1 },
                     }
-                    if err.len == 0 && has_old {
-                        in clean_r { clean.spawn(fn() { fs_remove(old_path) else |_| {} }) }
+                    if err.len == 0 && old_seq >= 0 {
+                        in clean_r {
+                            let rm_path = "{out_path}.{pid}.{old_seq}.ligature.old"
+                            clean.spawn(fn() { fs_remove(rm_path) else |_| {} })
+                        }
                     }
                     err
                 }
@@ -144,13 +147,13 @@ fn linked(plan: front.Plan, out_reg: region) -> () ! {Bad(str)} {
     writer.link_in(state, plan, "ligature {VERSION}", out_reg)?
 }
 
-fn linked_keep_old(plan: front.Plan, out_reg: region, old_path: str) -> bool ! {Bad(str)} {
+fn linked_keep_old(plan: front.Plan, out_reg: region) -> int ! {Bad(str)} {
     var state = resolve.empty()
     defer resolve.finish(state)
     resolve.run_link_in(mut state, plan, out_reg)?
     resolve.settle(mut state)
     resolve.visibility(mut state)
-    writer.link_keep_old_in(state, plan, "ligature {VERSION}", old_path, out_reg)?
+    writer.link_keep_old_in(state, plan, "ligature {VERSION}", out_reg)?
 }
 
 // The link's refusal as a value, or "" when it wrote its output.

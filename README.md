@@ -61,7 +61,10 @@ and extraction paths; `--dependencies SYMBOL` shows section relocation causes an
 `--discarded SECTION` shows selected-input discard reasons. Ambiguous locals require `--input MEMBER_ORDINAL`. Unknown options and unsupported formats
 fail by name on stderr. ELF32, big-endian ELF, REL relocations, BSD archives, thin archives and extended
 ELF numbering are not supported. The reader uses bounded positional reads,
-not memory mapping. `src/` is one Wolf package; Python and shell are test and
+not memory mapping. When the output directory is writable, default links write
+through an exclusive sibling temporary file and rename it into place, so a
+symbolic or hard link at the output path is replaced and not written through.
+`src/` is one Wolf package; Python and shell are test and
 oracle automation, not the linker implementation.
 
 `archive OUTPUT OBJECT...` creates a deterministic GNU/SysV archive, including

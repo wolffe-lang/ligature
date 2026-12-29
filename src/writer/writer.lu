@@ -1368,13 +1368,60 @@ fn sidecar(
 
 fn emit_text(mut out: List[byte], text: str) { for b in text.bytes() { (mut out).push(b) } }
 
+struct TempFile { fd: int, path: str, seq: int }
+
+// Exclusively create a sibling temporary file `{base_path}.{pid}.{seq}{suffix}` using
+// O_CREAT|O_EXCL (mode 4), advancing the counter when a candidate name is already taken.
+// Returns fd = -1 when the directory refuses creation so the caller can write in place.
+fn create_tmp_exclusive(base_path: str, suffix: str, start_seq: int) -> TempFile {
+    let pid = os_pid()
+    var seq = start_seq
+    loop {
+        let cand = "{base_path}.{pid}.{seq}{suffix}"
+        var taken = false
+        let fd = fs_open_mode(cand, 4) else |e| match e {
+            exists => { taken = true; -1 },
+            not_found => -1,
+            denied => -1,
+            invalid => -1,
+            io => -1,
+        }
+        if fd >= 0 { return TempFile { fd: fd, path: cand, seq: seq } }
+        if !taken { return TempFile { fd: -1, path: "", seq: seq } }
+        seq += 1
+    }
+}
+
+// Find an unused sibling sequence number for `{base_path}.{pid}.{seq}{suffix}` without leaving
+// an existing target file behind, so `fs_rename(p.output, old_path)` is a non-overwriting rename
+// (avoiding ext4 auto_da_alloc flush) while still never clobbering a user-owned file or symlink.
+fn unused_sibling_seq(base_path: str, suffix: str, start_seq: int) -> int {
+    let pid = os_pid()
+    let cand = "{base_path}.{pid}.{start_seq}{suffix}"
+    var missing = false
+    let fd = fs_open_mode(cand, 16) else |e| match e {
+        not_found => { missing = true; -1 },
+        invalid => -1,
+        denied => -1,
+        exists => -1,
+        io => -1,
+    }
+    if missing { return start_seq }
+    if fd >= 0 { fs_close(fd) else |_| {} }
+    let tf = create_tmp_exclusive(base_path, suffix, start_seq)
+    if tf.fd < 0 { return -1 }
+    fs_close(tf.fd) else |_| {}
+    fs_remove(tf.path) else |_| {}
+    tf.seq
+}
+
 /// Build and write a static ET_EXEC, naming `linker` in .comment; `verify_output` re-reads it
 /// before success is reported.
 pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
     var failure = List[str]()
     region link_r {
-        let _ = link_body_in(s, p, linker, "", link_r) else |e| match e {
-            Bad(why) => { (mut failure).push(copy why); false },
+        let _ = link_body_in(s, p, linker, false, link_r) else |e| match e {
+            Bad(why) => { (mut failure).push(copy why); -1 },
         }
     }
     if failure.len > 0 { return Bad(failure[0]) }
@@ -1383,64 +1430,44 @@ pub fn link(s: resolve.State, p: front.Plan, linker: str) -> () ! {Bad(str)} {
 /// Build and write a static ET_EXEC inside `out_reg`, avoiding redundant section copies when
 /// loading coalesced input spans.
 pub fn link_in(s: resolve.State, p: front.Plan, linker: str, out_reg: region) -> () ! {Bad(str)} {
-    let _ = link_body_in(s, p, linker, "", out_reg)?
+    let _ = link_body_in(s, p, linker, false, out_reg)?
 }
 
-/// Build and write a static ET_EXEC; when `old_path` is non-empty and an existing output is
-/// replaced on the streamed deferred path, rename the previous output to `old_path` and return
-/// `true` so the caller can unlink it concurrently with closing input descriptors and output
-/// verification (before freeing the link region).
-pub fn link_keep_old(s: resolve.State, p: front.Plan, linker: str, old_path: str) -> bool ! {
+/// Build and write a static ET_EXEC inside `out_reg`; when an existing output is replaced on the
+/// streamed deferred path, rename the previous output to `{p.output}.{pid}.{seq}.ligature.old`
+/// and return `seq` (or `-1` if none was displaced) so the caller can unlink it concurrently.
+pub fn link_keep_old_in(s: resolve.State, p: front.Plan, linker: str, out_reg: region) -> int ! {
     Bad(str),
 } {
-    var failure = List[str]()
-    var has_old = false
-    region link_r {
-        has_old = link_body_in(s, p, linker, old_path, link_r) else |e| match e {
-            Bad(why) => { (mut failure).push(copy why); false },
-        }
-    }
-    if failure.len > 0 { return Bad(failure[0]) }
-    has_old
-}
-
-/// Build and write a static ET_EXEC inside `out_reg`, renaming any displaced output to `old_path`.
-pub fn link_keep_old_in(
-    s: resolve.State,
-    p: front.Plan,
-    linker: str,
-    old_path: str,
-    out_reg: region,
-) -> bool ! {Bad(str)} {
-    link_body_in(s, p, linker, old_path, out_reg)?
+    link_body_in(s, p, linker, true, out_reg)?
 }
 
 fn link_body_in(
     s: resolve.State,
     p: front.Plan,
     linker: str,
-    old_path: str,
+    keep_old: bool,
     out_reg: region,
-) -> bool ! {Bad(str)} {
-    let has_old = link_body_in_mode(s, p, linker, old_path, out_reg, true) else |e| match e {
+) -> int ! {Bad(str)} {
+    let displaced = link_body_in_mode(s, p, linker, keep_old, out_reg, true) else |e| match e {
         Bad(why) => {
             if why == "__ligature_defer_fallback__" {
-                return link_body_in_mode(s, p, linker, old_path, out_reg, false)?
+                return link_body_in_mode(s, p, linker, keep_old, out_reg, false)?
             }
             return Bad(why)
         },
     }
-    has_old
+    displaced
 }
 
 fn link_body_in_mode(
     s: resolve.State,
     p: front.Plan,
     linker: str,
-    old_path: str,
+    keep_old: bool,
     out_reg: region,
     allow_defer_debug: bool,
-) -> bool ! {Bad(str)} {
+) -> int ! {Bad(str)} {
     // Provenance is recorded only when asked for (sidecar or embed). With none, the link makes no
     // patch rows, retained relocations, input digests, manifest, note, sidecar or seal.
     let recording = p.provenance != "none"
@@ -1486,12 +1513,14 @@ fn link_body_in_mode(
             total_def_work += l.atoms[ai].size +
                 s.objects[oi].image.sections[l.deferred_sec[k]].size * 2
         }
-        // Write to a sibling temp path so any relocation error never touches an existing output
-        // sentinel, then rename atomically once both halves succeed. When `cache_all_ok`, launch
-        // the deferred debug worker immediately using extracted atom metadata (no `l` capture) so
-        // non-debug relocation, GOT fill, `members_by_offset`, and symbol-table construction
-        // overlap with the worker.
-        let tmp_path = "{p.output}.ligature.tmp"
+        // Write to an exclusively created sibling temp path so any relocation error never
+        // touches an existing output sentinel, then rename atomically once both halves succeed.
+        // If the directory refuses temp creation, fall back to the in-place non-deferred path.
+        // When `cache_all_ok`, launch the deferred debug worker immediately using extracted atom
+        // metadata (no `l` capture) so non-debug relocation, GOT fill, `members_by_offset`, and
+        // symbol-table construction overlap with the worker.
+        var tmp_path = ""
+        var tmp_seq: int = 0
         var worker_owned = List[byte]()
         var w_objs = List[int]()
         var w_secs = List[int]()
@@ -1503,9 +1532,19 @@ fn link_body_in_mode(
         var fd: int = -1
         var fd2: int = -1
         if cache_all_ok && entryid >= 0 && l.deferred_obj.len >= 4 && total_def_work >= 262144 {
-            fd = fs_create(tmp_path) else |_| -1
+            let tf = create_tmp_exclusive(p.output, ".ligature.tmp", 0)
+            if tf.fd < 0 { return Bad("__ligature_defer_fallback__") }
+            fd = tf.fd
+            tmp_path = tf.path
+            tmp_seq = tf.seq
             if fd >= 0 {
-                fd2 = fs_open_mode(tmp_path, 3) else |_| -1
+                fd2 = fs_open_mode(tmp_path, 19) else |e| match e {
+                    invalid => fs_open_mode(tmp_path, 3) else |_| -1,
+                    not_found => -1,
+                    denied => -1,
+                    exists => -1,
+                    io => -1,
+                }
                 if fd2 >= 0 {
                     // Bucket only live deferred atoms by non-alloc output section (skipping the
                     // full ~15k-atom `members_by_offset` pass until `main` runs inside `scope par`).
@@ -1696,6 +1735,7 @@ fn link_body_in_mode(
                 fs_close(fd) else |_| {}
                 fs_remove(tmp_path) else |_| {}
                 fd = -1
+                tmp_path = ""
             }
             relocate.prepare(l, s)?
             var rfail = List[str]()
@@ -1734,7 +1774,11 @@ fn link_body_in_mode(
                     if vfail.len > 0 { return Bad(vfail[0]) }
                 }
             }
-            fd = fs_create(tmp_path) else |_| { return Bad("cannot write {p.output}") }
+            let tf = create_tmp_exclusive(p.output, ".ligature.tmp", 0)
+            if tf.fd < 0 { return Bad("__ligature_defer_fallback__") }
+            fd = tf.fd
+            tmp_path = tf.path
+            tmp_seq = tf.seq
             var written = sink(false, fd)
             let no_worker = List[byte]()
             let members = provenance.members_by_offset(l)
@@ -1784,28 +1828,37 @@ fn link_body_in_mode(
             fs_remove(tmp_path) else |_| {}
             return Bad("cannot mark {p.output} executable")
         }
-        // Unlink any pre-existing output before rename so ext4 does not trigger a synchronous
-        // data-ordered auto_da_alloc flush on overwrite; failures above left p.output untouched.
-        if old_path.len != 0 {
-            var has_old = true
-            fs_rename(p.output, old_path) else |_| { has_old = false }
-            fs_rename(tmp_path, p.output) else |_| {
-                if has_old { fs_rename(old_path, p.output) else |_| {} }
-                fs_remove(tmp_path) else |_| {}
-                return Bad("cannot write {p.output}")
+        // Move any pre-existing output aside to an exclusively claimed sibling before renaming so
+        // ext4 does not trigger a synchronous auto_da_alloc flush on overwrite; failures above
+        // left p.output and any existing sidecar untouched.
+        if keep_old {
+            let existing_sz = fs_size(p.output) else |_| -1
+            if existing_sz >= 0 {
+                let old_seq = unused_sibling_seq(p.output, ".ligature.old", tmp_seq)
+                if old_seq >= 0 {
+                    let old_path = "{p.output}.{os_pid()}.{old_seq}.ligature.old"
+                    var moved_old = true
+                    fs_rename(p.output, old_path) else |_| { moved_old = false }
+                    if moved_old {
+                        fs_rename(tmp_path, p.output) else |_| {
+                            fs_rename(old_path, p.output) else |_| {}
+                            fs_remove(tmp_path) else |_| {}
+                            return Bad("cannot write {p.output}")
+                        }
+                        // A sidecar left beside the output by an earlier link no longer describes it.
+                        fs_remove("{p.output}.provenance") else |_| {}
+                        return old_seq
+                    }
+                }
             }
-            // A sidecar left beside the output by an earlier link no longer describes it.
-            fs_remove("{p.output}.provenance") else |_| {}
-            return has_old
         }
-        fs_remove(p.output) else |_| {}
         fs_rename(tmp_path, p.output) else |_| {
             fs_remove(tmp_path) else |_| {}
             return Bad("cannot write {p.output}")
         }
         // A sidecar left beside the output by an earlier link no longer describes it.
         fs_remove("{p.output}.provenance") else |_| {}
-        return false
+        return -1
     }
     // Relocate object by object, attributing each object's patch rows from its pristine bytes;
     // those copies are freed with the object's region.
@@ -2036,7 +2089,7 @@ fn link_body_in_mode(
     if written.failed { return Bad("cannot write {p.output}") }
     if written.at != total { return Bad("output file write outside reserved span") }
     fs_set_mode(p.output, 493) else |_| { return Bad("cannot mark {p.output} executable") }
-    false
+    -1
 }
 
 /// Re-read a written executable with ligature's own reader and verify it: headers, tables,
