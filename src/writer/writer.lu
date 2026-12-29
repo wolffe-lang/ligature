@@ -1422,10 +1422,29 @@ fn link_body_in(
     old_path: str,
     out_reg: region,
 ) -> bool ! {Bad(str)} {
+    let has_old = link_body_in_mode(s, p, linker, old_path, out_reg, true) else |e| match e {
+        Bad(why) => {
+            if why == "__ligature_defer_fallback__" {
+                return link_body_in_mode(s, p, linker, old_path, out_reg, false)?
+            }
+            return Bad(why)
+        },
+    }
+    has_old
+}
+
+fn link_body_in_mode(
+    s: resolve.State,
+    p: front.Plan,
+    linker: str,
+    old_path: str,
+    out_reg: region,
+    allow_defer_debug: bool,
+) -> bool ! {Bad(str)} {
     // Provenance is recorded only when asked for (sidecar or embed). With none, the link makes no
     // patch rows, retained relocations, input digests, manifest, note, sidecar or seal.
     let recording = p.provenance != "none"
-    let defer_debug = !recording && p.strip == "none"
+    let defer_debug = allow_defer_debug && !recording && p.strip == "none"
     let lazy_gc = p.gc && !recording && resolve.aliases_acyclic(s)
     var l = layout.read_plan_gc(s, p.script.len != 0, p.strip != "none", defer_debug, lazy_gc)?
     l.hot = p.hot.len != 0
@@ -1741,6 +1760,11 @@ fn link_body_in(
         fs_close(fd) else |_| {
             fs_remove(tmp_path) else |_| {}
             return Bad("cannot write {p.output}")
+        }
+        if main_err == "__ligature_defer_fallback__" ||
+            worker_err == "__ligature_defer_fallback__" {
+            fs_remove(tmp_path) else |_| {}
+            return Bad("__ligature_defer_fallback__")
         }
         if main_err.len != 0 {
             fs_remove(tmp_path) else |_| {}

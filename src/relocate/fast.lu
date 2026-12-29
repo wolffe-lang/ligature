@@ -971,6 +971,9 @@ fn apply_deferred_entries(
         let off = binary.bounded(off_u, atom_size)?
         if width > atom_size - off { return Bad("relocation extends past section") }
         if !atom_live { continue }
+        if kind == 9 || kind == 19 || kind == 20 || kind == 22 || kind == 42 {
+            return Bad("__ligature_defer_fallback__")
+        }
         let sym = sym_base + sidx as int
         if !has_cache || flags[sym] > 1 as byte { return i }
         let fullvalue = addrs[sym]
@@ -1194,7 +1197,7 @@ fn apply_deferred_buf_direct(
             step,
             tls_end,
         )?
-        if miss >= 0 { return Bad("deferred relocation symbol outside cache") }
+        if miss >= 0 { return Bad("__ligature_defer_fallback__") }
         start += step
     }
 }
