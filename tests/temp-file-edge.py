@@ -16,7 +16,8 @@ Covers:
    pass 2 and report the earlier TLS addend refusal, matching --provenance=sidecar).
 5. Special files at OUTPUT and OUTPUT.provenance (directory, named pipe, character device,
    socket) are refused before anything is opened, moved, or written and left unchanged by inode
-   and mode. Default links also refuse output symlinks to those file kinds, preserving the links.
+   and mode, and so are output symlinks to those file kinds. An output symlink to a regular or a
+   missing file is written through and stays.
 6. Ordinary relink removes an old sidecar left behind by an earlier --provenance=sidecar link.
 """
 import argparse
@@ -28,6 +29,7 @@ import socket
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -165,7 +167,7 @@ def main():
         work = pathlib.Path(td)
 
         # 1. Existing OUTPUT.ligature.tmp & OUTPUT.ligature.old must never be touched;
-        #    symbolic and hard links at OUTPUT must be replaced rather than written through.
+        #    hard links at OUTPUT must be replaced rather than written through.
         for label, extra_dbg in (('single', 0), ('parallel', 4)):
             d = work / f'excl-{label}'
             d.mkdir()
@@ -177,33 +179,7 @@ def main():
             user_tmp.write_bytes(b'USER-OWNED-TMP')
             user_old.write_bytes(b'USER-OWNED-OLD')
 
-            # Symbolic link at OUTPUT
-            sym_target = d / 'sym_target'
-            sym_target.write_bytes(b'SYMLINK-TARGET-BYTES')
-            os.symlink(sym_target, out)
-            res = subprocess.run(
-                [str(linker), '-nostdlib', '--gc-sections', '-o', str(out), str(obj)],
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            assert res.returncode == 0, (label, 'symlink', res.returncode, res.stderr)
-            assert not out.is_symlink(), (label, 'symlink was written through instead of replaced')
-            assert sym_target.read_bytes() == b'SYMLINK-TARGET-BYTES'
-            assert user_tmp.read_bytes() == b'USER-OWNED-TMP', (label, 'user .ligature.tmp clobbered')
-            assert user_old.read_bytes() == b'USER-OWNED-OLD', (label, 'user .ligature.old clobbered')
-            ver = subprocess.run([str(linker), 'verify', str(out)], capture_output=True, text=True, timeout=60)
-            assert ver.returncode == 0, ver.stderr
-            assert sorted(os.listdir(d)) == [
-                'ok.o',
-                'prog',
-                'prog.ligature.old',
-                'prog.ligature.tmp',
-                'sym_target',
-            ], (label, 'unexpected temp left behind', sorted(os.listdir(d)))
-
             # Hard link at OUTPUT
-            out.unlink()
             hard_peer = d / 'hard_peer'
             hard_peer.write_bytes(b'HARDLINK-PEER-BYTES')
             os.link(hard_peer, out)
@@ -225,7 +201,6 @@ def main():
                 'prog',
                 'prog.ligature.old',
                 'prog.ligature.tmp',
-                'sym_target',
             ], (label, 'hardlink leftover files', sorted(os.listdir(d)))
 
         # 2. Writable output in a read-only directory (0555): links in place identically to a
@@ -507,35 +482,86 @@ def main():
                     print(f'FAIL {name}: exit={res.returncode} stderr={res.stderr!r} '
                           f'link-intact={intact} target-intact={target_intact}')
                     failed = True
+        # A symbolic link to a regular or a missing file is written through, whatever the options:
+        # the link stays, its target gets the program and the executable mode, and nothing else is
+        # left behind. A refused link leaves the target as it was.
+        obj_bad5 = work / 'special-bad.o'
+        obj_bad5.write_bytes(build_debug_obj(dbg_kind=0, extra_dbg=4))
+        own_stdout = '/proc/self/fd/1' if sys.platform == 'linux' else '/dev/fd/1'
+
+        def row(name, problems):
+            nonlocal failed
+            if problems:
+                failed = True
+                print(f'FAIL {name}: {"; ".join(problems)}')
+            else:
+                print(f'PASS {name}')
+
+        def run_link(flags, out, obj, **kw):
+            return subprocess.run(
+                [str(linker), '-nostdlib', *flags, '-o', str(out), str(obj)],
+                stderr=subprocess.PIPE, text=True, timeout=60, **{'stdout': subprocess.DEVNULL, **kw},
+            )
+
+        for mode_lbl, obj_p in (('single', obj_s5), ('parallel', obj_p5)):
+            for flags in ([], ['--strip-all']):
+                tag = f'{mode_lbl}-{"strip-all" if flags else "default"}'
+                plain = work / f'plain-{tag}'
+                res = run_link(flags, plain, obj_p)
+                assert res.returncode == 0, (tag, res.stderr)
+                want = plain.read_bytes()
+                for case in ('regular', 'missing', 'stdout'):
+                    d = work / f'link-{case}-{tag}'
+                    d.mkdir()
+                    out = d / 'prog'
+                    target = d / 'target'
+                    dest = own_stdout if case == 'stdout' else target.name
+                    out.symlink_to(dest)
+                    if case != 'missing':
+                        target.write_bytes(b'KEEP')
+                        target.chmod(0o640)
+                    before = out.lstat().st_ino
+                    problems = []
+                    if case == 'stdout':
+                        with target.open('w+b') as stream:
+                            res = run_link(flags, out, obj_p, stdout=stream)
+                    else:
+                        res = run_link(flags, out, obj_p)
+                    if res.returncode or res.stderr:
+                        problems.append(f'exit={res.returncode} stderr={res.stderr!r}')
+                    if not out.is_symlink() or os.readlink(out) != dest or out.lstat().st_ino != before:
+                        problems.append('the link was replaced')
+                    got = target.read_bytes() if target.exists() else None
+                    if got != want:
+                        problems.append(f'target holds {len(got) if got is not None else "nothing"}')
+                    elif stat.S_IMODE(target.stat().st_mode) != 0o755:
+                        problems.append(f'target mode {stat.S_IMODE(target.stat().st_mode):o}')
+                    if sorted(os.listdir(d)) != ['prog', 'target']:
+                        problems.append(f'entries {sorted(os.listdir(d))}')
+                    row(f'output-link-{case}-{tag}', problems)
+
+        d = work / 'link-refused'
+        d.mkdir()
+        (d / 'target').write_bytes(b'KEEP')
+        (d / 'prog').symlink_to('target')
+        res = run_link([], d / 'prog', obj_bad5)
+        problems = [] if res.returncode == 1 else [f'exit={res.returncode}']
+        if not (d / 'prog').is_symlink() or (d / 'target').read_bytes() != b'KEEP' or len(os.listdir(d)) != 2:
+            problems.append('link or target changed')
+        row('output-link-refused-input', problems)
+
+        d = work / 'link-nowhere'
+        d.mkdir()
+        (d / 'prog').symlink_to('no-directory/target')
+        res = run_link([], d / 'prog', obj_p5)
+        problems = []
+        if res.returncode != 1 or res.stderr != f'ligature: cannot write {d / "prog"}\n':
+            problems.append(f'exit={res.returncode} stderr={res.stderr!r}')
+        if os.listdir(d) != ['prog'] or not (d / 'prog').is_symlink():
+            problems.append('the link was replaced')
+        row('output-link-into-missing-directory', problems)
         if failed:
             raise SystemExit(1)
-
-        # A regular or missing target keeps the existing semantics: default links
-        # replace the symlink, while in-place links write through it.
-        for flags in ([], ['--strip-all']):
-            for existing in (False, True):
-                d = work / f'out-symlink-control-{len(flags)}-{existing}'
-                d.mkdir()
-                out = d / 'prog'
-                target = d / 'target'
-                if existing:
-                    target.write_bytes(b'KEEP')
-                out.symlink_to(target.name)
-                res = subprocess.run(
-                    [str(linker), '-nostdlib', *flags, '-o', str(out), str(obj_s5)],
-                    capture_output=True, text=True, timeout=15,
-                )
-                assert res.returncode == 0, (flags, existing, res.returncode, res.stderr)
-                assert out.is_symlink() == bool(flags), (flags, existing, out)
-                if flags:
-                    assert os.readlink(out) == target.name
-                    assert target.read_bytes().startswith(b'\x7fELF')
-                elif existing:
-                    assert target.read_bytes() == b'KEEP'
-                else:
-                    assert not target.exists()
-                assert out.read_bytes().startswith(b'\x7fELF')
-        print('PASS output-symlink-regular-and-missing')
 
         # 5a. Special files at OUTPUT (dir, fifo, socket, plus char device)
         for mode_lbl, obj_p in (('single', obj_s5), ('parallel', obj_p5)):
