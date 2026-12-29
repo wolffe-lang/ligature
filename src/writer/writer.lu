@@ -1416,9 +1416,13 @@ fn unused_sibling_seq(base_path: str, suffix: str, start_seq: int) -> int {
 }
 
 /// Move the existing output aside, returning false if the rename did not happen.
+/// After a successful move, inspect the moved entry without following symlinks.
 pub fn move_output_aside(path: str, aside: str) -> bool ! {Bad(str)} {
     fs_rename(path, aside) else |_| { return false }
-    true
+    let st = fs_lstat(aside) else |_| List[int]()
+    if st.len > 0 && (st[0] == 0 || st[0] == 3) { return true }
+    fs_rename(aside, path) else |_| { return Bad("cannot write {path}; could not restore {aside}") }
+    return Bad("cannot write {path}")
 }
 
 /// Build and write a static ET_EXEC, naming `linker` in .comment; `verify_output` re-reads it
