@@ -2955,7 +2955,7 @@ fn run_inner(mut s: State, p: front.Plan, out_reg: region) -> () ! {Bad(str)} {
                     List[byte](),
                     -1,
                     false,
-                    out_reg,
+                    ar_reg,
                 )?
                 if first < s.symbols.len {
                     (mut stk_cur).push(first)
