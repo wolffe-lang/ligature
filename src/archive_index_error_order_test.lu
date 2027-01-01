@@ -191,18 +191,20 @@ fn check_refusal(obj_path: str, ar_path: str, out_path: str, want: str) -> () ! 
     fs_write_bytes(out_path, sentinel) else |_| { return Bad("cannot write sentinel") }
     let plan = front.parse(["-nostdlib", "--gc-sections", "-o", out_path, obj_path, ar_path])?
 
+    let s1_reg = region()
     var s1 = resolve.empty()
     defer resolve.finish(s1)
     var err1 = ""
-    resolve.run_link(mut s1, plan) else |e| match e {
+    resolve.run_link(mut s1, plan, s1_reg) else |e| match e {
         Bad(msg) => { err1 = msg },
     }
     assert(err1 == want)
 
+    let s2_reg = region()
     var s2 = resolve.empty()
     defer resolve.finish(s2)
     var err2 = ""
-    resolve.run(mut s2, plan) else |e| match e {
+    resolve.run(mut s2, plan, s2_reg) else |e| match e {
         Bad(msg) => { err2 = msg },
     }
     assert(err2 == want)

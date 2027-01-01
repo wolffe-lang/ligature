@@ -210,7 +210,7 @@ fn measure_resolve(args: List[str]) -> (int, List[str]) ! {Bad(str)} {
         var state = resolve.empty()
         defer resolve.finish(state)
         for _ in 0..1 {
-            resolve.run_link(mut state, plan) else |e| match e {
+            resolve.run_link(mut state, plan, res_r) else |e| match e {
                 Bad(why) => { (mut failure).push(copy why); break },
             }
             for obj in state.objects { (mut labels).push(copy obj.label) }
@@ -287,9 +287,11 @@ fn witness() -> () ! {Bad(str)} {
 
     // Link end-to-end and verify executable output.
     let plan = front.parse(["-nostdlib", "--strip-all", "-o", out_path, main_path, lib1_path])?
+    let state_reg = region()
     var state = resolve.empty()
     defer resolve.finish(state)
-    resolve.run_link(mut state, plan)?
+    resolve.run_link(mut state, plan, state_reg)?
+    assert(region_bytes(state_reg) == 0)
     resolve.settle(mut state)
     writer.link(state, plan, "ligature test")?
     writer.verify_output(out_path)?

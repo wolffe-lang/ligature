@@ -206,9 +206,11 @@ fn witness() -> () ! {Bad(str)} {
     let img = elf.parse(f)?
     elf.walk(f, img, false)?
     let plan = front.parse(["-nostdlib", obj_path])?
+    let state_reg = region()
     var state = resolve.empty()
     defer resolve.finish(state)
-    resolve.run(mut state, plan)?
+    resolve.run(mut state, plan, state_reg)?
+    assert(region_bytes(state_reg) == 0)
     assert(state.objects.len == 1)
     assert(state.objects[0].names.len == shnum)
     assert(state.objects[0].names[1] == ".text.f0")

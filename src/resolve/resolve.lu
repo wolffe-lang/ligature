@@ -2516,20 +2516,22 @@ fn locate(p: front.Plan, token: str) -> str ! {Bad(str)} {
 }
 
 /// Resolve the ordered plan. Undefineds are retained for section GC and synthetic boundaries.
-pub fn run(mut s: State, p: front.Plan) -> () ! {Bad(str)} {
+/// `out_reg` must outlive `s`; `s` itself is built in the caller's current region.
+pub fn run(mut s: State, p: front.Plan, out_reg: region) -> () ! {Bad(str)} {
     s.strip_debug = p.strip != "none"
     s.skip_local_names = p.strip == "all" && !p.resolve_only && p.provenance == "none"
     s.canonical_sections = s.skip_local_names &&
         p.hot.len == 0 &&
         p.cold.len == 0 &&
         p.script.len == 0
-    run_inner(mut s, p)?
+    run_inner(mut s, p, out_reg)?
 }
 
 /// Resolve the ordered plan for a link invocation: also enables canonical merged section names
 /// (when no provenance or placement/kernel script needs raw suffixes) and retains small object
 /// buffers (<= 24 KiB) to avoid re-reading them during layout and load.
-pub fn run_link(mut s: State, p: front.Plan) -> () ! {Bad(str)} {
+/// `out_reg` must outlive `s`; `s` itself is built in the caller's current region.
+pub fn run_link(mut s: State, p: front.Plan, out_reg: region) -> () ! {Bad(str)} {
     s.strip_debug = p.strip != "none"
     s.skip_local_names = p.strip == "all" && !p.resolve_only && p.provenance == "none"
     s.canonical_sections = !p.resolve_only &&
@@ -2539,7 +2541,7 @@ pub fn run_link(mut s: State, p: front.Plan) -> () ! {Bad(str)} {
         p.script.len == 0
     s.cache_small_raw = !p.resolve_only && p.provenance == "none"
     s.record_pulls = p.resolve_only || p.provenance != "none"
-    run_inner(mut s, p)?
+    run_inner(mut s, p, out_reg)?
 }
 
 /// Resolve the ordered plan for a link invocation whose long-lived state lives in `out_reg`,
@@ -2829,7 +2831,7 @@ fn run_inner_in(mut s: State, p: front.Plan, out_reg: region) -> () ! {Bad(str)}
     if failure.len > 0 { return Bad(failure[0]) }
 }
 
-fn run_inner(mut s: State, p: front.Plan) -> () ! {Bad(str)} {
+fn run_inner(mut s: State, p: front.Plan, out_reg: region) -> () ! {Bad(str)} {
     s.has_common = false
     s.has_cold_sec = false
     if p.script.len != 0 {
@@ -2918,7 +2920,7 @@ fn run_inner(mut s: State, p: front.Plan) -> () ! {Bad(str)} {
                 magic,
                 0,
                 false,
-                ar_reg,
+                out_reg,
             )?
             if first < s.symbols.len {
                 (mut stk_cur).push(first)
@@ -2953,7 +2955,7 @@ fn run_inner(mut s: State, p: front.Plan) -> () ! {Bad(str)} {
                     List[byte](),
                     -1,
                     false,
-                    ar_reg,
+                    out_reg,
                 )?
                 if first < s.symbols.len {
                     (mut stk_cur).push(first)

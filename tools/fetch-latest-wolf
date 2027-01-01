@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Stage the newest released wolf beside the production pin, by the digests in wolf-toolchain.toml.
+
+The production pin builds and tests ligature. This one only checks that the newest release still
+accepts the same sources (tests/latest-wolf.py). Stages .wolf-bin/latest/{wolf,std}.
+"""
+import hashlib, pathlib, platform, shutil, tarfile, tempfile, tomllib, urllib.request
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+TARGETS = {('Darwin', 'arm64'): 'aarch64-apple-darwin', ('Linux', 'x86_64'): 'x86_64-unknown-linux-gnu',
+           ('Linux', 'aarch64'): 'aarch64-unknown-linux-gnu'}
+pin = tomllib.loads((ROOT / 'wolf-toolchain.toml').read_text())['wolf-latest']
+target = TARGETS[platform.system(), platform.machine()]
+base = f'wolf-{pin["version"]}-{target}'
+stage = ROOT / '.wolf-bin'
+stage.mkdir(exist_ok=True)
+with tempfile.TemporaryDirectory(prefix='fetch-latest-', dir=stage) as temp:
+    archive = pathlib.Path(temp) / 'release.tar.gz'
+    urllib.request.urlretrieve(f'https://github.com/{pin["repo"]}/releases/download/v{pin["version"]}/{base}.tar.gz', archive)
+    for _ in range(2):
+        with archive.open('rb') as stream:
+            actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if actual != pin[target]:
+            raise SystemExit(f'REFUSED {base}: {actual}')
+        print(base, actual, flush=True)
+    with tarfile.open(archive) as tf:
+        tf.extractall(temp, filter='data')
+    latest = stage / 'latest'
+    if latest.exists():
+        shutil.rmtree(latest)
+    (pathlib.Path(temp) / base).rename(latest)

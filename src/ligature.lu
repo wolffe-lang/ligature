@@ -47,9 +47,10 @@ fn execute(args: List[str]) -> () ! {Bad(str)} {
         front.musl(mut plan, root, unwind)?
     }
     if plan.resolve_only {
+        let state_reg = region()
         var state = resolve.empty()
         defer resolve.finish(state)
-        resolve.run(mut state, plan)?
+        resolve.run(mut state, plan, state_reg)?
         resolve.emit(state)
         return
     }

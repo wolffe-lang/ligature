@@ -31,6 +31,7 @@ On x86-64 Linux with a C toolchain and Python 3.12:
 
 ```sh
 tools/fetch-toolchain       # digest-verified wolf 0.2.38, lupin 0.1.60 and the release's musl runtime
+                            # and wolf 0.2.50, the newest release, for its checks only
 tools/fetch-bundle          # licensed, digest/MANIFEST-verified musl inputs and oracle controls
 tools/build
 target/ligature --version
@@ -127,7 +128,9 @@ refused by name, not compared with a stale census.
 
 ### Next compiler
 
-The production pin remains wolf 0.2.38. Separately, `candidate-wolf.toml` names
+The production pin remains wolf 0.2.38. `[wolf-latest]` in `wolf-toolchain.toml` names
+the newest release, 0.2.50. `tests/latest-wolf.py` has it check every program through
+memory checking, warnings denied, in each gate run; it builds nothing. Separately, `candidate-wolf.toml` names
 the release-workflow build of wolf `1add9bb36f08d4546f7c0882decd484685728794`
 (run 45097601683, `wolf 0.2.40+dev.1add9bb`) and its bundled std, with archive
 SHA-256 digests. `tools/fetch-candidate-wolf` stages that exact artifact, or the

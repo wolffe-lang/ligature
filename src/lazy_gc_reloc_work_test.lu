@@ -338,7 +338,7 @@ fn measure_link(obj_path: str, ar_path: str, out_path: str) -> int ! {Bad(str)} 
         for _ in 0..1 {
             var state = resolve.empty()
             defer resolve.finish(state)
-            resolve.run_link(mut state, plan) else |e| match e {
+            resolve.run_link(mut state, plan, linking) else |e| match e {
                 Bad(why) => { (mut failure).push(copy why); break },
             }
             resolve.settle(mut state)

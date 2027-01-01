@@ -132,7 +132,7 @@ fn witness() -> () ! {Bad(str)} {
         var state = resolve.empty()
         defer resolve.finish(state)
         for _ in 0..1 {
-            resolve.run(mut state, plan) else |e| match e {
+            resolve.run(mut state, plan, res_r) else |e| match e {
                 Bad(why) => { (mut failure).push(copy why); break },
             }
             assert(state.objects.len == 1)

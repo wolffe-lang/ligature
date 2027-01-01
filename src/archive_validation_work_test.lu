@@ -193,9 +193,10 @@ fn run_link_expect_err(entry_path: str, ar_path: str, out_path: str, needle: str
     for i in 0..sentinel.len { assert(after[i] == sentinel[i]) }
     // Check resolve.run (--resolve-only path)
     var refused_res = false
+    let rstate_reg = region()
     var rstate = resolve.empty()
     defer resolve.finish(rstate)
-    resolve.run(mut rstate, plan) else |e| match e {
+    resolve.run(mut rstate, plan, rstate_reg) else |e| match e {
         Bad(why) => {
             assert(why.contains(needle))
             refused_res = true
@@ -265,14 +266,22 @@ fn witness() -> () ! {Bad(str)} {
     let valid_plan = front.parse(
         ["-static", "-nostdlib", "--gc-sections", entry_path, ar_path, "-o", out_path],
     )?
+    var failure = List[str]()
     region ok_r {
-        var st = resolve.empty()
-        defer resolve.finish(st)
-        resolve.run_link_in(mut st, valid_plan, ok_r)?
-        resolve.settle(mut st)
-        resolve.visibility(mut st)
-        writer.link(st, valid_plan, "ligature test")?
+        for _ in 0..1 {
+            var st = resolve.empty()
+            defer resolve.finish(st)
+            resolve.run_link_in(mut st, valid_plan, ok_r) else |e| match e {
+                Bad(why) => { (mut failure).push(copy why); break },
+            }
+            resolve.settle(mut st)
+            resolve.visibility(mut st)
+            writer.link(st, valid_plan, "ligature test") else |e| match e {
+                Bad(why) => (mut failure).push(copy why),
+            }
+        }
     }
+    if failure.len > 0 { return Bad(failure[0]) }
     writer.verify_output(out_path)?
 
     // 2. Corrupted header trailer on an UNUSED member must be refused identically to inspect,
@@ -333,14 +342,22 @@ fn witness() -> () ! {Bad(str)} {
     //    index offset on the > 112 KiB path is still refused.
     let big_valid = build_two_member_archive(used, unused, 0, -1, "unused.o/", true)
     fs_write_bytes(ar_path, big_valid) else |_| { return Bad("cannot write big valid archive") }
+    var big_failure = List[str]()
     region big_ok_r {
-        var st = resolve.empty()
-        defer resolve.finish(st)
-        resolve.run_link_in(mut st, valid_plan, big_ok_r)?
-        resolve.settle(mut st)
-        resolve.visibility(mut st)
-        writer.link(st, valid_plan, "ligature test")?
+        for _ in 0..1 {
+            var st = resolve.empty()
+            defer resolve.finish(st)
+            resolve.run_link_in(mut st, valid_plan, big_ok_r) else |e| match e {
+                Bad(why) => { (mut big_failure).push(copy why); break },
+            }
+            resolve.settle(mut st)
+            resolve.visibility(mut st)
+            writer.link(st, valid_plan, "ligature test") else |e| match e {
+                Bad(why) => (mut big_failure).push(copy why),
+            }
+        }
     }
+    if big_failure.len > 0 { return Bad(big_failure[0]) }
     writer.verify_output(out_path)?
 
     let big_idx_size = 4 + 8 + "validation_used".len + 1 + 120000 + 1

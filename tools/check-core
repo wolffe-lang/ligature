@@ -9,6 +9,7 @@ export WOLF_STD=${WOLF_STD:-$PWD/.wolf-bin/std}
 wolf=${WOLF:-$PWD/.wolf-bin/wolf}
 python3 -I tests/sha256-source.py
 "$wolf" fmt --check src
+python3 -I tests/latest-wolf.py
 "$wolf" test --deny-warnings --json src
 # Native IO and malformed-file rows cannot be replaced by checked unit tests.
 tools/build

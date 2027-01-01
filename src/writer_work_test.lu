@@ -158,7 +158,7 @@ fn link_retained_bytes(obj_path: str, out_path: str) -> int ! {Bad(str)} {
         var state = resolve.empty()
         defer resolve.finish(state)
         for _ in 0..1 {
-            resolve.run(mut state, plan) else |e| match e {
+            resolve.run(mut state, plan, link_r) else |e| match e {
                 Bad(why) => { (mut failure).push(copy why); break },
             }
             resolve.visibility(mut state)

@@ -28,3 +28,5 @@ for name in ('wolf', 'lupin'):
         dest.symlink_to(f'{base}/std')
 # The same release's musl runtime, its own pin ([wolf-rt]); the link bundle keeps its own.
 subprocess.run([str(root / 'tools/fetch-musl-runtime')], check=True)
+# The newest release, for tests/latest-wolf.py only ([wolf-latest]).
+subprocess.run([str(root / 'tools/fetch-latest-wolf')], check=True)

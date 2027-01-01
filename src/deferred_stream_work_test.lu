@@ -170,7 +170,7 @@ fn measure_link_bytes(obj_paths: List[str], out_path: str) -> int ! {Bad(str)} {
         var state = resolve.empty()
         defer resolve.finish(state)
         for _ in 0..1 {
-            resolve.run(mut state, plan) else |e| match e {
+            resolve.run(mut state, plan, link_r) else |e| match e {
                 Bad(why) => { (mut failure).push(copy why); break },
             }
             resolve.settle(mut state)
@@ -235,9 +235,10 @@ fn witness() -> () ! {Bad(str)} {
     for k in 0..5 { (mut bad_argv).push(multi_objs[k]) }
     (mut bad_argv).push(bad_obj)
     let bad_plan = front.parse(bad_argv)?
+    let bad_state_reg = region()
     var bad_state = resolve.empty()
     defer resolve.finish(bad_state)
-    resolve.run(mut bad_state, bad_plan)?
+    resolve.run(mut bad_state, bad_plan, bad_state_reg)?
     resolve.settle(mut bad_state)
     var refused = false
     writer.link(bad_state, bad_plan, "ligature test") else |e| match e {
