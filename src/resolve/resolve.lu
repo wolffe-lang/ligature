@@ -2919,7 +2919,7 @@ fn run_inner(mut s: State, p: front.Plan, out_reg: region) -> () ! {Bad(str)} {
                 "",
                 magic,
                 0,
-                false,
+                true,
                 out_reg,
             )?
             if first < s.symbols.len {
