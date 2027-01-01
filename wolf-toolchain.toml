@@ -41,3 +41,13 @@ version = "0.2.38"
 repo = "wolffe-lang/wolf-lang"
 x86_64-unknown-linux-musl = "486f54735c18a352ae20eb7a7c2bbc3c7d245ca1be488841727d1e4ca6bfa125"
 libwolf_rt = "37252e1d0d97d917bc19e95f27d8304b8da3d31afd7a2120395e0c9a87bbc740"
+
+# The newest wolf release. It builds nothing here: tests/latest-wolf.py checks that it accepts
+# every program, so a release that refuses one is seen before the production pin moves.
+[wolf-latest]
+version = "0.2.50"
+repo = "wolffe-lang/wolf-lang"
+version_line = "wolf 0.2.50 (wolfgang, pin 4826c07)"
+aarch64-apple-darwin = "75a8c9cfe9c792fe6c66d44fc674350cdaf0ae3bb07a6acc28b12b4f6b77aae4"
+x86_64-unknown-linux-gnu = "20db0e27e79d825d08c262cebbca6e9d3272ca9c41bfab53cd735abc240cc6f2"
+aarch64-unknown-linux-gnu = "30ec10f54c922e83d97e50bee351d366acc137b7ae535d2e60d4e01634b082c1"
