@@ -257,9 +257,10 @@ fn witness() -> () ! {Bad(str)} {
     defer fs_remove(path) else |_| {}
 
     let plan = front.parse(["-nostdlib", "--gc-sections", "--defsym=alias_last=s63", path])?
+    let state_reg = region()
     var state = resolve.empty()
     defer resolve.finish(state)
-    resolve.run(mut state, plan)?
+    resolve.run(mut state, plan, state_reg)?
     resolve.settle(mut state)
 
     let alias_id = count + 1
@@ -303,12 +304,13 @@ fn witness() -> () ! {Bad(str)} {
     assert(grp_atom > 0 && placed.atoms[grp_atom].live)
 
     // Cyclic --defsym aliases must still be refused after settle.
+    let cyc_reg = region()
     var cyc = resolve.empty()
     defer resolve.finish(cyc)
     let cyc_plan = front.parse(
         ["-nostdlib", "--defsym=alias_last=cyc_b", "--defsym=cyc_b=alias_last", path],
     )?
-    resolve.run(mut cyc, cyc_plan)?
+    resolve.run(mut cyc, cyc_plan, cyc_reg)?
     resolve.settle(mut cyc)
     var saw_cycle = false
     let _bad = layout.target(cyc, alias_id) else |e| match e {

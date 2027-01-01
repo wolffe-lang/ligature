@@ -221,9 +221,10 @@ fn witness() -> () ! {Bad(str)} {
     defer fs_remove(out_path) else |_| {}
 
     let plan = front.parse(["-nostdlib", "--gc-sections", "--strip-all", "-o", out_path, p1, p2])?
+    let state_reg = region()
     var state = resolve.empty()
     defer resolve.finish(state)
-    resolve.run_link(mut state, plan)?
+    resolve.run_link(mut state, plan, state_reg)?
     resolve.settle(mut state)
 
     // Stripped links must retain only the small non-debug prefix (not the 18 KiB .debug_info)

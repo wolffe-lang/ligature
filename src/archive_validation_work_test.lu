@@ -193,9 +193,10 @@ fn run_link_expect_err(entry_path: str, ar_path: str, out_path: str, needle: str
     for i in 0..sentinel.len { assert(after[i] == sentinel[i]) }
     // Check resolve.run (--resolve-only path)
     var refused_res = false
+    let rstate_reg = region()
     var rstate = resolve.empty()
     defer resolve.finish(rstate)
-    resolve.run(mut rstate, plan) else |e| match e {
+    resolve.run(mut rstate, plan, rstate_reg) else |e| match e {
         Bad(why) => {
             assert(why.contains(needle))
             refused_res = true

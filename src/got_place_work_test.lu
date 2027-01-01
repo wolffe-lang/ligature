@@ -262,9 +262,10 @@ fn witness() -> () ! {Bad(str)} {
     defer fs_remove(out_path) else |_| {}
 
     let plan = front.parse(["-nostdlib", "--gc-sections", "--strip-all", "-o", out_path, path])?
+    let state_reg = region()
     var state = resolve.empty()
     defer resolve.finish(state)
-    resolve.run_link(mut state, plan)?
+    resolve.run_link(mut state, plan, state_reg)?
     resolve.settle(mut state)
 
     var l = layout.read_plan(state, false, true, false)?

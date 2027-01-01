@@ -189,9 +189,10 @@ fn link_region_bytes(obj_path: str, out_path: str, dbg_relocs: int) -> int ! {Ba
         return Bad("cannot write reloc fixture")
     }
     let plan = front.parse(["-nostdlib", "--gc-sections", "-o", out_path, obj_path])?
+    let state_reg = region()
     var state = resolve.empty()
     defer resolve.finish(state)
-    resolve.run(mut state, plan)?
+    resolve.run(mut state, plan, state_reg)?
     resolve.settle(mut state)
     var used: int = 0
     var failure = List[str]()
@@ -224,9 +225,10 @@ fn witness() -> () ! {Bad(str)} {
     // When debug sections are stripped, read_for must not reserve l.relocs space for stripped
     // .rela.debug_* tables.
     let strip_plan = front.parse(["-nostdlib", "--gc-sections", "-o", out_path, obj_path])?
+    let state_reg = region()
     var state = resolve.empty()
     defer resolve.finish(state)
-    resolve.run(mut state, strip_plan)?
+    resolve.run(mut state, strip_plan, state_reg)?
     resolve.settle(mut state)
     var strip_bytes: int = 0
     var failure = List[str]()
@@ -251,9 +253,10 @@ fn witness() -> () ! {Bad(str)} {
     fs_write_bytes(sentinel_path, sentinel) else |_| { return Bad("cannot write sentinel") }
     defer fs_remove(sentinel_path) else |_| {}
     let bad_plan = front.parse(["-nostdlib", "--gc-sections", "-o", sentinel_path, bad_path])?
+    let bad_state_reg = region()
     var bad_state = resolve.empty()
     defer resolve.finish(bad_state)
-    resolve.run(mut bad_state, bad_plan)?
+    resolve.run(mut bad_state, bad_plan, bad_state_reg)?
     resolve.settle(mut bad_state)
     var saw_refusal = false
     writer.link(bad_state, bad_plan, "ligature test") else |e| match e {

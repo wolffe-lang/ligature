@@ -240,9 +240,10 @@ fn witness() -> () ! {Bad(str)} {
     defer fs_remove(obj_path) else |_| {}
 
     let plan = front.parse(["-nostdlib", obj_path])?
+    let state_reg = region()
     var state = resolve.empty()
     defer resolve.finish(state)
-    resolve.run_link(mut state, plan)?
+    resolve.run_link(mut state, plan, state_reg)?
     resolve.settle(mut state)
     var lay = layout.read_plan_gc(state, false, true, false, false)?
     layout.collect(mut lay, state, plan)?
